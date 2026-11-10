@@ -546,13 +546,66 @@ impl KeyVault {
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
+        self.ckb_sign_with_seed(&seed, &account, &message)
+    }
+
+    /// `ckb_sign` for many messages under one authentication: the seed is
+    /// decrypted once, then each `(lock_args, message)` is signed by its
+    /// account. Signatures come back in request order.
+    ///
+    /// **Parameters**:
+    /// - `auth: AuthKey` - The authentication key used to decrypt the private keys.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
+    /// - `requests: Vec<(String, Vec<u8>)>` - Each signing account's hex lock args and the message it signs.
+    ///
+    /// **Returns**:
+    /// - `Result<Vec<Vec<u8>>, String>` - One signature per request on success, or an error on failure.
+    pub fn ckb_sign_batch(
+        &self,
+        auth: AuthKey,
+        passphrase: Option<&str>,
+        requests: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Self::validate_auth(&auth)?;
+
+        tracing::info!(
+            "CKB batch signing (wallet_id={}, count={})",
+            self.wallet_id,
+            requests.len()
+        );
+
+        // Every account is resolved before the seed is decrypted, so an
+        // unknown one fails without touching the key.
+        let accounts = requests
+            .iter()
+            .map(|(lock_args, _)| Self::require_singlesig_account(self.wallet_id, lock_args))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
+
+        accounts
+            .iter()
+            .zip(&requests)
+            .map(|(account, (_, message))| self.ckb_sign_with_seed(&seed, account, message))
+            .collect()
+    }
+
+    /// Signs `message` with `account`'s key, derived from the loaded `seed`
+    /// and checked against the account's saved public key, in the
+    /// quantum-resistant lock script's witness layout.
+    fn ckb_sign_with_seed(
+        &self,
+        seed: &MasterSeed,
+        account: &SphincsPlusAccount,
+        message: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let pri_key = Self::derive_verified_private_key(seed, account)?;
 
         // The signature comes from `qp-keys`; the witness lock around it, in
         // the layout the lock script reads, from the account's config in
         // `qr-lock-kit`. The config's public key is the one just checked
         // against the key that signs.
-        let (signature, _) = qp_keys::sign(self.variant, &pri_key, &message)?;
+        let (signature, _) = qp_keys::sign(self.variant, &pri_key, message)?;
         account.config().assemble_multisig_witness(&[MsigSignature {
             signer_index: 0,
             signature,

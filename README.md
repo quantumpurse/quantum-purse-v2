@@ -14,6 +14,7 @@ QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](http
 - **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TPM 2.0 on Windows and Linux).
 - **`ckb-node`** — CKB node abstraction and wallet-domain helpers.
 - **`trezor-connect`** — Trezor Safe hardware connector.
+- **`daov2`** — CKB DAO v2 address binding: the binding event, the checks before signing, and the DAO server's wallet API.
 
 ### Build & Run
 

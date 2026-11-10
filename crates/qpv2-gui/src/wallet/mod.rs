@@ -337,6 +337,8 @@ impl App {
         // An open multisig transaction belongs to the wallet it's open in.
         // Its file, if saved, is kept as it is.
         self.open_multisig_tx = None;
+        // So does a binding in progress, with its job.
+        self.governance.reset();
 
         self.dao_deposited_cells.clear();
         self.dao_prepared_cells.clear();
