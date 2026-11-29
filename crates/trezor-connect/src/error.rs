@@ -7,6 +7,11 @@ pub enum TrezorSignerError {
     #[error("no Trezor device found")]
     NoDevice,
 
+    /// More than one Trezor is on the USB bus, and nothing says which one is
+    /// the wallet's.
+    #[error("more than one Trezor is connected — unplug all but the one for this wallet")]
+    MultipleDevices,
+
     /// The underlying `trezor-client` returned an error. This includes a
     /// device-side `Failure` such as the user rejecting the action on-device.
     #[error("device error: {0}")]

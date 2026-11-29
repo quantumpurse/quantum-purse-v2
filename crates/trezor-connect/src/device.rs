@@ -110,9 +110,10 @@ pub fn list_devices() -> Vec<DeviceInfo> {
     devices
 }
 
-/// Open the first reachable device: a physical Trezor if one is on the USB
-/// bus, otherwise the local emulator. Set `QPV2_TREZOR_EMULATOR=1` to skip
-/// the USB scan and force the emulator.
+/// Open the reachable device: the physical Trezor on the USB bus, or the
+/// local emulator when there is none. More than one Trezor on the bus is an
+/// error. Set `QPV2_TREZOR_EMULATOR=1` to skip the USB scan and force the
+/// emulator.
 ///
 /// A first-time connection to production firmware runs code-entry pairing;
 /// `ux` supplies the 6-digit code the device displays. Paired devices skip
@@ -123,7 +124,13 @@ pub fn open(ux: &mut dyn PairingUx) -> Result<TrezorSession, TrezorSignerError> 
     // Before the transport, which claims the USB interface.
     let guard = acquire_session_guard().ok_or_else(session_busy)?;
     if std::env::var_os("QPV2_TREZOR_EMULATOR").is_none() {
-        if let Some(loc) = scan_usb().into_iter().next() {
+        let mut found = scan_usb();
+        // Nothing says which Trezor is the wallet's, so refuse rather than
+        // use whichever one the bus lists first.
+        if found.len() > 1 {
+            return Err(TrezorSignerError::MultipleDevices);
+        }
+        if let Some(loc) = found.pop() {
             return open_transport(Box::new(UsbTransport::connect(loc)?), ux, guard);
         }
     }
