@@ -100,6 +100,19 @@ fn lib_cfg() -> LibCfg {
     cfg
 }
 
+/// Opens the one connected key. More than one is refused by counting them
+/// here, not by reading the library's error text, so the message survives a
+/// rewording there.
+fn open_security_key() -> Result<FidoKeyHid, String> {
+    if get_fidokey_devices().len() > 1 {
+        return Err(
+            "More than one security key is plugged in. Unplug all but this wallet's key."
+                .to_string(),
+        );
+    }
+    FidoKeyHidFactory::create(&lib_cfg()).map_err(map_err)
+}
+
 /// Keys only have to accept names this long; longer ones may be refused.
 const LABEL_MAX_BYTES: usize = 64;
 
@@ -112,8 +125,7 @@ const LABEL_MAX_BYTES: usize = 64;
 /// token flow the library lacks, and the PIN path is the one proven to work.
 /// On-device is used only where it is the key's sole method, as on a Trezor.
 pub fn needs_host_pin() -> Result<bool, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
     let info = device.get_info().map_err(map_err)?;
     // Present and enabled is `Some(true)`; present but off is `Some(false)`.
     let option = |name: &InfoOption| {
@@ -147,8 +159,7 @@ pub fn needs_host_pin() -> Result<bool, String> {
 ///
 /// Returns the credential ID to persist in `meta.json`.
 pub fn register(verification: &Verification, label: &str) -> Result<Fido2Credential, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
 
     let challenge = rand_challenge()?;
 
@@ -191,8 +202,7 @@ pub fn authenticate(
     credential_id: &[u8],
     verification: &Verification,
 ) -> Result<SecureVec, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
 
     let challenge = rand_challenge()?;
 
@@ -359,8 +369,6 @@ fn map_err(e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
     if let Some((_, said)) = ERR_MSGS.iter().find(|(code, _)| msg.contains(code)) {
         said.to_string()
-    } else if msg.contains("Multiple FIDO devices") {
-        "More than one security key is plugged in. Unplug all but this wallet's key.".to_string()
     } else if msg.contains("not found") || msg.contains("No device") {
         "No FIDO2 security key detected. Is your device connected and unlocked?".to_string()
     } else {
