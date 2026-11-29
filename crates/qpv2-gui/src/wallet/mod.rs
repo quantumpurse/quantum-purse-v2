@@ -725,8 +725,19 @@ impl App {
     /// blocked. Leaving would hide the line saying what to do on the device,
     /// and switching or deleting the open wallet would drop the task while
     /// its worker still holds the device.
+    ///
+    /// A device wallet's transaction goes to the device the moment its build
+    /// ends (`poll_transaction_build`), so the build counts too. A move made
+    /// during the build would otherwise be locked in when the device starts
+    /// waiting, away from the screen that started the transaction.
     pub(crate) fn device_task_in_flight(&self) -> bool {
-        self.trezor_operation_in_flight() || self.fido2_operation_in_flight()
+        let non_blocking_signer = matches!(
+            self.auth_method,
+            Some(AuthMethod::Trezor { .. } | AuthMethod::Fido2 { .. })
+        );
+        self.trezor_operation_in_flight()
+            || self.fido2_operation_in_flight()
+            || (non_blocking_signer && self.transaction_build_rx.is_some())
     }
 
     /// Create a multisig account from the modal form state.
