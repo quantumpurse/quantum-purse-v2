@@ -1815,11 +1815,12 @@ fn main() -> Result<(), String> {
 
             let is_valid =
                 KeyVault::raw_verify(variant, &public_key_bytes, &message_bytes, &signature_bytes)?;
-            if is_valid {
-                println!("✓ Signature is valid");
-            } else {
-                println!("✗ Signature is invalid");
+            // An invalid signature is a failure, not a result: scripts check
+            // the exit code, and a zero would let them carry on.
+            if !is_valid {
+                return Err("The signature is invalid.".to_string());
             }
+            println!("✓ Signature is valid");
         }
 
         Commands::Ckb { command } => match command {
