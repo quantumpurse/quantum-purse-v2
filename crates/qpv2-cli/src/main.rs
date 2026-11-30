@@ -36,6 +36,19 @@ struct AccountArg {
     lock_args: String,
 }
 
+/// The `--network` and `--rpc-url` arguments: the chain a command talks to.
+/// One definition, so they can be written anywhere after the command's
+/// group, before or after its sub-command.
+#[derive(clap::Args)]
+struct NetworkArg {
+    /// Network: mainnet or testnet
+    #[arg(long, global = true, default_value = "testnet")]
+    network: String,
+    /// CKB RPC URL (overrides the default for the chosen network)
+    #[arg(long, global = true)]
+    rpc_url: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Wallet operations (create/import/export/delete/list/rename)
@@ -57,31 +70,23 @@ enum Commands {
         #[command(flatten)]
         account: AccountArg,
         /// Recipient CKB address (bech32m)
-        #[arg(short, long)]
+        #[arg(long)]
         to: String,
         /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
+        #[arg(long)]
         amount: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// NervosDAO operations (single-sig)
     Dao {
         #[command(flatten)]
         wallet: WalletArg,
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         #[command(subcommand)]
         command: DaoCommands,
     },
@@ -90,12 +95,8 @@ enum Commands {
     Multisig {
         #[command(flatten)]
         wallet: WalletArg,
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         #[command(subcommand)]
         command: MsigCommands,
     },
@@ -113,7 +114,7 @@ enum WalletCommands {
         /// Name for the new wallet. Without it, a name is generated
         name: Option<String>,
         /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
+        #[arg(long)]
         variant: String,
         /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
         #[arg(long)]
@@ -132,11 +133,11 @@ enum WalletCommands {
         name: Option<String>,
 
         /// SPHINCS+ variant
-        #[arg(short, long)]
+        #[arg(long)]
         variant: String,
 
         /// File holding the seed phrase. Without it, the phrase is asked for
-        #[arg(short, long)]
+        #[arg(long)]
         seed_file: Option<String>,
 
         /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
@@ -187,15 +188,15 @@ enum AccountCommands {
     /// Create a multisig account from its signers, your own key included
     NewMultisig {
         /// Threshold: minimum signatures required (M in M-of-N)
-        #[arg(short = 'm', long)]
+        #[arg(long)]
         threshold: u8,
         /// Required first N signers that must always sign (0 = no mandatory signers)
-        #[arg(short = 'r', long, default_value = "0")]
+        #[arg(long, default_value = "0")]
         required_first_n: u8,
         /// One signer as "variant:hex_pubkey" (e.g. "Sha2256S:abcd..."), your own key
         /// included as `account list` prints it. Repeat the flag for each signer; the
         /// order of the flags is the signers' order, and the first R of them must always sign
-        #[arg(short, long)]
+        #[arg(long)]
         signer: Vec<String>,
     },
     /// List all SPHINCS+ accounts
@@ -203,10 +204,10 @@ enum AccountCommands {
     /// Show the accounts at the given positions, without creating them (for discovery)
     Preview {
         /// Start index
-        #[arg(short, long)]
+        #[arg(long)]
         start: u32,
         /// Count
-        #[arg(short, long)]
+        #[arg(long)]
         count: u32,
     },
 }
@@ -222,22 +223,22 @@ enum UtilCommands {
         #[command(flatten)]
         account: AccountArg,
         /// Message to sign (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         message: String,
     },
     /// Verify raw SPHINCS+ signature
     Verify {
         /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
+        #[arg(long)]
         variant: String,
         /// Public key (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         public_key: String,
         /// Message to verify (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         message: String,
         /// Signature to verify (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         signature: String,
     },
     /// Sign a CKB transaction message: a signature in the form the CKB lock script expects
@@ -247,7 +248,7 @@ enum UtilCommands {
         #[command(flatten)]
         account: AccountArg,
         /// Message to sign (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         message: String,
     },
     /// Get the CKB transaction message hash of a mock transaction
@@ -270,10 +271,10 @@ enum DaoCommands {
         #[command(flatten)]
         account: AccountArg,
         /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
+        #[arg(long)]
         amount: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
     },
     /// Prepare a DAO withdrawal (phase 1)
@@ -284,7 +285,7 @@ enum DaoCommands {
         #[arg(long)]
         cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
     },
     /// Complete a DAO withdrawal (phase 2)
@@ -295,7 +296,7 @@ enum DaoCommands {
         #[arg(long)]
         cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
     },
 }
@@ -307,13 +308,13 @@ enum MsigCommands {
         #[command(flatten)]
         account: AccountArg,
         /// Recipient CKB address (bech32m)
-        #[arg(short, long)]
+        #[arg(long)]
         to: String,
         /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
+        #[arg(long)]
         amount: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
         /// Output file for the signing request JSON
         #[arg(short, long, default_value = "signing_request.json")]
@@ -324,10 +325,10 @@ enum MsigCommands {
         #[command(flatten)]
         account: AccountArg,
         /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
+        #[arg(long)]
         amount: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
         /// Output file for the signing request JSON
         #[arg(short, long, default_value = "signing_request.json")]
@@ -341,7 +342,7 @@ enum MsigCommands {
         #[arg(long)]
         cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
         /// Output file for the signing request JSON
         #[arg(short, long, default_value = "signing_request.json")]
@@ -355,7 +356,7 @@ enum MsigCommands {
         #[arg(long)]
         cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
         /// Output file for the signing request JSON
         #[arg(short, long, default_value = "signing_request.json")]
@@ -364,7 +365,7 @@ enum MsigCommands {
     /// Co-sign a signing request file with this wallet's keys
     Sign {
         /// Path to the signing request JSON file
-        #[arg(short, long)]
+        #[arg(long)]
         request: String,
         /// Output file for the signing response JSON. A wallet holding several
         /// of the request's keys signs with each; all the signatures go in
@@ -375,10 +376,10 @@ enum MsigCommands {
     /// Assemble co-signer responses and submit the signed transaction
     Submit {
         /// Path to the signing request JSON file
-        #[arg(short = 'q', long)]
+        #[arg(long)]
         request: String,
         /// Path to one signing response JSON file. Repeat the flag for each response
-        #[arg(short, long)]
+        #[arg(long)]
         response: Vec<String>,
     },
 }
@@ -2003,8 +2004,7 @@ fn run() -> Result<(), String> {
             to,
             amount,
             fee_rate,
-            network,
-            rpc_url,
+            network: NetworkArg { network, rpc_url },
         } => {
             let (wallet_id, _) = find_wallet(&wallet.name)?;
             handle_transfer(
@@ -2014,8 +2014,7 @@ fn run() -> Result<(), String> {
 
         Commands::Dao {
             wallet,
-            network,
-            rpc_url,
+            network: NetworkArg { network, rpc_url },
             command,
         } => {
             let (wallet_id, _) = find_wallet(&wallet.name)?;
@@ -2058,8 +2057,7 @@ fn run() -> Result<(), String> {
 
         Commands::Multisig {
             wallet,
-            network,
-            rpc_url,
+            network: NetworkArg { network, rpc_url },
             command,
         } => {
             let (wallet_id, _) = find_wallet(&wallet.name)?;
