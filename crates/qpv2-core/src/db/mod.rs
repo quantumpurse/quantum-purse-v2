@@ -1,4 +1,6 @@
 pub mod errors;
+#[cfg(test)]
+pub(crate) mod test;
 pub mod wallets;
 
 use super::types::{CipherPayload, SphincsPlusAccount, WalletInfo};
@@ -8,6 +10,14 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// In a test build, the folder of the running test's throwaway store, never
+/// the user's real one: see [`test`].
+#[cfg(test)]
+pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
+    Ok(test::current_dir())
+}
+
+#[cfg(not(test))]
 pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
     let base = dirs::data_dir().ok_or_else(|| {
         KeyVaultDBError::DatabaseError("Cannot determine platform data directory".to_string())
