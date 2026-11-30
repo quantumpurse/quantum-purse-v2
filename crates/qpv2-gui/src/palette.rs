@@ -354,9 +354,14 @@ fn colors_path() -> Result<std::path::PathBuf, String> {
         .map_err(|e| format!("no data directory: {e}"))
 }
 
-/// The saved colors and whether they follow the system, or the factory
-/// palette, not following, when there are none. A file that can't be used is
-/// logged and passed over, so it never stops the wallet from opening.
+/// The saved colors and whether they follow the system.
+///
+/// With nothing saved, as on a first start, the palette follows the system's
+/// light or dark mode: the wallet opens looking like the rest of the user's
+/// screen until they choose otherwise. The factory colors returned with that
+/// are only a stand-in, replaced before the first frame is drawn by the
+/// theme for the system's mode (`system_colors`). A file that can't be used
+/// is logged and treated the same, so it never stops the wallet from opening.
 pub(crate) fn load_colors() -> (AppColors, bool) {
     let loaded = colors_path().and_then(|path| match std::fs::read_to_string(&path) {
         Ok(json) => from_json(&json)
@@ -367,10 +372,10 @@ pub(crate) fn load_colors() -> (AppColors, bool) {
     });
     match loaded {
         Ok(Some(saved)) => saved,
-        Ok(None) => (AppColors::default(), false),
+        Ok(None) => (AppColors::default(), true),
         Err(e) => {
-            tracing::warn!("Using the factory colors. Saved colors unusable: {e}");
-            (AppColors::default(), false)
+            tracing::warn!("Following the system's mode. Saved colors unusable: {e}");
+            (AppColors::default(), true)
         }
     }
 }
