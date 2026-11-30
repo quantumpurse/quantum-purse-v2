@@ -5,6 +5,13 @@ edition = "2021"
 description = "Core library for SPHINCS+-based key management with CKB blockchain address resolution."
 license = "MIT"
 
+[features]
+# Gives another crate's tests the throwaway wallet store of `db::test`, and
+# makes every storage call panic without one, as in this crate's own tests.
+# Turn it on from a dev-dependency only: a normal build with it on would
+# refuse all storage.
+test-store = []
+
 [dependencies]
 fips205 = { version = "0.4.1", default-features = false, features = [
 	"slh_dsa_sha2_128s",

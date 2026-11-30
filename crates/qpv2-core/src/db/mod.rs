@@ -1,6 +1,6 @@
 pub mod errors;
-#[cfg(test)]
-pub(crate) mod test;
+#[cfg(any(test, feature = "test-store"))]
+pub mod test;
 pub mod wallets;
 
 use super::types::{CipherPayload, SphincsPlusAccount, WalletInfo};
@@ -11,14 +11,26 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 /// In a test build, the folder of the running test's throwaway store, never
-/// the user's real one: see [`test`].
-#[cfg(test)]
+/// the user's real one: see [`test`]. A test build is this crate's own
+/// tests, or another crate's tests that turn on the `test-store` feature.
+#[cfg(any(test, feature = "test-store"))]
 pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
     Ok(test::current_dir())
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-store")))]
 pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
+    user_data_dir()
+}
+
+/// The user's real data folder, created if missing.
+///
+/// A test build compiles this but never calls it, and no test can: it is
+/// private to this module. It stays compiled there, marked as unused on
+/// purpose, because compiling it out would leave the `dirs` dependency with
+/// no user in that build, which cargo reports as an unused dependency.
+#[cfg_attr(any(test, feature = "test-store"), allow(dead_code))]
+fn user_data_dir() -> Result<PathBuf, KeyVaultDBError> {
     let base = dirs::data_dir().ok_or_else(|| {
         KeyVaultDBError::DatabaseError("Cannot determine platform data directory".to_string())
     })?;

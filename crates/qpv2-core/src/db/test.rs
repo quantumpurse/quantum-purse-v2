@@ -1,6 +1,9 @@
 //! Storage for tests: each test that touches wallet data gets a throwaway
 //! store of its own, and none can reach the user's real wallets.
 //!
+//! This crate's own tests always have it. Another crate's tests get it by
+//! turning on the `test-store` feature in a dev-dependency.
+//!
 //! Tests reach storage only through the public storage and wallet
 //! functions, never through this store's folder, so they keep working when
 //! the storage behind those functions changes.
@@ -24,15 +27,21 @@ static STORE_COUNTER: AtomicU32 = AtomicU32::new(0);
 ///
 /// It belongs to the thread that made it: a worker thread a test spawns has
 /// no store until it makes its own.
-pub(crate) struct TestStore {
+pub struct TestStore {
     dir: PathBuf,
     previous: Option<PathBuf>,
     /// Keeps the store on its thread, whose storage calls it redirects.
     _on_its_thread: PhantomData<*const ()>,
 }
 
+impl Default for TestStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestStore {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
             "qpv2-test-{}-{}",
             std::process::id(),
