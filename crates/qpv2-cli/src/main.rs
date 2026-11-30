@@ -49,6 +49,16 @@ struct NetworkArg {
     rpc_url: Option<String>,
 }
 
+/// The `--variant` argument: a SPHINCS+ parameter set. clap checks the name
+/// while it reads the command, so a wrong one is refused at once, before any
+/// password or device prompt.
+#[derive(clap::Args)]
+struct VariantArg {
+    /// SPHINCS+ variant: Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F or Shake256S
+    #[arg(long, value_parser = parse_variant)]
+    variant: SpxVariant,
+}
+
 /// The file a signing request goes to when no `--output` names one. The
 /// help text of `--output` below repeats the name, as a help text can't
 /// read a constant: change both together.
@@ -180,9 +190,8 @@ enum WalletCommands {
     Create {
         /// Name for the new wallet. Without it, a name is generated
         name: Option<String>,
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(long)]
-        variant: String,
+        #[command(flatten)]
+        variant: VariantArg,
         /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
         #[arg(long)]
         keychain: bool,
@@ -199,9 +208,8 @@ enum WalletCommands {
         /// Name for the new wallet. Without it, a name is generated
         name: Option<String>,
 
-        /// SPHINCS+ variant
-        #[arg(long)]
-        variant: String,
+        #[command(flatten)]
+        variant: VariantArg,
 
         /// File holding the seed phrase. Without it, the phrase is asked for
         #[arg(long)]
@@ -295,9 +303,8 @@ enum UtilCommands {
     },
     /// Verify raw SPHINCS+ signature
     Verify {
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(long)]
-        variant: String,
+        #[command(flatten)]
+        variant: VariantArg,
         /// Public key (hex-encoded)
         #[arg(long)]
         public_key: String,
@@ -465,10 +472,7 @@ fn create_first_account(vault: &KeyVault, auth: AuthKey) -> Result<(), String> {
         )
     })?;
     eprintln!("✓ First account created");
-    print_result(
-        "Identifier(CKB quantum lock script args)",
-        &account.lock_args,
-    );
+    print_result("Account", &account.lock_args);
     Ok(())
 }
 
@@ -781,7 +785,7 @@ fn handle_dao_list(
 
     let accounts: Vec<qpv2_core::types::SphincsPlusAccount> = if let Some(la) = lock_args {
         let acct = KeyVault::get_account(wallet_id, la)?
-            .ok_or_else(|| format!("Account with lock_args '{}' not found.", la))?;
+            .ok_or_else(|| format!("Account '{}' not found.", la))?;
         vec![acct]
     } else {
         KeyVault::get_all_accounts(wallet_id)?
@@ -952,7 +956,7 @@ fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
         request_file,
     } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
     // Integer parsing — f64 mis-converts amounts by a shannon
     // (see BACKLOG.md).
@@ -1022,7 +1026,7 @@ fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), St
         request_file,
     } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
 
     let max_witness_lock_size = account.config.max_witness_lock_size();
@@ -1087,7 +1091,7 @@ fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), S
         request_file,
     } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
 
     let max_witness_lock_size = account.config.max_witness_lock_size();
@@ -1152,7 +1156,7 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
         request_file,
     } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
 
     // Integer parsing — f64 mis-converts amounts by a shannon
@@ -1445,6 +1449,34 @@ fn handle_msig_submit(
     Ok(())
 }
 
+/// Stops, as clap does for a usage error, when `--wallet`, `--network` or
+/// `--rpc-url` is written more than once.
+///
+/// clap refuses this itself when both are in the same place. But these three
+/// can be written before or after a sub-command, and across those two places
+/// clap takes the later one silently. A command that names two networks or
+/// two wallets should stop, not pick one. Arguments meant to be repeated,
+/// such as `--signer` and `--response`, are not checked.
+fn refuse_repeated_arguments() {
+    use clap::CommandFactory;
+    for name in ["--wallet", "--network", "--rpc-url"] {
+        let with_value = format!("{}=", name);
+        let count = std::env::args()
+            // Everything after a bare `--` is a value, never an argument.
+            .take_while(|arg| arg != "--")
+            .filter(|arg| arg == name || arg.starts_with(&with_value))
+            .count();
+        if count > 1 {
+            Cli::command()
+                .error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("the argument '{}' cannot be used multiple times", name),
+                )
+                .exit();
+        }
+    }
+}
+
 /// Prints a failure as plain text and exits with code 1. Returning the error
 /// from `main` would print it in its debug form, in quotes.
 fn main() -> std::process::ExitCode {
@@ -1477,18 +1509,18 @@ fn run() -> Result<(), String> {
         }
     }
 
+    refuse_repeated_arguments();
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Wallet { command } => match command {
             WalletCommands::Create {
                 name,
-                variant,
+                variant: VariantArg { variant },
                 keychain,
                 fido2,
                 trezor,
             } => {
-                let variant = parse_variant(&variant)?;
                 if trezor && (keychain || fido2) {
                     return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
                 }
@@ -1551,13 +1583,12 @@ fn run() -> Result<(), String> {
 
             WalletCommands::Import {
                 name,
-                variant,
+                variant: VariantArg { variant },
                 seed_file,
                 keychain,
                 fido2,
                 v1,
             } => {
-                let variant = parse_variant(&variant)?;
                 let (wallet_id, name) = prepare_new_wallet(&name)?;
                 let vault = KeyVault::new(variant, wallet_id);
                 let single_sig_convention = SingleSigConvention::new(v1);
@@ -1716,10 +1747,7 @@ fn run() -> Result<(), String> {
                         vault.gen_singlesig_account(auth, None)?
                     };
                     eprintln!("✓ New account created");
-                    print_result(
-                        "Identifier(CKB quantum lock script args)",
-                        &account.lock_args,
-                    );
+                    print_result("Account", &account.lock_args);
                 }
 
                 AccountCommands::NewMultisig {
@@ -1758,10 +1786,7 @@ fn run() -> Result<(), String> {
                         account.config.threshold(),
                         account.config.signers().len()
                     );
-                    print_result(
-                        "Identifier(CKB quantum lock script args)",
-                        &account.lock_args,
-                    );
+                    print_result("Account", &account.lock_args);
                 }
 
                 AccountCommands::List => {
@@ -1775,7 +1800,7 @@ fn run() -> Result<(), String> {
                     } else {
                         if !single.is_empty() {
                             println!("Single-sig ({}):", single.len());
-                            println!("  Index  Account Identifier (CKB Quantum Lock Args)");
+                            println!("  Index  Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in single.iter().enumerate() {
                                 let signer = &account.config.signers()[0];
@@ -1791,9 +1816,7 @@ fn run() -> Result<(), String> {
                         if !multisig.is_empty() {
                             println!();
                             println!("Multisig ({}):", multisig.len());
-                            println!(
-                                "  Index  Type       Account Identifier (CKB Quantum Lock Args)"
-                            );
+                            println!("  Index  Type       Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in multisig.iter().enumerate() {
                                 let n = account.config.signers().len();
@@ -1843,12 +1866,11 @@ fn run() -> Result<(), String> {
             }
 
             UtilCommands::Verify {
-                variant,
+                variant: VariantArg { variant },
                 public_key,
                 message,
                 signature,
             } => {
-                let variant = parse_variant(&variant)?;
                 let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
                 let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
                 let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
