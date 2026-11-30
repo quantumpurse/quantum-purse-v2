@@ -17,14 +17,23 @@ struct Cli {
     command: Commands,
 }
 
-/// The wallet a command works in. Every command outside the `wallet` group
-/// takes it; the `wallet` commands act on a wallet itself, so they take its
-/// name as a plain argument instead.
+/// The `--wallet` argument: the wallet a command works in. Every command
+/// outside the `wallet` group takes it; the `wallet` commands act on a
+/// wallet itself, so they take its name as a plain argument instead.
 #[derive(clap::Args)]
-struct WalletChoice {
+struct WalletArg {
     /// Wallet to use, by name. Optional when only one wallet exists
     #[arg(long = "wallet", global = true)]
     name: Option<String>,
+}
+
+/// The `--account` argument: the account a command acts on. One definition,
+/// so every command names and describes it the same way.
+#[derive(clap::Args)]
+struct AccountArg {
+    /// Account to use, by its lock args (from `account list`)
+    #[arg(long = "account", value_name = "ACCOUNT")]
+    lock_args: String,
 }
 
 #[derive(Subcommand)]
@@ -34,55 +43,19 @@ enum Commands {
         #[command(subcommand)]
         command: WalletCommands,
     },
-    /// Account operations (new/list/try-gen-batch)
+    /// Account operations (new/new-multisig/list/preview)
     Account {
         #[command(flatten)]
-        wallet: WalletChoice,
+        wallet: WalletArg,
         #[command(subcommand)]
         command: AccountCommands,
-    },
-    /// Sign any message with an account's key: a raw SPHINCS+ signature, for use outside CKB
-    ///
-    /// Prints the signature, then the public key, one per line.
-    Sign {
-        #[command(flatten)]
-        wallet: WalletChoice,
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Message to sign (hex-encoded)
-        #[arg(short, long)]
-        message: String,
-    },
-    /// Verify raw SPHINCS+ signature
-    Verify {
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
-        variant: String,
-        /// Public key (hex-encoded)
-        #[arg(short, long)]
-        public_key: String,
-        /// Message to verify (hex-encoded)
-        #[arg(short, long)]
-        message: String,
-        /// Signature to verify (hex-encoded)
-        #[arg(short, long)]
-        signature: String,
-    },
-    /// CKB blockchain operations (sign/get-tx-message)
-    Ckb {
-        #[command(flatten)]
-        wallet: WalletChoice,
-        #[command(subcommand)]
-        command: CkbCommands,
     },
     /// Send CKB from an account (single-sig or 1-of-1 multisig)
     Transfer {
         #[command(flatten)]
-        wallet: WalletChoice,
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
+        wallet: WalletArg,
+        #[command(flatten)]
+        account: AccountArg,
         /// Recipient CKB address (bech32m)
         #[arg(short, long)]
         to: String,
@@ -102,7 +75,7 @@ enum Commands {
     /// NervosDAO operations (single-sig)
     Dao {
         #[command(flatten)]
-        wallet: WalletChoice,
+        wallet: WalletArg,
         /// Network: mainnet or testnet
         #[arg(long, default_value = "testnet")]
         network: String,
@@ -116,7 +89,7 @@ enum Commands {
     #[command(visible_alias = "msig")]
     Multisig {
         #[command(flatten)]
-        wallet: WalletChoice,
+        wallet: WalletArg,
         /// Network: mainnet or testnet
         #[arg(long, default_value = "testnet")]
         network: String,
@@ -125,6 +98,11 @@ enum Commands {
         rpc_url: Option<String>,
         #[command(subcommand)]
         command: MsigCommands,
+    },
+    /// Developer tools: raw signing and verifying, and CKB transaction messages
+    Util {
+        #[command(subcommand)]
+        command: UtilCommands,
     },
 }
 
@@ -222,8 +200,8 @@ enum AccountCommands {
     },
     /// List all SPHINCS+ accounts
     List,
-    /// Generate account batch (for discovery)
-    TryGenBatch {
+    /// Show the accounts at the given positions, without creating them (for discovery)
+    Preview {
         /// Start index
         #[arg(short, long)]
         start: u32,
@@ -234,21 +212,48 @@ enum AccountCommands {
 }
 
 #[derive(Subcommand)]
-enum CkbCommands {
-    /// Sign a CKB transaction message: a signature in the form the CKB lock script expects
+enum UtilCommands {
+    /// Sign any message with an account's key: a raw SPHINCS+ signature, for use outside CKB
+    ///
+    /// Prints the signature, then the public key, one per line.
     Sign {
-        /// CKB quantum lock script args (Account identifier)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(flatten)]
+        account: AccountArg,
         /// Message to sign (hex-encoded)
         #[arg(short, long)]
         message: String,
     },
-    /// Get CKB transaction message hash from mock transaction
-    GetTxMessage {
-        /// Path to serialized mock transaction file
+    /// Verify raw SPHINCS+ signature
+    Verify {
+        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
         #[arg(short, long)]
-        tx_file: String,
+        variant: String,
+        /// Public key (hex-encoded)
+        #[arg(short, long)]
+        public_key: String,
+        /// Message to verify (hex-encoded)
+        #[arg(short, long)]
+        message: String,
+        /// Signature to verify (hex-encoded)
+        #[arg(short, long)]
+        signature: String,
+    },
+    /// Sign a CKB transaction message: a signature in the form the CKB lock script expects
+    CkbSign {
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(flatten)]
+        account: AccountArg,
+        /// Message to sign (hex-encoded)
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Get the CKB transaction message hash of a mock transaction
+    TxMessage {
+        /// Path to the serialized mock transaction file
+        file: String,
     },
 }
 
@@ -256,15 +261,14 @@ enum CkbCommands {
 enum DaoCommands {
     /// List deposited and prepared DAO cells
     List {
-        /// Account lock args (from `account list`). If omitted, lists for all accounts
-        #[arg(short, long)]
+        /// Account to list, by its lock args (from `account list`). Without it, lists for all accounts
+        #[arg(long = "account", value_name = "ACCOUNT")]
         lock_args: Option<String>,
     },
     /// Deposit CKB into NervosDAO
     Deposit {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        account: AccountArg,
         /// Amount in CKB (decimal, e.g. 100.5)
         #[arg(short, long)]
         amount: String,
@@ -274,30 +278,22 @@ enum DaoCommands {
     },
     /// Prepare a DAO withdrawal (phase 1)
     Prepare {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Deposit cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The deposit cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Deposit cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
         #[arg(short, long, default_value = "1000")]
         fee_rate: u64,
     },
     /// Complete a DAO withdrawal (phase 2)
     Withdraw {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Prepared cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The prepared cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Prepared cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
         #[arg(short, long, default_value = "1000")]
         fee_rate: u64,
@@ -308,9 +304,8 @@ enum DaoCommands {
 enum MsigCommands {
     /// Build an unsigned transfer and output a signing request
     BuildTransfer {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        account: AccountArg,
         /// Recipient CKB address (bech32m)
         #[arg(short, long)]
         to: String,
@@ -326,9 +321,8 @@ enum MsigCommands {
     },
     /// Build an unsigned DAO deposit and output a signing request
     BuildDeposit {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        account: AccountArg,
         /// Amount in CKB (decimal, e.g. 100.5)
         #[arg(short, long)]
         amount: String,
@@ -341,15 +335,11 @@ enum MsigCommands {
     },
     /// Build an unsigned DAO prepare (phase 1) and output a signing request
     BuildPrepare {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Deposit cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The deposit cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Deposit cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
         #[arg(short, long, default_value = "1000")]
         fee_rate: u64,
@@ -359,15 +349,11 @@ enum MsigCommands {
     },
     /// Build an unsigned DAO withdraw (phase 2) and output a signing request
     BuildWithdraw {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Prepared cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The prepared cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Prepared cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
         #[arg(short, long, default_value = "1000")]
         fee_rate: u64,
@@ -735,6 +721,24 @@ fn make_qp_client(network: &str, rpc_url: &Option<String>) -> Result<ckb_node::Q
     };
 
     Ok(ckb_node::QpClient::new(config))
+}
+
+/// Splits a cell reference written as `dao list` prints it,
+/// `<tx-hash>:<index>`, so it can be pasted from there.
+fn parse_cell(cell: &str) -> Result<(&str, u32), String> {
+    let (tx_hash, index) = cell.rsplit_once(':').ok_or_else(|| {
+        format!(
+            "Invalid cell '{}'. Expected <tx-hash>:<index>, as `dao list` prints it.",
+            cell
+        )
+    })?;
+    let index = index.parse::<u32>().map_err(|_| {
+        format!(
+            "Invalid cell '{}'. Its index '{}' is not a number.",
+            cell, index
+        )
+    })?;
+    Ok((tx_hash, index))
 }
 
 fn parse_out_point(tx_hash: &str, index: u32) -> Result<ckb_types::packed::OutPoint, String> {
@@ -1912,7 +1916,7 @@ fn run() -> Result<(), String> {
                     }
                 }
 
-                AccountCommands::TryGenBatch { start, count } => {
+                AccountCommands::Preview { start, count } => {
                     let variant = KeyVault::get_spx_variant(wallet_id)?;
                     let vault = KeyVault::new(variant, wallet_id);
 
@@ -1927,46 +1931,54 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Sign {
-            wallet,
-            lock_args,
-            message,
-        } => {
-            let (wallet_id, _) = find_wallet(&wallet.name)?;
-            let variant = KeyVault::get_spx_variant(wallet_id)?;
-            let vault = KeyVault::new(variant, wallet_id);
+        Commands::Util { command } => match command {
+            UtilCommands::Sign {
+                wallet,
+                account: AccountArg { lock_args },
+                message,
+            } => {
+                let (wallet_id, _) = find_wallet(&wallet.name)?;
+                let variant = KeyVault::get_spx_variant(wallet_id)?;
+                let vault = KeyVault::new(variant, wallet_id);
 
-            let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-            let auth = resolve_auth_key(wallet_id, "sign the message")?;
+                let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
+                let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
-            let (signature, pub_key) = vault.raw_sign(auth, None, lock_args, message_bytes)?;
-            print_result("Signature", hex::encode(signature));
-            print_result("Public Key", hex::encode(pub_key));
-        }
-
-        Commands::Verify {
-            variant,
-            public_key,
-            message,
-            signature,
-        } => {
-            let variant = parse_variant(&variant)?;
-            let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-            let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
-            let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
-
-            let is_valid =
-                KeyVault::raw_verify(variant, &public_key_bytes, &message_bytes, &signature_bytes)?;
-            // An invalid signature is a failure, not a result: scripts check
-            // the exit code, and a zero would let them carry on.
-            if !is_valid {
-                return Err("The signature is invalid.".to_string());
+                let (signature, pub_key) = vault.raw_sign(auth, None, lock_args, message_bytes)?;
+                print_result("Signature", hex::encode(signature));
+                print_result("Public Key", hex::encode(pub_key));
             }
-            eprintln!("✓ Signature is valid");
-        }
 
-        Commands::Ckb { wallet, command } => match command {
-            CkbCommands::Sign { lock_args, message } => {
+            UtilCommands::Verify {
+                variant,
+                public_key,
+                message,
+                signature,
+            } => {
+                let variant = parse_variant(&variant)?;
+                let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
+                let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
+                let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
+
+                let is_valid = KeyVault::raw_verify(
+                    variant,
+                    &public_key_bytes,
+                    &message_bytes,
+                    &signature_bytes,
+                )?;
+                // An invalid signature is a failure, not a result: scripts check
+                // the exit code, and a zero would let them carry on.
+                if !is_valid {
+                    return Err("The signature is invalid.".to_string());
+                }
+                eprintln!("✓ Signature is valid");
+            }
+
+            UtilCommands::CkbSign {
+                wallet,
+                account: AccountArg { lock_args },
+                message,
+            } => {
                 let (wallet_id, _) = find_wallet(&wallet.name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
@@ -1978,8 +1990,8 @@ fn run() -> Result<(), String> {
                 print_result("Signature", hex::encode(signature));
             }
 
-            CkbCommands::GetTxMessage { tx_file } => {
-                let tx_data = fs::read(tx_file).map_err(|e| e.to_string())?;
+            UtilCommands::TxMessage { file } => {
+                let tx_data = fs::read(file).map_err(|e| e.to_string())?;
                 let message = qpv2_core::utilities::get_ckb_tx_message_all(tx_data)?;
                 print_result("CKB Tx message hash", hex::encode(message));
             }
@@ -1987,7 +1999,7 @@ fn run() -> Result<(), String> {
 
         Commands::Transfer {
             wallet,
-            lock_args,
+            account: AccountArg { lock_args },
             to,
             amount,
             fee_rate,
@@ -2013,7 +2025,7 @@ fn run() -> Result<(), String> {
                     handle_dao_list(wallet_id, &lock_args, &network, &rpc_url)?;
                 }
                 DaoCommands::Deposit {
-                    lock_args,
+                    account: AccountArg { lock_args },
                     amount,
                     fee_rate,
                 } => {
@@ -2022,23 +2034,23 @@ fn run() -> Result<(), String> {
                     )?;
                 }
                 DaoCommands::Prepare {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_prepare(
-                        wallet_id, &lock_args, &tx_hash, index, fee_rate, &network, &rpc_url,
+                        wallet_id, &lock_args, tx_hash, index, fee_rate, &network, &rpc_url,
                     )?;
                 }
                 DaoCommands::Withdraw {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_withdraw(
-                        wallet_id, &lock_args, &tx_hash, index, fee_rate, &network, &rpc_url,
+                        wallet_id, &lock_args, tx_hash, index, fee_rate, &network, &rpc_url,
                     )?;
                 }
             }
@@ -2054,7 +2066,7 @@ fn run() -> Result<(), String> {
 
             match command {
                 MsigCommands::BuildTransfer {
-                    lock_args,
+                    account: AccountArg { lock_args },
                     to,
                     amount,
                     fee_rate,
@@ -2074,7 +2086,7 @@ fn run() -> Result<(), String> {
                     )?;
                 }
                 MsigCommands::BuildDeposit {
-                    lock_args,
+                    account: AccountArg { lock_args },
                     amount,
                     fee_rate,
                     output,
@@ -2095,12 +2107,12 @@ fn run() -> Result<(), String> {
                     )?;
                 }
                 MsigCommands::BuildPrepare {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
                     output,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_msig_build_dao(
                         &MsigBuildCtx {
                             wallet_id,
@@ -2112,17 +2124,17 @@ fn run() -> Result<(), String> {
                         },
                         "prepare",
                         "0", // Unused: only the deposit op takes an amount.
-                        Some(&tx_hash),
+                        Some(tx_hash),
                         index,
                     )?;
                 }
                 MsigCommands::BuildWithdraw {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
                     output,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_msig_build_dao(
                         &MsigBuildCtx {
                             wallet_id,
@@ -2134,7 +2146,7 @@ fn run() -> Result<(), String> {
                         },
                         "withdraw",
                         "0", // Unused: only the deposit op takes an amount.
-                        Some(&tx_hash),
+                        Some(tx_hash),
                         index,
                     )?;
                 }
