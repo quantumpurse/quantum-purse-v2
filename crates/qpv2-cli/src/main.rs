@@ -4,11 +4,14 @@ use qpv2_core::KeyVault;
 use qpv2_core::SecureString;
 use rpassword::read_password;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 
 #[derive(Parser)]
 #[command(name = "qpv2")]
 #[command(about = "A SPHINCS+-based key management CLI with integrated CKB blockchain address resolution.", long_about = None)]
+#[command(
+    after_help = "When the output is piped or redirected, a result is printed as its bare value, without its label."
+)]
 struct Cli {
     /// Wallet name (optional for init and import — auto-generated if omitted; auto-selects if only one wallet exists)
     #[arg(long, global = true)]
@@ -46,7 +49,7 @@ enum Commands {
         #[command(subcommand)]
         command: AccountCommands,
     },
-    /// Generate raw SPHINCS+ signature for any message (returns signature and public key)
+    /// Generate raw SPHINCS+ signature for any message. Prints the signature, then the public key, one per line
     Sign {
         /// Account identifier (CKB quantum lock args). Run `qpv2-cli account list` to see all accounts
         #[arg(short, long)]
@@ -431,9 +434,9 @@ fn create_first_account(vault: &KeyVault, auth: AuthKey) -> Result<(), String> {
         )
     })?;
     eprintln!("✓ First account created");
-    println!(
-        "Identifier(CKB quantum lock script args): {}",
-        account.lock_args
+    print_result(
+        "Identifier(CKB quantum lock script args)",
+        &account.lock_args,
     );
     Ok(())
 }
@@ -509,11 +512,24 @@ fn fido2_cue(verification: &keychain::fido2::Verification, step: &str) {
 /// Windows, whose classic console prints the colour codes as text unless a
 /// program switches them on.
 fn device_cue(text: &str) {
-    use std::io::IsTerminal;
     if cfg!(not(windows)) && io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
         eprintln!("\x1b[33m{}\x1b[0m", text);
     } else {
         eprintln!("{}", text);
+    }
+}
+
+/// Prints one result of a command. On a terminal it carries its label, for
+/// the person reading it. Piped or redirected it is the bare value, so a
+/// script can use it as it is.
+///
+/// The label is not sent to standard error instead: with the output piped,
+/// it would be left on screen with nothing after it.
+fn print_result(label: &str, value: impl std::fmt::Display) {
+    if io::stdout().is_terminal() {
+        println!("{}: {}", label, value);
+    } else {
+        println!("{}", value);
     }
 }
 
@@ -861,7 +877,7 @@ fn handle_dao_deposit(
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
-    println!("DAO deposit submitted: {:#x}", tx_hash);
+    print_result("DAO deposit submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -921,7 +937,7 @@ fn handle_dao_prepare(
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
-    println!("DAO prepare submitted: {:#x}", tx_hash);
+    print_result("DAO prepare submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -981,7 +997,7 @@ fn handle_dao_withdraw(
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
-    println!("DAO withdraw submitted: {:#x}", tx_hash);
+    print_result("DAO withdraw submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -1062,7 +1078,7 @@ fn handle_transfer(
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
-    println!("Transaction submitted: {:#x}", tx_hash);
+    print_result("Transaction submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -1491,7 +1507,7 @@ fn handle_msig_submit(
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
-    println!("Transaction submitted: {:#x}", tx_hash);
+    print_result("Transaction submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -1658,7 +1674,11 @@ fn main() -> Result<(), String> {
                     }
                     eprintln!("✓ Seed phrase exported to file");
                 } else {
-                    println!("Seed phrase:");
+                    // The heading is for a person at a terminal; piped or
+                    // redirected, only the phrase is written.
+                    if io::stdout().is_terminal() {
+                        println!("Seed phrase:");
+                    }
                     println!("{}", &*seed_phrase);
                 }
             }
@@ -1681,9 +1701,9 @@ fn main() -> Result<(), String> {
                         vault.gen_singlesig_account(auth, None)?
                     };
                     eprintln!("✓ New account created");
-                    println!(
-                        "Identifier(CKB quantum lock script args): {}",
-                        account.lock_args
+                    print_result(
+                        "Identifier(CKB quantum lock script args)",
+                        &account.lock_args,
                     );
                 }
 
@@ -1723,9 +1743,9 @@ fn main() -> Result<(), String> {
                         account.config.threshold(),
                         account.config.signers().len()
                     );
-                    println!(
-                        "Identifier(CKB quantum lock script args): {}",
-                        account.lock_args
+                    print_result(
+                        "Identifier(CKB quantum lock script args)",
+                        &account.lock_args,
                     );
                 }
 
@@ -1799,8 +1819,8 @@ fn main() -> Result<(), String> {
             let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
             let (signature, pub_key) = vault.raw_sign(auth, None, identifier, message_bytes)?;
-            println!("Signature: {}", hex::encode(signature));
-            println!("Public Key: {}", hex::encode(pub_key));
+            print_result("Signature", hex::encode(signature));
+            print_result("Public Key", hex::encode(pub_key));
         }
 
         Commands::Verify {
@@ -1834,13 +1854,13 @@ fn main() -> Result<(), String> {
                 let auth = resolve_auth_key(wallet_id, "sign the CKB message")?;
 
                 let signature = vault.ckb_sign(auth, None, lock_args, message_bytes)?;
-                println!("Signature: {}", hex::encode(signature));
+                print_result("Signature", hex::encode(signature));
             }
 
             CkbCommands::GetTxMessage { tx_file } => {
                 let tx_data = fs::read(tx_file).map_err(|e| e.to_string())?;
                 let message = qpv2_core::utilities::get_ckb_tx_message_all(tx_data)?;
-                println!("CKB Tx message hash: {}", hex::encode(message));
+                print_result("CKB Tx message hash", hex::encode(message));
             }
         },
 
