@@ -174,7 +174,7 @@ impl App {
         self.balances.insert(account.lock_args.clone(), Some(0));
         self.spendable_balances
             .insert(account.lock_args.clone(), Some(0));
-        // A wallet's first account may hold history: `qp init --trezor`
+        // A wallet's first account may hold history: `qp wallet create --trezor`
         // makes the wallet empty, and this makes its first account.
         let start = if self.accounts.is_empty() {
             StartingBlock::Detect

@@ -13,7 +13,7 @@ use std::io::{self, IsTerminal};
     after_help = "When the output is piped or redirected, a result is printed as its bare value, without its label."
 )]
 struct Cli {
-    /// Wallet name (optional for init and import — auto-generated if omitted; auto-selects if only one wallet exists)
+    /// Wallet name (optional for wallet create and wallet import — auto-generated if omitted; auto-selects if only one wallet exists)
     #[arg(long, global = true)]
     wallet: Option<String>,
 
@@ -23,33 +23,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new wallet by generating a seed
-    Init {
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
-        variant: String,
-        /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
-        #[arg(long)]
-        keychain: bool,
-        /// Use a FIDO2 security key with hmac-secret extension
-        #[arg(long)]
-        fido2: bool,
-        /// Use a Trezor: the device keeps the seed, and `account new` adds
-        /// accounts from it
-        #[arg(long)]
-        trezor: bool,
-    },
-    /// Mnemonic operations (import/export)
-    Mnemonic {
+    /// Wallet operations (create/import/export/delete/list/rename)
+    Wallet {
         #[command(subcommand)]
-        command: MnemonicCommands,
+        command: WalletCommands,
     },
     /// Account operations (new/list/try-gen-batch)
     Account {
         #[command(subcommand)]
         command: AccountCommands,
     },
-    /// Generate raw SPHINCS+ signature for any message. Prints the signature, then the public key, one per line
+    /// Sign any message with an account's key: a raw SPHINCS+ signature, for use outside CKB
+    ///
+    /// Prints the signature, then the public key, one per line.
     Sign {
         /// Account lock args (from `account list`)
         #[arg(short, long)]
@@ -111,7 +97,8 @@ enum Commands {
         command: DaoCommands,
     },
     /// Multisig transaction operations (build, sign, submit)
-    Msig {
+    #[command(visible_alias = "msig")]
+    Multisig {
         /// Network: mainnet or testnet
         #[arg(long, default_value = "testnet")]
         network: String,
@@ -121,22 +108,33 @@ enum Commands {
         #[command(subcommand)]
         command: MsigCommands,
     },
-    /// Delete the selected wallet and all its data
-    Delete,
-    /// Wallet management operations
-    Wallet {
-        #[command(subcommand)]
-        command: WalletCommands,
-    },
 }
 
 #[derive(Subcommand)]
-enum MnemonicCommands {
+enum WalletCommands {
+    /// Create a new wallet by generating a seed
+    Create {
+        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
+        #[arg(short, long)]
+        variant: String,
+        /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
+        #[arg(long)]
+        keychain: bool,
+        /// Use a FIDO2 security key with hmac-secret extension
+        #[arg(long)]
+        fido2: bool,
+        /// Use a Trezor: the device keeps the seed, and `account new` adds
+        /// accounts from it
+        #[arg(long)]
+        trezor: bool,
+    },
+    /// Create a wallet from an existing seed phrase
     Import {
         /// SPHINCS+ variant
         #[arg(short, long)]
         variant: String,
 
+        /// File holding the seed phrase. Without it, the phrase is asked for
         #[arg(short, long)]
         seed_file: Option<String>,
 
@@ -152,9 +150,21 @@ enum MnemonicCommands {
         #[arg(long)]
         v1: bool,
     },
+    /// Show the selected wallet's seed phrase, or save it to a file
     Export {
+        /// File to save the seed phrase to. Without it, the phrase is printed
         #[arg(short, long)]
         output: Option<String>,
+    },
+    /// Delete the selected wallet and all its data
+    Delete,
+    /// List all wallets
+    List,
+    /// Rename the selected wallet
+    Rename {
+        /// New display name for the wallet
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -196,7 +206,7 @@ enum AccountCommands {
 
 #[derive(Subcommand)]
 enum CkbCommands {
-    /// Sign a CKB message
+    /// Sign a CKB transaction message: a signature in the form the CKB lock script expects
     Sign {
         /// CKB quantum lock script args (Account identifier)
         #[arg(short, long)]
@@ -210,18 +220,6 @@ enum CkbCommands {
         /// Path to serialized mock transaction file
         #[arg(short, long)]
         tx_file: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum WalletCommands {
-    /// List all wallets
-    List,
-    /// Rename the selected wallet
-    Rename {
-        /// New display name for the wallet
-        #[arg(long)]
-        to: String,
     },
 }
 
@@ -348,7 +346,7 @@ enum MsigCommands {
         #[arg(short, long, default_value = "signing_request.json")]
         output: String,
     },
-    /// Sign a signing request with a local key
+    /// Co-sign a signing request file with this wallet's keys
     Sign {
         /// Path to the signing request JSON file
         #[arg(short, long)]
@@ -611,7 +609,7 @@ fn find_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
         let entry = wallets.into_iter().next().unwrap();
         Ok((entry.id, entry.name))
     } else if wallets.is_empty() {
-        Err("No wallet found. Run 'init' first.".to_string())
+        Err("No wallet found. Run 'wallet create' first.".to_string())
     } else {
         Err("Multiple wallets exist. Specify --wallet <name>. Run 'wallet list' to see all wallets.".to_string())
     }
@@ -829,7 +827,7 @@ fn handle_dao_deposit(
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
     if !account.config.is_single_sig() {
         return Err(
-            "This account requires multiple signatures. Use `msig build-deposit` instead."
+            "This account requires multiple signatures. Use `multisig build-deposit` instead."
                 .to_string(),
         );
     }
@@ -894,7 +892,7 @@ fn handle_dao_prepare(
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
     if !account.config.is_single_sig() {
         return Err(
-            "This account requires multiple signatures. Use `msig build-prepare` instead."
+            "This account requires multiple signatures. Use `multisig build-prepare` instead."
                 .to_string(),
         );
     }
@@ -954,7 +952,7 @@ fn handle_dao_withdraw(
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
     if !account.config.is_single_sig() {
         return Err(
-            "This account requires multiple signatures. Use `msig build-withdraw` instead."
+            "This account requires multiple signatures. Use `multisig build-withdraw` instead."
                 .to_string(),
         );
     }
@@ -1015,7 +1013,7 @@ fn handle_transfer(
 
     if !account.config.is_single_sig() {
         return Err(
-            "This account requires multiple signatures. Use `msig build-transfer` instead."
+            "This account requires multiple signatures. Use `multisig build-transfer` instead."
                 .to_string(),
         );
     }
@@ -1546,75 +1544,75 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init {
-            variant,
-            keychain,
-            fido2,
-            trezor,
-        } => {
-            let variant = parse_variant(&variant)?;
-            if trezor && (keychain || fido2) {
-                return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
-            }
-            let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
+        Commands::Wallet { command } => match command {
+            WalletCommands::Create {
+                variant,
+                keychain,
+                fido2,
+                trezor,
+            } => {
+                let variant = parse_variant(&variant)?;
+                if trezor && (keychain || fido2) {
+                    return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
+                }
+                let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
 
-            // A Trezor wallet keeps no seed here, so it skips the seed steps.
-            if trezor {
+                // A Trezor wallet keeps no seed here, so it skips the seed steps.
+                if trezor {
+                    eprintln!(
+                        "Initializing Trezor wallet '{}' with variant: {}",
+                        name, variant
+                    );
+                    init_with_trezor(wallet_id, &name, variant)?;
+                    eprintln!("✓ Trezor wallet created");
+                    eprintln!("Run 'account new' to add its first account from the device");
+                    return Ok(());
+                }
+
+                let vault = KeyVault::new(variant, wallet_id);
+
+                eprintln!("Initializing wallet '{}' with variant: {}", name, variant);
                 eprintln!(
-                    "Initializing Trezor wallet '{}' with variant: {}",
-                    name, variant
+                    "Required mnemonic words: {}",
+                    variant.required_bip39_size_in_word_total()
                 );
-                init_with_trezor(wallet_id, &name, variant)?;
-                eprintln!("✓ Trezor wallet created");
-                eprintln!("Run 'account new' to add its first account from the device");
-                return Ok(());
+
+                let auth = if keychain && fido2 {
+                    return Err("Cannot use both --keychain and --fido2.".to_string());
+                } else if fido2 {
+                    init_with_fido2(&vault, &name)?
+                } else if keychain {
+                    init_with_keychain(&vault, &name)?
+                } else {
+                    let password = prompt_for_input("Enter password: ")?;
+                    let confirm = prompt_for_input("Confirm password: ")?;
+                    if password != confirm {
+                        return Err("Passwords do not match".to_string());
+                    }
+
+                    match qpv2_core::utilities::validate_password(&password) {
+                        Ok(strength) => eprintln!("Password strength: {} bits", strength),
+                        Err(e) => {
+                            return Err(format!("Password validation failed: {}", e));
+                        }
+                    }
+
+                    vault.generate_master_seed(
+                        AuthKey::Password(password.clone()),
+                        AuthMethod::Password,
+                        &name,
+                        false,
+                    )?;
+                    AuthKey::Password(password)
+                };
+                eprintln!("✓ Master seed generated successfully");
+                eprintln!(
+                    "⚠️  Make sure to backup your seed phrase using the 'wallet export' command"
+                );
+                create_first_account(&vault, auth)?;
             }
 
-            let vault = KeyVault::new(variant, wallet_id);
-
-            eprintln!("Initializing wallet '{}' with variant: {}", name, variant);
-            eprintln!(
-                "Required mnemonic words: {}",
-                variant.required_bip39_size_in_word_total()
-            );
-
-            let auth = if keychain && fido2 {
-                return Err("Cannot use both --keychain and --fido2.".to_string());
-            } else if fido2 {
-                init_with_fido2(&vault, &name)?
-            } else if keychain {
-                init_with_keychain(&vault, &name)?
-            } else {
-                let password = prompt_for_input("Enter password: ")?;
-                let confirm = prompt_for_input("Confirm password: ")?;
-                if password != confirm {
-                    return Err("Passwords do not match".to_string());
-                }
-
-                match qpv2_core::utilities::validate_password(&password) {
-                    Ok(strength) => eprintln!("Password strength: {} bits", strength),
-                    Err(e) => {
-                        return Err(format!("Password validation failed: {}", e));
-                    }
-                }
-
-                vault.generate_master_seed(
-                    AuthKey::Password(password.clone()),
-                    AuthMethod::Password,
-                    &name,
-                    false,
-                )?;
-                AuthKey::Password(password)
-            };
-            eprintln!("✓ Master seed generated successfully");
-            eprintln!(
-                "⚠️  Make sure to backup your seed phrase using the 'mnemonic export' command"
-            );
-            create_first_account(&vault, auth)?;
-        }
-
-        Commands::Mnemonic { command } => match command {
-            MnemonicCommands::Import {
+            WalletCommands::Import {
                 variant,
                 seed_file,
                 keychain,
@@ -1668,7 +1666,7 @@ fn run() -> Result<(), String> {
                 create_first_account(&vault, auth)?;
             }
 
-            MnemonicCommands::Export { output } => {
+            WalletCommands::Export { output } => {
                 let (wallet_id, _) = find_wallet(&cli.wallet)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
@@ -1693,6 +1691,68 @@ fn run() -> Result<(), String> {
                     }
                     println!("{}", &*seed_phrase);
                 }
+            }
+
+            WalletCommands::Delete => {
+                let (wallet_id, name) = find_wallet(&cli.wallet)?;
+                eprint!(
+                    "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
+                    name
+                );
+
+                let mut confirmation = String::new();
+                io::stdin()
+                    .read_line(&mut confirmation)
+                    .map_err(|e| e.to_string())?;
+
+                if confirmation.trim().to_lowercase() == "yes" {
+                    let _ = keychain::delete_key(wallet_id);
+                    KeyVault::remove_wallet(wallet_id)?;
+                    eprintln!("✓ Wallet '{}' removed", name);
+                } else {
+                    eprintln!("Operation cancelled");
+                }
+            }
+
+            WalletCommands::List => {
+                let wallets = KeyVault::list_wallets()?;
+                if wallets.is_empty() {
+                    eprintln!("No wallets found. Run 'wallet create' to create one.");
+                } else {
+                    println!("Wallets ({}):\n", wallets.len());
+                    for entry in &wallets {
+                        let wallet_info = KeyVault::get_meta(entry.id)?;
+                        let accounts = KeyVault::get_all_lock_args(entry.id)?;
+                        let data_path =
+                            qpv2_core::db::get_wallet_dir(entry.id).map_err(|e| e.to_string())?;
+
+                        let auth_method_display = match wallet_info.auth_method {
+                            AuthMethod::Password => "Password".to_string(),
+                            AuthMethod::Keychain => keychain::display_name().to_string(),
+                            AuthMethod::Fido2 { .. } => "FIDO2".to_string(),
+                            // The model already names the device, e.g.
+                            // "Trezor Safe 7".
+                            AuthMethod::Trezor { ref model } => model.clone(),
+                        };
+
+                        println!("  [{}] {}", entry.id, entry.name);
+                        println!("      Variant               : {}", wallet_info.spx_variant);
+                        println!("      Authentication        : {}", auth_method_display);
+                        println!(
+                            "      Single-sig convention : {}",
+                            wallet_info.single_sig_convention
+                        );
+                        println!("      Accounts              : {}", accounts.len());
+                        println!("      Path                  : {}", data_path.display());
+                        println!();
+                    }
+                }
+            }
+
+            WalletCommands::Rename { to } => {
+                let (wallet_id, old_name) = find_wallet(&cli.wallet)?;
+                qpv2_core::db::wallets::rename_wallet(wallet_id, &to).map_err(|e| e.to_string())?;
+                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
             }
         },
 
@@ -1932,7 +1992,7 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Msig {
+        Commands::Multisig {
             network,
             rpc_url,
             command,
@@ -2033,69 +2093,6 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-
-        Commands::Delete => {
-            let (wallet_id, name) = find_wallet(&cli.wallet)?;
-            eprint!(
-                "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
-                name
-            );
-
-            let mut confirmation = String::new();
-            io::stdin()
-                .read_line(&mut confirmation)
-                .map_err(|e| e.to_string())?;
-
-            if confirmation.trim().to_lowercase() == "yes" {
-                let _ = keychain::delete_key(wallet_id);
-                KeyVault::remove_wallet(wallet_id)?;
-                eprintln!("✓ Wallet '{}' removed", name);
-            } else {
-                eprintln!("Operation cancelled");
-            }
-        }
-
-        Commands::Wallet { command } => match command {
-            WalletCommands::List => {
-                let wallets = KeyVault::list_wallets()?;
-                if wallets.is_empty() {
-                    eprintln!("No wallets found. Run 'init' to create one.");
-                } else {
-                    println!("Wallets ({}):\n", wallets.len());
-                    for entry in &wallets {
-                        let wallet_info = KeyVault::get_meta(entry.id)?;
-                        let accounts = KeyVault::get_all_lock_args(entry.id)?;
-                        let data_path =
-                            qpv2_core::db::get_wallet_dir(entry.id).map_err(|e| e.to_string())?;
-
-                        let auth_method_display = match wallet_info.auth_method {
-                            AuthMethod::Password => "Password".to_string(),
-                            AuthMethod::Keychain => keychain::display_name().to_string(),
-                            AuthMethod::Fido2 { .. } => "FIDO2".to_string(),
-                            // The model already names the device, e.g.
-                            // "Trezor Safe 7".
-                            AuthMethod::Trezor { ref model } => model.clone(),
-                        };
-
-                        println!("  [{}] {}", entry.id, entry.name);
-                        println!("      Variant               : {}", wallet_info.spx_variant);
-                        println!("      Authentication        : {}", auth_method_display);
-                        println!(
-                            "      Single-sig convention : {}",
-                            wallet_info.single_sig_convention
-                        );
-                        println!("      Accounts              : {}", accounts.len());
-                        println!("      Path                  : {}", data_path.display());
-                        println!();
-                    }
-                }
-            }
-            WalletCommands::Rename { to } => {
-                let (wallet_id, old_name) = find_wallet(&cli.wallet)?;
-                qpv2_core::db::wallets::rename_wallet(wallet_id, &to).map_err(|e| e.to_string())?;
-                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
-            }
-        },
     }
 
     Ok(())
