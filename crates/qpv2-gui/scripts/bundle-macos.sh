@@ -75,12 +75,16 @@ cargo clean -p qpv2-gui $CARGO_FLAGS
 rm -rf "$TARGET_DIR/pinentry-mac.app"
 cargo build -p qpv2-gui $CARGO_FLAGS
 
+# The two vendored projects are built from inside their own folders. rustup
+# picks the Rust version from the folder cargo runs in, so this builds each
+# with the version its own rust-toolchain file pins, the one its authors
+# test with. Pointing cargo at them from here with --manifest-path built
+# them with this project's Rust instead.
 LIGHT_CLIENT_NAME="ckb-light-client"
 LIGHT_CLIENT_SRC="$PROJECT_ROOT/vendor/ckb-light-client"
 LIGHT_CLIENT_BIN="$LIGHT_CLIENT_SRC/target/$BUILD_TYPE/$LIGHT_CLIENT_NAME"
 echo "==> Building $LIGHT_CLIENT_NAME ($BUILD_TYPE)..."
-cargo build -p $LIGHT_CLIENT_NAME $CARGO_FLAGS \
-    --manifest-path "$LIGHT_CLIENT_SRC/Cargo.toml"
+(cd "$LIGHT_CLIENT_SRC" && cargo build -p $LIGHT_CLIENT_NAME $CARGO_FLAGS)
 
 if [ ! -f "$LIGHT_CLIENT_BIN" ]; then
     echo "ERROR: $LIGHT_CLIENT_NAME binary not found at $LIGHT_CLIENT_BIN"
@@ -91,8 +95,7 @@ FULL_NODE_NAME="ckb"
 FULL_NODE_SRC="$PROJECT_ROOT/vendor/ckb"
 FULL_NODE_BIN="$FULL_NODE_SRC/target/$BUILD_TYPE/$FULL_NODE_NAME"
 echo "==> Building $FULL_NODE_NAME ($BUILD_TYPE)..."
-cargo build -p $FULL_NODE_NAME $CARGO_FLAGS \
-    --manifest-path "$FULL_NODE_SRC/Cargo.toml"
+(cd "$FULL_NODE_SRC" && cargo build -p $FULL_NODE_NAME $CARGO_FLAGS)
 
 if [ ! -f "$FULL_NODE_BIN" ]; then
     echo "ERROR: $FULL_NODE_NAME binary not found at $FULL_NODE_BIN"

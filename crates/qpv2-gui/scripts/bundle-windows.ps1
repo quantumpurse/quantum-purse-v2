@@ -37,12 +37,22 @@ $TargetDir  = Join-Path $ProjectRoot "target\$BuildType"
 $PkgName    = 'qpv2-gui-windows-x86_64'
 $PkgDir     = Join-Path $TargetDir $PkgName
 
+# Runs `cargo build` from inside $WorkDir. rustup picks the Rust version
+# from the folder cargo runs in, so a vendored project built from its own
+# folder gets the version its rust-toolchain file pins, the one its authors
+# test with. Pointing cargo at it from the project root with --manifest-path
+# built it with this project's Rust instead.
 function Invoke-Cargo {
-    param([string[]]$ExtraArgs)
+    param([string[]]$ExtraArgs, [string]$WorkDir = $ProjectRoot)
     $a = @('build') + $ExtraArgs
     if ($Release) { $a += '--release' }
-    & cargo @a
-    if ($LASTEXITCODE -ne 0) { throw "cargo $($a -join ' ') failed" }
+    Push-Location $WorkDir
+    try {
+        & cargo @a
+        if ($LASTEXITCODE -ne 0) { throw "cargo $($a -join ' ') failed in $WorkDir" }
+    } finally {
+        Pop-Location
+    }
 }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -83,10 +93,10 @@ Write-Host "==> Building $BinaryName ($BuildType)..."
 Invoke-Cargo @('-p', 'qpv2-gui')
 
 Write-Host "==> Building ckb-light-client ($BuildType)..."
-Invoke-Cargo @('-p', 'ckb-light-client', '--manifest-path', (Join-Path $ProjectRoot 'vendor\ckb-light-client\Cargo.toml'))
+Invoke-Cargo @('-p', 'ckb-light-client') (Join-Path $ProjectRoot 'vendor\ckb-light-client')
 
 Write-Host "==> Building ckb ($BuildType)..."
-Invoke-Cargo @('-p', 'ckb', '--manifest-path', (Join-Path $ProjectRoot 'vendor\ckb\Cargo.toml'))
+Invoke-Cargo @('-p', 'ckb') (Join-Path $ProjectRoot 'vendor\ckb')
 
 $GuiBin   = Join-Path $TargetDir "$BinaryName.exe"
 $LightBin = Join-Path $ProjectRoot "vendor\ckb-light-client\target\$BuildType\ckb-light-client.exe"

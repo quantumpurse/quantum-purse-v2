@@ -257,15 +257,15 @@ jobs:
     - name: Build GUI
       run: cargo build -p qpv2-gui --release
 
+    # The two vendored projects are built from inside their own folders, so
+    # rustup uses the Rust version each one's rust-toolchain file pins.
     - name: Build ckb-light-client
-      run: |
-        cargo build -p ckb-light-client --release \
-          --manifest-path vendor/ckb-light-client/Cargo.toml
+      working-directory: vendor/ckb-light-client
+      run: cargo build -p ckb-light-client --release
 
     - name: Build ckb
-      run: |
-        cargo build -p ckb --release \
-          --manifest-path vendor/ckb/Cargo.toml
+      working-directory: vendor/ckb
+      run: cargo build -p ckb --release
 
     - name: Package
       run: |
@@ -318,15 +318,15 @@ jobs:
     - name: Build GUI
       run: cargo build -p qpv2-gui --release
 
+    # The two vendored projects are built from inside their own folders, so
+    # rustup uses the Rust version each one's rust-toolchain file pins.
     - name: Build ckb-light-client
-      run: |
-        cargo build -p ckb-light-client --release `
-          --manifest-path vendor/ckb-light-client/Cargo.toml
+      working-directory: vendor/ckb-light-client
+      run: cargo build -p ckb-light-client --release
 
     - name: Build ckb
-      run: |
-        cargo build -p ckb --release `
-          --manifest-path vendor/ckb/Cargo.toml
+      working-directory: vendor/ckb
+      run: cargo build -p ckb --release
 
     - name: Package
       shell: pwsh
