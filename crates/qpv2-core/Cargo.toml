@@ -37,7 +37,6 @@ ckb-types = "=1.0.1"
 ckb-gen-types = { version = "1.0.2", default-features = false }
 ckb-jsonrpc-types = "=1.0.2"
 anyhow = "1.0.102"
-thiserror = "2.0.18"
 dirs = "6.0.0"
 tracing = "0.1.44"
 pinentry = "0.8.0"
