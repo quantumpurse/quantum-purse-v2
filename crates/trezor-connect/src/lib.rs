@@ -24,7 +24,7 @@ pub use device::{
     TrezorSession, TREZOR_CONVENTION,
 };
 pub use error::TrezorSignerError;
-pub use link::{probe_link, DeviceStatus};
+pub use link::{ensure_connected, probe_link, DeviceStatus};
 pub use stream::SignedWitness;
 pub use thp::pairing::{NoInteraction, PairingUx, PinentryPairing, StdinPairing};
 

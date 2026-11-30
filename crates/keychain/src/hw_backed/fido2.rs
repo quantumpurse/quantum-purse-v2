@@ -73,6 +73,26 @@ pub fn list_devices() -> Vec<HidInfo> {
     get_fidokey_devices()
 }
 
+/// What the user is told when no security key is plugged in.
+const NO_KEY: &str = "No FIDO2 security key detected. Is your device connected and unlocked?";
+
+/// Fails, with the message a request to an absent key would give, when no
+/// security key is plugged in. Lets a caller say so before it asks the user
+/// for anything else.
+///
+/// The scan panics if hidapi can't start. A caller is on its own thread
+/// here, which for the app is the one that draws its window, so the panic
+/// is caught and reported as an error instead of ending the process.
+pub fn ensure_connected() -> Result<(), String> {
+    let keys = std::panic::catch_unwind(get_fidokey_devices).map_err(|_| {
+        "Could not scan USB for a FIDO2 security key: the USB layer failed to start.".to_string()
+    })?;
+    if keys.is_empty() {
+        return Err(NO_KEY.to_string());
+    }
+    Ok(())
+}
+
 /// Makes the app's first USB scan, from the main thread. Call once at startup.
 ///
 /// On macOS, hidapi (C) ties its global device manager to the event loop of
@@ -370,7 +390,7 @@ fn map_err(e: impl std::fmt::Display) -> String {
     if let Some((_, said)) = ERR_MSGS.iter().find(|(code, _)| msg.contains(code)) {
         said.to_string()
     } else if msg.contains("not found") || msg.contains("No device") {
-        "No FIDO2 security key detected. Is your device connected and unlocked?".to_string()
+        NO_KEY.to_string()
     } else {
         format!("FIDO2 error: {}", msg)
     }

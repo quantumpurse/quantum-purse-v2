@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::thp::transport::{scan_usb, EMULATOR_PORT, TREZOR_VID_PID, USB_INTERFACE};
+use crate::TrezorSignerError;
 
 /// Serializes everything that touches the device. Held for the lifetime of a
 /// [`crate::TrezorSession`]; `try_lock`ed by the probe.
@@ -131,6 +132,20 @@ pub fn probe_link() -> DeviceStatus {
     }
 }
 
+/// Fails with [`TrezorSignerError::NoDevice`] when no Trezor is plugged in and
+/// no emulator is listening: the answer [`crate::open`] gives for the same
+/// case, without opening a session or prompting on a device. Lets a caller
+/// say so before it asks the user for anything else.
+///
+/// A device that is there passes even when it is busy, because only a real
+/// connect can say what holds it.
+pub fn ensure_connected() -> Result<(), TrezorSignerError> {
+    match probe_link() {
+        DeviceStatus::Absent => Err(TrezorSignerError::NoDevice),
+        _ => Ok(()),
+    }
+}
+
 /// Claim the interface and release it immediately. Claiming is the only way to
 /// learn whether another application already owns it — enumeration alone cannot
 /// tell, which is exactly the case where the user has Trezor Suite open.
@@ -187,7 +202,7 @@ fn probe_usb(bus: u8, address: u8) -> DeviceStatus {
 /// Note the emulator's socket replies to whoever sent last, so any traffic here
 /// briefly redirects its replies to us. That is why this only runs under the
 /// device guard: with no session of ours open, there are no replies to steal.
-fn emulator_listening() -> bool {
+pub(crate) fn emulator_listening() -> bool {
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
         return false;
     };

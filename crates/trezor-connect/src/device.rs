@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use qpv2_core::types::{MultisigConfig, SingleSigConvention, SphincsPlusAccount, SpxVariant};
 
-use crate::link::acquire_session_guard;
+use crate::link::{acquire_session_guard, emulator_listening};
 use crate::thp::pairing::{NoInteraction, PairingUx};
 use crate::thp::transport::{
     scan_usb, Transport, UdpTransport, UsbLocation, UsbTransport, EMULATOR_PORT,
@@ -112,8 +112,9 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 
 /// Open the reachable device: the physical Trezor on the USB bus, or the
 /// local emulator when there is none. More than one Trezor on the bus is an
-/// error. Set `QPV2_TREZOR_EMULATOR=1` to skip the USB scan and force the
-/// emulator.
+/// error, and so is none with no emulator listening
+/// ([`TrezorSignerError::NoDevice`]). Set `QPV2_TREZOR_EMULATOR=1` to skip
+/// the USB scan and force the emulator.
 ///
 /// A first-time connection to production firmware runs code-entry pairing;
 /// `ux` supplies the 6-digit code the device displays. Paired devices skip
@@ -133,6 +134,14 @@ pub fn open(ux: &mut dyn PairingUx) -> Result<TrezorSession, TrezorSignerError> 
         if let Some(loc) = found.pop() {
             return open_transport(Box::new(UsbTransport::connect(loc)?), ux, guard);
         }
+    }
+    // Only the emulator is left. With nothing bound to its port there is no
+    // device at all, so say that. Left to the session, its first packet would
+    // go unanswered and be reported as a device that is there but silent,
+    // asking the user to unlock a Trezor that isn't plugged in. The guard is
+    // held, as the ping requires.
+    if !emulator_listening() {
+        return Err(TrezorSignerError::NoDevice);
     }
     open_transport(emulator_transport(EMULATOR_PORT)?, ux, guard)
 }
