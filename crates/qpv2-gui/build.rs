@@ -56,10 +56,29 @@ fn set_windows_main_stack() {
     }
 }
 
+/// `target/{debug,release}`: where the binaries go, and so where the staged
+/// pinentry has to be.
+///
+/// Cargo tells a build script only `OUT_DIR`, which sits under that folder's
+/// `build` folder at a depth cargo has changed between versions:
+/// `build/<pkg>-<hash>/out` up to 1.97, `build/<pkg>/<hash>/out` by 1.100. So
+/// the `build` folder is found by name, not by counting levels up, which
+/// staged pinentry one folder too deep after the change.
 fn profile_dir() -> Option<PathBuf> {
-    let out_dir = std::env::var_os("OUT_DIR")?;
-    let out = PathBuf::from(out_dir);
-    out.ancestors().nth(3).map(|d| d.to_path_buf())
+    let out = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    let profile = out
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(|build| build.parent())
+        .map(|dir| dir.to_path_buf());
+    if profile.is_none() {
+        println!(
+            "cargo:warning=No `build` folder above OUT_DIR ({}), so the target \
+			 folder is unknown and pinentry is not staged.",
+            out.display()
+        );
+    }
+    profile
 }
 
 fn workspace_root() -> Option<PathBuf> {
