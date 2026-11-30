@@ -51,9 +51,9 @@ enum Commands {
     },
     /// Generate raw SPHINCS+ signature for any message. Prints the signature, then the public key, one per line
     Sign {
-        /// Account identifier (CKB quantum lock args). Run `qp account list` to see all accounts
+        /// Account lock args (from `account list`)
         #[arg(short, long)]
-        identifier: String,
+        lock_args: String,
         /// Message to sign (hex-encoded)
         #[arg(short, long)]
         message: String,
@@ -1821,10 +1821,7 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Sign {
-            identifier,
-            message,
-        } => {
+        Commands::Sign { lock_args, message } => {
             let (wallet_id, _) = find_wallet(&cli.wallet)?;
             let variant = KeyVault::get_spx_variant(wallet_id)?;
             let vault = KeyVault::new(variant, wallet_id);
@@ -1832,7 +1829,7 @@ fn run() -> Result<(), String> {
             let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
             let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
-            let (signature, pub_key) = vault.raw_sign(auth, None, identifier, message_bytes)?;
+            let (signature, pub_key) = vault.raw_sign(auth, None, lock_args, message_bytes)?;
             print_result("Signature", hex::encode(signature));
             print_result("Public Key", hex::encode(pub_key));
         }
