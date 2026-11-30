@@ -49,6 +49,63 @@ struct NetworkArg {
     rpc_url: Option<String>,
 }
 
+/// The file a signing request goes to when no `--output` names one. The
+/// help text of `--output` below repeats the name, as a help text can't
+/// read a constant: change both together.
+const DEFAULT_REQUEST_FILE: &str = "signing_request.json";
+
+/// The `--output` and `--force` arguments of the commands that send. They
+/// apply to a multisig account only: its transaction can't be sent by one
+/// signer, so it is written to a signing request file for all of them.
+#[derive(clap::Args)]
+struct RequestFileArg {
+    /// File for the signing request a multisig account gets [default: signing_request.json]
+    #[arg(short, long)]
+    output: Option<String>,
+    /// Replace the signing request file if it already exists
+    #[arg(long)]
+    force: bool,
+}
+
+impl RequestFileArg {
+    /// The file `account`'s signing request goes to, or `None` for a
+    /// single-sig account, whose transaction is sent instead.
+    ///
+    /// Checked before any work is done: a single-sig account refuses the
+    /// two arguments, which mean nothing for it, and a multisig account
+    /// refuses a file that already exists.
+    fn path_for(
+        &self,
+        account: &qpv2_core::types::SphincsPlusAccount,
+    ) -> Result<Option<&str>, String> {
+        if account.config.is_single_sig() {
+            if self.output.is_some() || self.force {
+                return Err(
+                    "--output and --force apply only to a multisig account, whose transaction is written to a signing request file. This account is single-sig, so its transaction is sent."
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
+        let path = self.output.as_deref().unwrap_or(DEFAULT_REQUEST_FILE);
+        refuse_overwrite(path, self.force)?;
+        Ok(Some(path))
+    }
+}
+
+/// Refuses to write `path` when it exists, unless `force` is set. A signing
+/// request that signers already hold, or a response a signer already made,
+/// is work to redo once replaced.
+fn refuse_overwrite(path: &str, force: bool) -> Result<(), String> {
+    if !force && std::path::Path::new(path).exists() {
+        return Err(format!(
+            "'{}' already exists. Use --force to replace it, or --output to write another file.",
+            path
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Wallet operations (create/import/export/delete/list/rename)
@@ -63,7 +120,10 @@ enum Commands {
         #[command(subcommand)]
         command: AccountCommands,
     },
-    /// Send CKB from an account (single-sig or 1-of-1 multisig)
+    /// Send CKB from an account
+    ///
+    /// A single-sig account signs and sends. A multisig account gets a
+    /// signing request file for its signers instead: see `qp multisig`.
     Transfer {
         #[command(flatten)]
         wallet: WalletArg,
@@ -80,8 +140,13 @@ enum Commands {
         fee_rate: u64,
         #[command(flatten)]
         network: NetworkArg,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
-    /// NervosDAO operations (single-sig)
+    /// NervosDAO operations (list/deposit/prepare/withdraw)
+    ///
+    /// A single-sig account signs and sends. A multisig account gets a
+    /// signing request file for its signers instead: see `qp multisig`.
     Dao {
         #[command(flatten)]
         wallet: WalletArg,
@@ -90,11 +155,13 @@ enum Commands {
         #[command(subcommand)]
         command: DaoCommands,
     },
-    /// Multisig transaction operations (build, sign, submit)
+    /// Co-sign and send a multisig account's transactions (sign/submit)
+    ///
+    /// `transfer` and the `dao` commands write a signing request file for a
+    /// multisig account. Each signer runs `sign` on it, and `submit` sends
+    /// the transaction once enough of them have.
     #[command(visible_alias = "msig")]
     Multisig {
-        #[command(flatten)]
-        wallet: WalletArg,
         #[command(flatten)]
         network: NetworkArg,
         #[command(subcommand)]
@@ -276,6 +343,8 @@ enum DaoCommands {
         /// Fee rate (shannons per 1000 bytes)
         #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
     /// Prepare a DAO withdrawal (phase 1)
     Prepare {
@@ -287,6 +356,8 @@ enum DaoCommands {
         /// Fee rate (shannons per 1000 bytes)
         #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
     /// Complete a DAO withdrawal (phase 2)
     Withdraw {
@@ -298,85 +369,31 @@ enum DaoCommands {
         /// Fee rate (shannons per 1000 bytes)
         #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
 }
 
 #[derive(Subcommand)]
 enum MsigCommands {
-    /// Build an unsigned transfer and output a signing request
-    BuildTransfer {
-        #[command(flatten)]
-        account: AccountArg,
-        /// Recipient CKB address (bech32m)
-        #[arg(long)]
-        to: String,
-        /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(long)]
-        amount: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Build an unsigned DAO deposit and output a signing request
-    BuildDeposit {
-        #[command(flatten)]
-        account: AccountArg,
-        /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(long)]
-        amount: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Build an unsigned DAO prepare (phase 1) and output a signing request
-    BuildPrepare {
-        #[command(flatten)]
-        account: AccountArg,
-        /// The deposit cell, as `dao list` prints it: <tx-hash>:<index>
-        #[arg(long)]
-        cell: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Build an unsigned DAO withdraw (phase 2) and output a signing request
-    BuildWithdraw {
-        #[command(flatten)]
-        account: AccountArg,
-        /// The prepared cell, as `dao list` prints it: <tx-hash>:<index>
-        #[arg(long)]
-        cell: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
     /// Co-sign a signing request file with this wallet's keys
     Sign {
-        /// Path to the signing request JSON file
-        #[arg(long)]
+        #[command(flatten)]
+        wallet: WalletArg,
+        /// The signing request file
         request: String,
         /// Output file for the signing response JSON. A wallet holding several
         /// of the request's keys signs with each; all the signatures go in
         /// this one file
         #[arg(short, long, default_value = "signing_response.json")]
         output: String,
+        /// Replace the signing response file if it already exists
+        #[arg(long)]
+        force: bool,
     },
     /// Assemble co-signer responses and submit the signed transaction
     Submit {
-        /// Path to the signing request JSON file
-        #[arg(long)]
+        /// The signing request file
         request: String,
         /// Path to one signing response JSON file. Repeat the flag for each response
         #[arg(long)]
@@ -859,22 +876,84 @@ fn submit_transaction(
     }
 }
 
-fn handle_dao_deposit(
+/// What every sending command needs: the wallet and account, the fee, the
+/// chain, and where a multisig account's signing request goes. Grouping
+/// them keeps each handler's own parameter list short.
+struct SendCtx<'a> {
     wallet_id: u32,
-    lock_args: &str,
-    amount: &str,
+    lock_args: &'a str,
     fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
+    network: &'a str,
+    rpc_url: &'a Option<String>,
+    request_file: &'a RequestFileArg,
+}
+
+/// The multisig half of a sending command. One signer can't send a multisig
+/// account's transaction, so the built transaction is written to a signing
+/// request file for all of them, with what to do next. Nothing is sent.
+fn write_signing_request(
+    qp_client: &ckb_node::QpClient,
+    unsigned_tx: &ckb_types::core::TransactionView,
+    account: &qpv2_core::types::SphincsPlusAccount,
+    metadata: qpv2_core::types::SigningMetadata,
+    needs_headers: bool,
+    path: &str,
 ) -> Result<(), String> {
+    eprintln!("Fetching input cells...");
+    let input_cells = ckb_node::tx_builder::fetch_input_cells(qp_client, unsigned_tx)
+        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+
+    // Only completing a DAO withdrawal needs headers.
+    let headers = if needs_headers {
+        eprintln!("Fetching header dependencies...");
+        ckb_node::tx_builder::fetch_header_deps(qp_client, unsigned_tx)
+            .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
+    } else {
+        Vec::new()
+    };
+
+    eprintln!("Computing signing message...");
+    let request = qpv2_core::types::SigningRequest::new(
+        unsigned_tx,
+        &input_cells,
+        &account.config,
+        0,
+        qp_client.is_mainnet(),
+        metadata,
+        &headers,
+    )
+    .map_err(|e| format!("Failed to build signing request: {}", e))?;
+
+    let json = serde_json::to_string_pretty(&request)
+        .map_err(|e| format!("JSON serialization failed: {}", e))?;
+    fs::write(path, &json).map_err(|e| format!("Failed to write {}: {}", path, e))?;
+
+    eprintln!(
+        "This is a {}-of-{} multisig account, so nothing was sent.",
+        account.config.threshold(),
+        account.config.signers().len()
+    );
+    eprintln!("Message: {}", request.signing_message());
+    eprintln!(
+        "Next: each signer runs `qp multisig sign {}`, then `qp multisig submit {} --response <file>...`",
+        path, path
+    );
+    print_result("Signing request written to", path);
+    Ok(())
+}
+
+fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `multisig build-deposit` instead."
-                .to_string(),
-        );
-    }
+    let request_path = request_file.path_for(&account)?;
     // Integer parsing — f64 mis-converts amounts by a shannon
     // (see BACKLOG.md).
     let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
@@ -891,6 +970,16 @@ fn handle_dao_deposit(
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_deposit(&from_address, capacity_sh, fee_rate)
         .map_err(|e| format!("Failed to build DAO deposit: {}", e))?;
+
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: Some(amount.to_string()),
+            tx_type: "DAO deposit".to_string(),
+        };
+        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+    }
 
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
@@ -923,23 +1012,18 @@ fn handle_dao_deposit(
     Ok(())
 }
 
-fn handle_dao_prepare(
-    wallet_id: u32,
-    lock_args: &str,
-    tx_hash: &str,
-    index: u32,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
+fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `multisig build-prepare` instead."
-                .to_string(),
-        );
-    }
+    let request_path = request_file.path_for(&account)?;
 
     let max_witness_lock_size = account.config.max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
@@ -951,6 +1035,16 @@ fn handle_dao_prepare(
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_request_withdraw(&from_address, vec![out_point], fee_rate)
         .map_err(|e| format!("Failed to build DAO prepare: {}", e))?;
+
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: "DAO prepare".to_string(),
+        };
+        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+    }
 
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
@@ -983,23 +1077,18 @@ fn handle_dao_prepare(
     Ok(())
 }
 
-fn handle_dao_withdraw(
-    wallet_id: u32,
-    lock_args: &str,
-    tx_hash: &str,
-    index: u32,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
+fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `multisig build-withdraw` instead."
-                .to_string(),
-        );
-    }
+    let request_path = request_file.path_for(&account)?;
 
     let max_witness_lock_size = account.config.max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
@@ -1011,6 +1100,16 @@ fn handle_dao_withdraw(
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_withdraw(&from_address, vec![out_point], fee_rate)
         .map_err(|e| format!("Failed to build DAO withdraw: {}", e))?;
+
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: "DAO withdraw".to_string(),
+        };
+        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, true, path);
+    }
 
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
@@ -1043,24 +1142,18 @@ fn handle_dao_withdraw(
     Ok(())
 }
 
-fn handle_transfer(
-    wallet_id: u32,
-    lock_args: &str,
-    to: &str,
-    amount: &str,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
+fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
         .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `multisig build-transfer` instead."
-                .to_string(),
-        );
-    }
+    let request_path = request_file.path_for(&account)?;
 
     // Integer parsing — f64 mis-converts amounts by a shannon
     // (see BACKLOG.md).
@@ -1092,6 +1185,16 @@ fn handle_transfer(
     let unsigned_tx = builder
         .build_unsigned_transfer(&from_address, &to_address, capacity_sh, fee_rate, None)
         .map_err(|e| format!("Failed to build transaction: {}", e))?;
+
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: Some(to.to_string()),
+            amount_ckb: Some(amount.to_string()),
+            tx_type: "Transfer".to_string(),
+        };
+        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+    }
 
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
@@ -1196,217 +1299,6 @@ fn add_new_trezor_account(
     KeyVault::add_hw_watch_only_account(wallet_id, account.clone())
         .map_err(|e| format!("Failed to store account: {}", e))?;
     Ok(account)
-}
-
-/// Shared context for the multisig `build-*` CLI handlers: the wallet,
-/// account selector, fee, output path, and network that every variant
-/// needs. Grouping them keeps each handler's own parameter list short.
-struct MsigBuildCtx<'a> {
-    wallet_id: u32,
-    lock_args: &'a str,
-    fee_rate: u64,
-    output: &'a str,
-    network: &'a str,
-    rpc_url: &'a Option<String>,
-}
-
-fn handle_msig_build_dao(
-    ctx: &MsigBuildCtx,
-    op: &str,
-    amount: &str,
-    tx_hash: Option<&str>,
-    index: u32,
-) -> Result<(), String> {
-    let &MsigBuildCtx {
-        wallet_id,
-        lock_args,
-        fee_rate,
-        output,
-        network,
-        rpc_url,
-    } = ctx;
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-
-    if account.config.is_single_sig() {
-        return Err(format!(
-            "This is a single-sig account. Use `dao {}` instead.",
-            op
-        ));
-    }
-
-    let max_witness_lock_size = account.config.max_witness_lock_size();
-    let qp_client = make_qp_client(network, rpc_url)?;
-    let is_mainnet = qp_client.is_mainnet();
-    let from_address = lock_args_to_address(lock_args, is_mainnet)?;
-
-    eprintln!("Building unsigned DAO {} transaction...", op);
-    let unsigned_tx = match op {
-        "deposit" => {
-            // Integer parsing — f64 mis-converts amounts by a
-            // shannon (see BACKLOG.md).
-            let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
-            if capacity_sh == 0 {
-                return Err("Amount must be greater than zero.".to_string());
-            }
-            ckb_node::tx_builder::QpDaoDepositBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_deposit(&from_address, capacity_sh, fee_rate)
-                .map_err(|e| format!("Failed to build DAO deposit: {}", e))?
-        }
-        "prepare" => {
-            let out_point = parse_out_point(tx_hash.ok_or("tx_hash required for prepare")?, index)?;
-            ckb_node::tx_builder::QpDaoPrepareBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_dao_request_withdraw(&from_address, vec![out_point], fee_rate)
-                .map_err(|e| format!("Failed to build DAO prepare: {}", e))?
-        }
-        "withdraw" => {
-            let out_point =
-                parse_out_point(tx_hash.ok_or("tx_hash required for withdraw")?, index)?;
-            ckb_node::tx_builder::QpDaoWithdrawBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_dao_withdraw(&from_address, vec![out_point], fee_rate)
-                .map_err(|e| format!("Failed to build DAO withdraw: {}", e))?
-        }
-        _ => return Err(format!("Unknown DAO operation: {}", op)),
-    };
-
-    eprintln!("Fetching input cells...");
-    let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    // Only completing a DAO withdrawal needs headers.
-    let headers = if op == "withdraw" {
-        eprintln!("Fetching header dependencies...");
-        ckb_node::tx_builder::fetch_header_deps(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
-    } else {
-        Vec::new()
-    };
-
-    let metadata = qpv2_core::types::SigningMetadata {
-        from_address: from_address.to_string(),
-        to_address: None,
-        amount_ckb: if op == "deposit" {
-            Some(amount.to_string())
-        } else {
-            None
-        },
-        tx_type: format!("DAO {}", op),
-    };
-
-    eprintln!("Computing signing message...");
-    let request = qpv2_core::types::SigningRequest::new(
-        &unsigned_tx,
-        &input_cells,
-        &account.config,
-        0,
-        is_mainnet,
-        metadata,
-        &headers,
-    )
-    .map_err(|e| format!("Failed to build signing request: {}", e))?;
-
-    let json = serde_json::to_string_pretty(&request)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    eprintln!("Signing request written to: {}", output);
-    eprintln!("Message: {}", request.signing_message());
-    eprintln!(
-        "Requires {} of {} signatures.",
-        account.config.threshold(),
-        account.config.signers().len()
-    );
-    Ok(())
-}
-
-fn handle_msig_build_transfer(ctx: &MsigBuildCtx, to: &str, amount: &str) -> Result<(), String> {
-    let &MsigBuildCtx {
-        wallet_id,
-        lock_args,
-        fee_rate,
-        output,
-        network,
-        rpc_url,
-    } = ctx;
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-
-    if account.config.is_single_sig() {
-        return Err("This is a single-sig account. Use `transfer` instead.".to_string());
-    }
-
-    let max_witness_lock_size = account.config.max_witness_lock_size();
-
-    let qp_client = make_qp_client(network, rpc_url)?;
-    let is_mainnet = qp_client.is_mainnet();
-
-    let from_address = lock_args_to_address(lock_args, is_mainnet)?;
-    let to_address: ckb_sdk::Address = to
-        .parse()
-        .map_err(|e| format!("Invalid recipient address: {}", e))?;
-    let expected_net = if is_mainnet {
-        ckb_sdk::NetworkType::Mainnet
-    } else {
-        ckb_sdk::NetworkType::Testnet
-    };
-    if to_address.network() != expected_net {
-        return Err("Recipient address is for the wrong network.".to_string());
-    }
-
-    // Integer parsing — f64 mis-converts amounts by a shannon
-    // (see BACKLOG.md).
-    let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
-    if capacity_sh == 0 {
-        return Err("Amount must be greater than zero.".to_string());
-    }
-
-    let builder = ckb_node::tx_builder::QpTransferBuilder::new(&qp_client)
-        .with_placeholder_lock_size(max_witness_lock_size);
-
-    eprintln!("Building unsigned transaction...");
-    let unsigned_tx = builder
-        .build_unsigned_transfer(&from_address, &to_address, capacity_sh, fee_rate, None)
-        .map_err(|e| format!("Failed to build transaction: {}", e))?;
-
-    eprintln!("Fetching input cells...");
-    let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    let metadata = qpv2_core::types::SigningMetadata {
-        from_address: from_address.to_string(),
-        to_address: Some(to.to_string()),
-        amount_ckb: Some(amount.to_string()),
-        tx_type: "Transfer".to_string(),
-    };
-
-    eprintln!("Computing signing message...");
-    let request = qpv2_core::types::SigningRequest::new(
-        &unsigned_tx,
-        &input_cells,
-        &account.config,
-        0,
-        is_mainnet,
-        metadata,
-        // Only completing a DAO withdrawal needs headers.
-        &[],
-    )
-    .map_err(|e| format!("Failed to build signing request: {}", e))?;
-
-    let json = serde_json::to_string_pretty(&request)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    eprintln!("Signing request written to: {}", output);
-    eprintln!("Message: {}", request.signing_message());
-    eprintln!(
-        "Requires {} of {} signatures.",
-        account.config.threshold(),
-        account.config.signers().len()
-    );
-    Ok(())
 }
 
 fn handle_msig_sign(
@@ -2005,10 +1897,20 @@ fn run() -> Result<(), String> {
             amount,
             fee_rate,
             network: NetworkArg { network, rpc_url },
+            request_file,
         } => {
             let (wallet_id, _) = find_wallet(&wallet.name)?;
             handle_transfer(
-                wallet_id, &lock_args, &to, &amount, fee_rate, &network, &rpc_url,
+                &SendCtx {
+                    wallet_id,
+                    lock_args: &lock_args,
+                    fee_rate,
+                    network: &network,
+                    rpc_url: &rpc_url,
+                    request_file: &request_file,
+                },
+                &to,
+                &amount,
             )?;
         }
 
@@ -2027,135 +1929,85 @@ fn run() -> Result<(), String> {
                     account: AccountArg { lock_args },
                     amount,
                     fee_rate,
+                    request_file,
                 } => {
                     handle_dao_deposit(
-                        wallet_id, &lock_args, &amount, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        &amount,
                     )?;
                 }
                 DaoCommands::Prepare {
                     account: AccountArg { lock_args },
                     cell,
                     fee_rate,
+                    request_file,
                 } => {
                     let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_prepare(
-                        wallet_id, &lock_args, tx_hash, index, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        tx_hash,
+                        index,
                     )?;
                 }
                 DaoCommands::Withdraw {
                     account: AccountArg { lock_args },
                     cell,
                     fee_rate,
+                    request_file,
                 } => {
                     let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_withdraw(
-                        wallet_id, &lock_args, tx_hash, index, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        tx_hash,
+                        index,
                     )?;
                 }
             }
         }
 
         Commands::Multisig {
-            wallet,
             network: NetworkArg { network, rpc_url },
             command,
-        } => {
-            let (wallet_id, _) = find_wallet(&wallet.name)?;
-
-            match command {
-                MsigCommands::BuildTransfer {
-                    account: AccountArg { lock_args },
-                    to,
-                    amount,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_transfer(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        &to,
-                        &amount,
-                    )?;
-                }
-                MsigCommands::BuildDeposit {
-                    account: AccountArg { lock_args },
-                    amount,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "deposit",
-                        &amount,
-                        None,
-                        0,
-                    )?;
-                }
-                MsigCommands::BuildPrepare {
-                    account: AccountArg { lock_args },
-                    cell,
-                    fee_rate,
-                    output,
-                } => {
-                    let (tx_hash, index) = parse_cell(&cell)?;
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "prepare",
-                        "0", // Unused: only the deposit op takes an amount.
-                        Some(tx_hash),
-                        index,
-                    )?;
-                }
-                MsigCommands::BuildWithdraw {
-                    account: AccountArg { lock_args },
-                    cell,
-                    fee_rate,
-                    output,
-                } => {
-                    let (tx_hash, index) = parse_cell(&cell)?;
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "withdraw",
-                        "0", // Unused: only the deposit op takes an amount.
-                        Some(tx_hash),
-                        index,
-                    )?;
-                }
-                MsigCommands::Sign { request, output } => {
-                    handle_msig_sign(wallet_id, &request, &output, &network)?;
-                }
-                MsigCommands::Submit { request, response } => {
-                    handle_msig_submit(&request, &response, &network, &rpc_url)?;
-                }
+        } => match command {
+            MsigCommands::Sign {
+                wallet,
+                request,
+                output,
+                force,
+            } => {
+                let (wallet_id, _) = find_wallet(&wallet.name)?;
+                // Before the unlock, so a signer isn't asked to sign for a
+                // response that then can't be written.
+                refuse_overwrite(&output, force)?;
+                handle_msig_sign(wallet_id, &request, &output, &network)?;
             }
-        }
+            // Submitting only combines the signers' responses and sends:
+            // it uses no wallet, so it takes none.
+            MsigCommands::Submit { request, response } => {
+                handle_msig_submit(&request, &response, &network, &rpc_url)?;
+            }
+        },
     }
 
     Ok(())
