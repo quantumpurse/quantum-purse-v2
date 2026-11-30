@@ -13,12 +13,18 @@ use std::io::{self, IsTerminal};
     after_help = "When the output is piped or redirected, a result is printed as its bare value, without its label."
 )]
 struct Cli {
-    /// Wallet name (optional for wallet create and wallet import — auto-generated if omitted; auto-selects if only one wallet exists)
-    #[arg(long, global = true)]
-    wallet: Option<String>,
-
     #[command(subcommand)]
     command: Commands,
+}
+
+/// The wallet a command works in. Every command outside the `wallet` group
+/// takes it; the `wallet` commands act on a wallet itself, so they take its
+/// name as a plain argument instead.
+#[derive(clap::Args)]
+struct WalletChoice {
+    /// Wallet to use, by name. Optional when only one wallet exists
+    #[arg(long = "wallet", global = true)]
+    name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -30,6 +36,8 @@ enum Commands {
     },
     /// Account operations (new/list/try-gen-batch)
     Account {
+        #[command(flatten)]
+        wallet: WalletChoice,
         #[command(subcommand)]
         command: AccountCommands,
     },
@@ -37,6 +45,8 @@ enum Commands {
     ///
     /// Prints the signature, then the public key, one per line.
     Sign {
+        #[command(flatten)]
+        wallet: WalletChoice,
         /// Account lock args (from `account list`)
         #[arg(short, long)]
         lock_args: String,
@@ -61,11 +71,15 @@ enum Commands {
     },
     /// CKB blockchain operations (sign/get-tx-message)
     Ckb {
+        #[command(flatten)]
+        wallet: WalletChoice,
         #[command(subcommand)]
         command: CkbCommands,
     },
     /// Send CKB from an account (single-sig or 1-of-1 multisig)
     Transfer {
+        #[command(flatten)]
+        wallet: WalletChoice,
         /// Account lock args (from `account list`)
         #[arg(short, long)]
         lock_args: String,
@@ -87,6 +101,8 @@ enum Commands {
     },
     /// NervosDAO operations (single-sig)
     Dao {
+        #[command(flatten)]
+        wallet: WalletChoice,
         /// Network: mainnet or testnet
         #[arg(long, default_value = "testnet")]
         network: String,
@@ -99,6 +115,8 @@ enum Commands {
     /// Multisig transaction operations (build, sign, submit)
     #[command(visible_alias = "msig")]
     Multisig {
+        #[command(flatten)]
+        wallet: WalletChoice,
         /// Network: mainnet or testnet
         #[arg(long, default_value = "testnet")]
         network: String,
@@ -114,6 +132,8 @@ enum Commands {
 enum WalletCommands {
     /// Create a new wallet by generating a seed
     Create {
+        /// Name for the new wallet. Without it, a name is generated
+        name: Option<String>,
         /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
         #[arg(short, long)]
         variant: String,
@@ -130,6 +150,9 @@ enum WalletCommands {
     },
     /// Create a wallet from an existing seed phrase
     Import {
+        /// Name for the new wallet. Without it, a name is generated
+        name: Option<String>,
+
         /// SPHINCS+ variant
         #[arg(short, long)]
         variant: String,
@@ -150,21 +173,27 @@ enum WalletCommands {
         #[arg(long)]
         v1: bool,
     },
-    /// Show the selected wallet's seed phrase, or save it to a file
+    /// Show a wallet's seed phrase, or save it to a file
     Export {
+        /// The wallet to export. Optional when only one wallet exists
+        name: Option<String>,
         /// File to save the seed phrase to. Without it, the phrase is printed
         #[arg(short, long)]
         output: Option<String>,
     },
-    /// Delete the selected wallet and all its data
-    Delete,
+    /// Delete a wallet and all its data
+    Delete {
+        /// The wallet to delete
+        name: String,
+    },
     /// List all wallets
     List,
-    /// Rename the selected wallet
+    /// Rename a wallet
     Rename {
-        /// New display name for the wallet
-        #[arg(long)]
-        to: String,
+        /// The wallet to rename
+        name: String,
+        /// Its new name
+        new_name: String,
     },
 }
 
@@ -611,7 +640,10 @@ fn find_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
     } else if wallets.is_empty() {
         Err("No wallet found. Run 'wallet create' first.".to_string())
     } else {
-        Err("Multiple wallets exist. Specify --wallet <name>. Run 'wallet list' to see all wallets.".to_string())
+        Err(
+            "Multiple wallets exist. Name the one to use: --wallet <name>, or the name itself in a wallet command. Run 'wallet list' to see all wallets."
+                .to_string(),
+        )
     }
 }
 
@@ -1546,6 +1578,7 @@ fn run() -> Result<(), String> {
     match cli.command {
         Commands::Wallet { command } => match command {
             WalletCommands::Create {
+                name,
                 variant,
                 keychain,
                 fido2,
@@ -1555,7 +1588,7 @@ fn run() -> Result<(), String> {
                 if trezor && (keychain || fido2) {
                     return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
                 }
-                let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
+                let (wallet_id, name) = prepare_new_wallet(&name)?;
 
                 // A Trezor wallet keeps no seed here, so it skips the seed steps.
                 if trezor {
@@ -1613,6 +1646,7 @@ fn run() -> Result<(), String> {
             }
 
             WalletCommands::Import {
+                name,
                 variant,
                 seed_file,
                 keychain,
@@ -1620,7 +1654,7 @@ fn run() -> Result<(), String> {
                 v1,
             } => {
                 let variant = parse_variant(&variant)?;
-                let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
+                let (wallet_id, name) = prepare_new_wallet(&name)?;
                 let vault = KeyVault::new(variant, wallet_id);
                 let single_sig_convention = SingleSigConvention::new(v1);
 
@@ -1666,8 +1700,8 @@ fn run() -> Result<(), String> {
                 create_first_account(&vault, auth)?;
             }
 
-            WalletCommands::Export { output } => {
-                let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            WalletCommands::Export { name, output } => {
+                let (wallet_id, _) = find_wallet(&name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
 
@@ -1693,8 +1727,8 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            WalletCommands::Delete => {
-                let (wallet_id, name) = find_wallet(&cli.wallet)?;
+            WalletCommands::Delete { name } => {
+                let (wallet_id, name) = find_wallet(&Some(name))?;
                 eprint!(
                     "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
                     name
@@ -1749,15 +1783,16 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            WalletCommands::Rename { to } => {
-                let (wallet_id, old_name) = find_wallet(&cli.wallet)?;
-                qpv2_core::db::wallets::rename_wallet(wallet_id, &to).map_err(|e| e.to_string())?;
-                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
+            WalletCommands::Rename { name, new_name } => {
+                let (wallet_id, old_name) = find_wallet(&Some(name))?;
+                qpv2_core::db::wallets::rename_wallet(wallet_id, &new_name)
+                    .map_err(|e| e.to_string())?;
+                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, new_name);
             }
         },
 
-        Commands::Account { command } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+        Commands::Account { wallet, command } => {
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
 
             match command {
                 AccountCommands::New { network } => {
@@ -1881,8 +1916,12 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Sign { lock_args, message } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+        Commands::Sign {
+            wallet,
+            lock_args,
+            message,
+        } => {
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
             let variant = KeyVault::get_spx_variant(wallet_id)?;
             let vault = KeyVault::new(variant, wallet_id);
 
@@ -1915,9 +1954,9 @@ fn run() -> Result<(), String> {
             eprintln!("✓ Signature is valid");
         }
 
-        Commands::Ckb { command } => match command {
+        Commands::Ckb { wallet, command } => match command {
             CkbCommands::Sign { lock_args, message } => {
-                let (wallet_id, _) = find_wallet(&cli.wallet)?;
+                let (wallet_id, _) = find_wallet(&wallet.name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
 
@@ -1936,6 +1975,7 @@ fn run() -> Result<(), String> {
         },
 
         Commands::Transfer {
+            wallet,
             lock_args,
             to,
             amount,
@@ -1943,18 +1983,19 @@ fn run() -> Result<(), String> {
             network,
             rpc_url,
         } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
             handle_transfer(
                 wallet_id, &lock_args, &to, &amount, fee_rate, &network, &rpc_url,
             )?;
         }
 
         Commands::Dao {
+            wallet,
             network,
             rpc_url,
             command,
         } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
 
             match command {
                 DaoCommands::List { lock_args } => {
@@ -1993,11 +2034,12 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Multisig {
+            wallet,
             network,
             rpc_url,
             command,
         } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
 
             match command {
                 MsigCommands::BuildTransfer {
