@@ -15,6 +15,8 @@ mod containers;
 pub mod db;
 mod macros;
 pub mod pinentry;
+#[cfg(test)]
+mod tests;
 pub mod types;
 pub mod utilities;
 
