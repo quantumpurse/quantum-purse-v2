@@ -6,6 +6,9 @@ use rpassword::read_password;
 use std::fs;
 use std::io::{self, IsTerminal};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Parser)]
 #[command(name = "qp", version)]
 #[command(about = "A SPHINCS+-based key management CLI with integrated CKB blockchain address resolution.", long_about = None)]
