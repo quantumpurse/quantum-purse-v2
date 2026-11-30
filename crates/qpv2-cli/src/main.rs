@@ -4,7 +4,7 @@ use qpv2_core::KeyVault;
 use qpv2_core::SecureString;
 use rpassword::read_password;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 
 #[derive(Parser)]
 #[command(name = "qpv2")]
@@ -385,9 +385,10 @@ fn parse_variant(variant_str: &str) -> Result<SpxVariant, String> {
     }
 }
 
+/// Asks on standard error, so the prompt stays on screen when the output is
+/// redirected; standard error isn't buffered, so it shows before the read.
 fn prompt_for_input(prompt: &str) -> Result<SecureString, String> {
-    print!("{}", prompt);
-    io::stdout().flush().map_err(|e| e.to_string())?;
+    eprint!("{}", prompt);
     let input = read_password().map_err(|e| e.to_string())?;
     let result = SecureString::from_utf8(input.into_bytes())?;
     Ok(result)
@@ -402,7 +403,7 @@ fn resolve_auth_key(wallet_id: u32, purpose: &str) -> Result<AuthKey, String> {
             Ok(AuthKey::Password(password))
         }
         AuthMethod::Keychain => {
-            println!("Authenticate with {}...", keychain::short_name());
+            eprintln!("Authenticate with {}...", keychain::short_name());
             let key = keychain::retrieve_key(wallet_id, purpose)?;
             Ok(AuthKey::CryptoKey(key))
         }
@@ -429,7 +430,7 @@ fn create_first_account(vault: &KeyVault, auth: AuthKey) -> Result<(), String> {
             e.trim_end_matches('.')
         )
     })?;
-    println!("✓ First account created");
+    eprintln!("✓ First account created");
     println!(
         "Identifier(CKB quantum lock script args): {}",
         account.lock_args
@@ -504,15 +505,15 @@ fn fido2_cue(verification: &keychain::fido2::Verification, step: &str) {
 
 /// Prints a line asking the user to act on a device (a security key or a
 /// Trezor), in yellow so it stands out from the progress lines around it.
-/// Plain when the output is not a terminal or `NO_COLOR` is set, and on
+/// Plain when standard error is not a terminal or `NO_COLOR` is set, and on
 /// Windows, whose classic console prints the colour codes as text unless a
 /// program switches them on.
 fn device_cue(text: &str) {
     use std::io::IsTerminal;
-    if cfg!(not(windows)) && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        println!("\x1b[33m{}\x1b[0m", text);
+    if cfg!(not(windows)) && io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        eprintln!("\x1b[33m{}\x1b[0m", text);
     } else {
-        println!("{}", text);
+        eprintln!("{}", text);
     }
 }
 
@@ -756,7 +757,7 @@ fn handle_dao_list(
     }
 
     if !found_any {
-        println!("No DAO cells found.");
+        eprintln!("No DAO cells found.");
     }
 
     Ok(())
@@ -783,7 +784,7 @@ fn submit_transaction(
         let SendOutcome::Uncertain(e) = &outcome else {
             break;
         };
-        println!(
+        eprintln!(
             "No answer from the node ({}). Checking transaction {:#x}...",
             e, hash
         );
@@ -827,7 +828,7 @@ fn handle_dao_deposit(
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
 
-    println!("Building DAO deposit...");
+    eprintln!("Building DAO deposit...");
     let unsigned_tx = ckb_node::tx_builder::QpDaoDepositBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_deposit(&from_address, capacity_sh, fee_rate)
@@ -836,11 +837,11 @@ fn handle_dao_deposit(
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
     } else {
-        println!("Fetching input cells...");
+        eprintln!("Fetching input cells...");
         let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
             .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
-        println!("Computing signing message...");
+        eprintln!("Computing signing message...");
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
 
@@ -858,7 +859,7 @@ fn handle_dao_deposit(
             .map_err(|e| format!("Failed to fill witness: {}", e))?
     };
 
-    println!("Submitting transaction...");
+    eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
     println!("DAO deposit submitted: {:#x}", tx_hash);
     Ok(())
@@ -887,7 +888,7 @@ fn handle_dao_prepare(
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
 
-    println!("Building DAO prepare...");
+    eprintln!("Building DAO prepare...");
     let unsigned_tx = ckb_node::tx_builder::QpDaoPrepareBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_request_withdraw(&from_address, vec![out_point], fee_rate)
@@ -896,11 +897,11 @@ fn handle_dao_prepare(
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
     } else {
-        println!("Fetching input cells...");
+        eprintln!("Fetching input cells...");
         let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
             .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
-        println!("Computing signing message...");
+        eprintln!("Computing signing message...");
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
 
@@ -918,7 +919,7 @@ fn handle_dao_prepare(
             .map_err(|e| format!("Failed to fill witness: {}", e))?
     };
 
-    println!("Submitting transaction...");
+    eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
     println!("DAO prepare submitted: {:#x}", tx_hash);
     Ok(())
@@ -947,7 +948,7 @@ fn handle_dao_withdraw(
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
 
-    println!("Building DAO withdraw...");
+    eprintln!("Building DAO withdraw...");
     let unsigned_tx = ckb_node::tx_builder::QpDaoWithdrawBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_withdraw(&from_address, vec![out_point], fee_rate)
@@ -956,11 +957,11 @@ fn handle_dao_withdraw(
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
     } else {
-        println!("Fetching input cells...");
+        eprintln!("Fetching input cells...");
         let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
             .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
-        println!("Computing signing message...");
+        eprintln!("Computing signing message...");
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
 
@@ -978,7 +979,7 @@ fn handle_dao_withdraw(
             .map_err(|e| format!("Failed to fill witness: {}", e))?
     };
 
-    println!("Submitting transaction...");
+    eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
     println!("DAO withdraw submitted: {:#x}", tx_hash);
     Ok(())
@@ -1027,7 +1028,7 @@ fn handle_transfer(
         return Err("Recipient address is for the wrong network.".to_string());
     }
 
-    println!("Building transaction...");
+    eprintln!("Building transaction...");
     let builder = ckb_node::tx_builder::QpTransferBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size);
     let unsigned_tx = builder
@@ -1037,11 +1038,11 @@ fn handle_transfer(
     let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
         sign_with_trezor(&account, &qp_client, unsigned_tx)?
     } else {
-        println!("Fetching input cells...");
+        eprintln!("Fetching input cells...");
         let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
             .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
-        println!("Computing signing message...");
+        eprintln!("Computing signing message...");
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
 
@@ -1058,7 +1059,7 @@ fn handle_transfer(
             .map_err(|e| format!("Failed to fill witness: {}", e))?
     };
 
-    println!("Submitting transaction...");
+    eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
     println!("Transaction submitted: {:#x}", tx_hash);
@@ -1074,7 +1075,7 @@ fn sign_with_trezor(
     qp_client: &ckb_node::QpClient,
     unsigned_tx: ckb_types::core::TransactionView,
 ) -> Result<ckb_types::core::TransactionView, String> {
-    println!("Fetching previous transactions for the device...");
+    eprintln!("Fetching previous transactions for the device...");
     let context = ckb_node::tx_builder::fetch_hardware_signing_context(qp_client, &unsigned_tx)
         .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
 
@@ -1181,7 +1182,7 @@ fn handle_msig_build_dao(
     let is_mainnet = qp_client.is_mainnet();
     let from_address = lock_args_to_address(lock_args, is_mainnet)?;
 
-    println!("Building unsigned DAO {} transaction...", op);
+    eprintln!("Building unsigned DAO {} transaction...", op);
     let unsigned_tx = match op {
         "deposit" => {
             // Integer parsing — f64 mis-converts amounts by a
@@ -1213,13 +1214,13 @@ fn handle_msig_build_dao(
         _ => return Err(format!("Unknown DAO operation: {}", op)),
     };
 
-    println!("Fetching input cells...");
+    eprintln!("Fetching input cells...");
     let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
         .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
     // Only completing a DAO withdrawal needs headers.
     let headers = if op == "withdraw" {
-        println!("Fetching header dependencies...");
+        eprintln!("Fetching header dependencies...");
         ckb_node::tx_builder::fetch_header_deps(&qp_client, &unsigned_tx)
             .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
     } else {
@@ -1237,7 +1238,7 @@ fn handle_msig_build_dao(
         tx_type: format!("DAO {}", op),
     };
 
-    println!("Computing signing message...");
+    eprintln!("Computing signing message...");
     let request = qpv2_core::types::SigningRequest::new(
         &unsigned_tx,
         &input_cells,
@@ -1253,9 +1254,9 @@ fn handle_msig_build_dao(
         .map_err(|e| format!("JSON serialization failed: {}", e))?;
     fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
 
-    println!("Signing request written to: {}", output);
-    println!("Message: {}", request.signing_message());
-    println!(
+    eprintln!("Signing request written to: {}", output);
+    eprintln!("Message: {}", request.signing_message());
+    eprintln!(
         "Requires {} of {} signatures.",
         account.config.threshold(),
         account.config.signers().len()
@@ -1307,12 +1308,12 @@ fn handle_msig_build_transfer(ctx: &MsigBuildCtx, to: &str, amount: &str) -> Res
     let builder = ckb_node::tx_builder::QpTransferBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size);
 
-    println!("Building unsigned transaction...");
+    eprintln!("Building unsigned transaction...");
     let unsigned_tx = builder
         .build_unsigned_transfer(&from_address, &to_address, capacity_sh, fee_rate, None)
         .map_err(|e| format!("Failed to build transaction: {}", e))?;
 
-    println!("Fetching input cells...");
+    eprintln!("Fetching input cells...");
     let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
         .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
@@ -1323,7 +1324,7 @@ fn handle_msig_build_transfer(ctx: &MsigBuildCtx, to: &str, amount: &str) -> Res
         tx_type: "Transfer".to_string(),
     };
 
-    println!("Computing signing message...");
+    eprintln!("Computing signing message...");
     let request = qpv2_core::types::SigningRequest::new(
         &unsigned_tx,
         &input_cells,
@@ -1340,9 +1341,9 @@ fn handle_msig_build_transfer(ctx: &MsigBuildCtx, to: &str, amount: &str) -> Res
         .map_err(|e| format!("JSON serialization failed: {}", e))?;
     fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
 
-    println!("Signing request written to: {}", output);
-    println!("Message: {}", request.signing_message());
-    println!(
+    eprintln!("Signing request written to: {}", output);
+    eprintln!("Message: {}", request.signing_message());
+    eprintln!(
         "Requires {} of {} signatures.",
         account.config.threshold(),
         account.config.signers().len()
@@ -1388,9 +1389,9 @@ fn handle_msig_sign(
     // What the transaction does, built from the transaction itself rather
     // than taken from the requester's description.
     for line in request.summary().lines() {
-        println!("{}: {}", line.label, line.value);
+        eprintln!("{}: {}", line.label, line.value);
     }
-    println!(
+    eprintln!(
         "Threshold: {}-of-{}",
         request.multisig_config().threshold(),
         request.multisig_config().signers().len()
@@ -1413,7 +1414,7 @@ fn handle_msig_sign(
         } else {
             format!(" (key {} of {})", i + 1, total)
         };
-        println!("Matched local account as S{}{}.", signer_index + 1, key);
+        eprintln!("Matched local account as S{}{}.", signer_index + 1, key);
 
         let auth = resolve_auth_key(wallet_id, &format!("co-sign a multisig transaction{}", key))?;
         let (signature, _pubkey) =
@@ -1434,7 +1435,7 @@ fn handle_msig_sign(
         .map_err(|e| format!("JSON serialization failed: {}", e))?;
     fs::write(output, &response_json).map_err(|e| format!("Failed to write {}: {}", output, e))?;
 
-    println!("Signing response written to: {}", output);
+    eprintln!("Signing response written to: {}", output);
     Ok(())
 }
 
@@ -1470,7 +1471,7 @@ fn handle_msig_submit(
     }
 
     // The core picks the M the witness uses, required signers first.
-    println!(
+    eprintln!(
         "Assembling witness from {} collected signatures...",
         signatures.len()
     );
@@ -1487,7 +1488,7 @@ fn handle_msig_submit(
 
     let qp_client = make_qp_client(network, rpc_url)?;
 
-    println!("Submitting transaction...");
+    eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
     println!("Transaction submitted: {:#x}", tx_hash);
@@ -1531,20 +1532,20 @@ fn main() -> Result<(), String> {
 
             // A Trezor wallet keeps no seed here, so it skips the seed steps.
             if trezor {
-                println!(
+                eprintln!(
                     "Initializing Trezor wallet '{}' with variant: {}",
                     name, variant
                 );
                 init_with_trezor(wallet_id, &name, variant)?;
-                println!("✓ Trezor wallet created");
-                println!("Run 'account new' to add its first account from the device");
+                eprintln!("✓ Trezor wallet created");
+                eprintln!("Run 'account new' to add its first account from the device");
                 return Ok(());
             }
 
             let vault = KeyVault::new(variant, wallet_id);
 
-            println!("Initializing wallet '{}' with variant: {}", name, variant);
-            println!(
+            eprintln!("Initializing wallet '{}' with variant: {}", name, variant);
+            eprintln!(
                 "Required mnemonic words: {}",
                 variant.required_bip39_size_in_word_total()
             );
@@ -1563,7 +1564,7 @@ fn main() -> Result<(), String> {
                 }
 
                 match qpv2_core::utilities::validate_password(&password) {
-                    Ok(strength) => println!("Password strength: {} bits", strength),
+                    Ok(strength) => eprintln!("Password strength: {} bits", strength),
                     Err(e) => {
                         return Err(format!("Password validation failed: {}", e));
                     }
@@ -1577,8 +1578,8 @@ fn main() -> Result<(), String> {
                 )?;
                 AuthKey::Password(password)
             };
-            println!("✓ Master seed generated successfully");
-            println!(
+            eprintln!("✓ Master seed generated successfully");
+            eprintln!(
                 "⚠️  Make sure to backup your seed phrase using the 'mnemonic export' command"
             );
             create_first_account(&vault, auth)?;
@@ -1619,7 +1620,7 @@ fn main() -> Result<(), String> {
                     }
 
                     match qpv2_core::utilities::validate_password(&password) {
-                        Ok(strength) => println!("Password strength: {} bits", strength),
+                        Ok(strength) => eprintln!("Password strength: {} bits", strength),
                         Err(e) => {
                             return Err(format!("Password validation failed: {}", e));
                         }
@@ -1635,7 +1636,7 @@ fn main() -> Result<(), String> {
                     )?;
                     AuthKey::Password(password)
                 };
-                println!("✓ Seed phrase imported successfully");
+                eprintln!("✓ Seed phrase imported successfully");
                 create_first_account(&vault, auth)?;
             }
 
@@ -1655,7 +1656,7 @@ fn main() -> Result<(), String> {
                         fs::set_permissions(&output_path, fs::Permissions::from_mode(0o600))
                             .map_err(|e| e.to_string())?;
                     }
-                    println!("✓ Seed phrase exported to file");
+                    eprintln!("✓ Seed phrase exported to file");
                 } else {
                     println!("Seed phrase:");
                     println!("{}", &*seed_phrase);
@@ -1679,7 +1680,7 @@ fn main() -> Result<(), String> {
                         let auth = resolve_auth_key(wallet_id, "create a new account")?;
                         vault.gen_singlesig_account(auth, None)?
                     };
-                    println!("✓ New account created");
+                    eprintln!("✓ New account created");
                     println!(
                         "Identifier(CKB quantum lock script args): {}",
                         account.lock_args
@@ -1717,7 +1718,7 @@ fn main() -> Result<(), String> {
                         threshold,
                         required_first_n,
                     )?;
-                    println!(
+                    eprintln!(
                         "✓ Multisig account created ({}-of-{})",
                         account.config.threshold(),
                         account.config.signers().len()
@@ -1733,7 +1734,7 @@ fn main() -> Result<(), String> {
                     let multisig = KeyVault::get_multisig_accounts(wallet_id)?;
 
                     if single.is_empty() && multisig.is_empty() {
-                        println!("No accounts found. Run `qpv2-cli account new` to generate a new SPHINCS+ account");
+                        eprintln!("No accounts found. Run `qpv2-cli account new` to generate a new SPHINCS+ account");
                     } else {
                         if !single.is_empty() {
                             println!("Single-sig ({}):", single.len());
@@ -1820,7 +1821,7 @@ fn main() -> Result<(), String> {
             if !is_valid {
                 return Err("The signature is invalid.".to_string());
             }
-            println!("✓ Signature is valid");
+            eprintln!("✓ Signature is valid");
         }
 
         Commands::Ckb { command } => match command {
@@ -2004,11 +2005,10 @@ fn main() -> Result<(), String> {
 
         Commands::Delete => {
             let (wallet_id, name) = find_wallet(&cli.wallet)?;
-            print!(
+            eprint!(
                 "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
                 name
             );
-            io::stdout().flush().map_err(|e| e.to_string())?;
 
             let mut confirmation = String::new();
             io::stdin()
@@ -2018,9 +2018,9 @@ fn main() -> Result<(), String> {
             if confirmation.trim().to_lowercase() == "yes" {
                 let _ = keychain::delete_key(wallet_id);
                 KeyVault::remove_wallet(wallet_id)?;
-                println!("✓ Wallet '{}' removed", name);
+                eprintln!("✓ Wallet '{}' removed", name);
             } else {
-                println!("Operation cancelled");
+                eprintln!("Operation cancelled");
             }
         }
 
@@ -2028,7 +2028,7 @@ fn main() -> Result<(), String> {
             WalletCommands::List => {
                 let wallets = KeyVault::list_wallets()?;
                 if wallets.is_empty() {
-                    println!("No wallets found. Run 'init' to create one.");
+                    eprintln!("No wallets found. Run 'init' to create one.");
                 } else {
                     println!("Wallets ({}):\n", wallets.len());
                     for entry in &wallets {
@@ -2062,7 +2062,7 @@ fn main() -> Result<(), String> {
             WalletCommands::Rename { to } => {
                 let (wallet_id, old_name) = find_wallet(&cli.wallet)?;
                 qpv2_core::db::wallets::rename_wallet(wallet_id, &to).map_err(|e| e.to_string())?;
-                println!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
+                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
             }
         },
     }
