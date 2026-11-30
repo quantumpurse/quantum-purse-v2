@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, IsTerminal};
 
 #[derive(Parser)]
-#[command(name = "qpv2")]
+#[command(name = "qp", version)]
 #[command(about = "A SPHINCS+-based key management CLI with integrated CKB blockchain address resolution.", long_about = None)]
 #[command(
     after_help = "When the output is piped or redirected, a result is printed as its bare value, without its label."
@@ -51,7 +51,7 @@ enum Commands {
     },
     /// Generate raw SPHINCS+ signature for any message. Prints the signature, then the public key, one per line
     Sign {
-        /// Account identifier (CKB quantum lock args). Run `qpv2-cli account list` to see all accounts
+        /// Account identifier (CKB quantum lock args). Run `qp account list` to see all accounts
         #[arg(short, long)]
         identifier: String,
         /// Message to sign (hex-encoded)
@@ -1766,7 +1766,9 @@ fn run() -> Result<(), String> {
                     let multisig = KeyVault::get_multisig_accounts(wallet_id)?;
 
                     if single.is_empty() && multisig.is_empty() {
-                        eprintln!("No accounts found. Run `qpv2-cli account new` to generate a new SPHINCS+ account");
+                        eprintln!(
+                            "No accounts found. Run `qp account new` to generate a new SPHINCS+ account"
+                        );
                     } else {
                         if !single.is_empty() {
                             println!("Single-sig ({}):", single.len());

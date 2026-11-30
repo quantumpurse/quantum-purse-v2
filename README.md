@@ -7,7 +7,7 @@ QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](http
 ### Crates
 
 - **`qpv2-core`** — SPHINCS+ key management and signing.
-- **`qpv2-cli`** — is QPV2 but with Command Line Interface.
+- **`qpv2-cli`** — is QPV2 but with Command Line Interface. It builds the `qp` command.
 - **`qpv2-gui`** — is QPV2 but is a GUI (egui).
 - **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TMP2.0 on Windows and Linus).
 - **`ckb-node`** — CKB node abstraction and wallet-domain helpers.
@@ -55,7 +55,7 @@ Build:
 ```shell
 # CLI
 cargo build -p qpv2-cli --release
-# → target/release/qpv2-cli
+# → target/release/qp
 
 # GUI (builds the GUI, pinentry-gtk-2, ckb-light-client, and ckb full node, then packages everything into a tarball)
 ./crates/qpv2-gui/scripts/bundle-linux.sh [--release]
@@ -65,7 +65,7 @@ cargo build -p qpv2-cli --release
 Run:
 ```shell
 # CLI
-./target/release/qpv2-cli --help
+./target/release/qp --help
 
 # GUI (launch.sh is macOS-only; on Linux run the binary directly)
 ./target/debug/qpv2-gui-linux-x86_64/qpv2-gui          # debug

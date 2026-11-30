@@ -7,7 +7,7 @@ repository = "https://github.com/quantumpurse/quantum-purse-v2.git"
 license = "MIT"
 
 [[bin]]
-name = "qpv2-cli"
+name = "qp"
 path = "src/main.rs"
 
 [dependencies]

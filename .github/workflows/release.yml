@@ -46,22 +46,22 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact_name: qpv2-cli
+            artifact_name: qp
             asset_name: qpv2-cli-macos-arm64
 
           - os: macos-latest
             target: x86_64-apple-darwin
-            artifact_name: qpv2-cli
+            artifact_name: qp
             asset_name: qpv2-cli-macos-x86_64
 
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: qpv2-cli
+            artifact_name: qp
             asset_name: qpv2-cli-linux-x86_64
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: qpv2-cli.exe
+            artifact_name: qp.exe
             asset_name: qpv2-cli-windows-x86_64.exe
 
     steps:
@@ -120,8 +120,8 @@ jobs:
     - name: Create universal binary
       run: |
         lipo -create \
-          target/aarch64-apple-darwin/release/qpv2-cli \
-          target/x86_64-apple-darwin/release/qpv2-cli \
+          target/aarch64-apple-darwin/release/qp \
+          target/x86_64-apple-darwin/release/qp \
           -output qpv2-cli-universal
         strip qpv2-cli-universal
 
