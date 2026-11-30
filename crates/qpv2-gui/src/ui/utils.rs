@@ -482,8 +482,9 @@ pub(crate) fn panel_frame(colors: &AppColors) -> egui::Frame {
         .inner_margin(14.0)
 }
 
-/// Pin a [`egui::ComboBox`]'s option list above the modal panel it was
-/// opened from.
+/// Pin a popup above the modal panel it was opened from: a
+/// [`egui::ComboBox`]'s option list, or any [`egui::Popup`] made from the
+/// response of the widget that opens it. `combo` is that widget's response.
 ///
 /// Fixing https://github.com/quantumpurse/quantum-purse-v2/issues/7
 ///
@@ -580,40 +581,31 @@ pub(crate) fn data_row_colored(
 
 /// Checkbox marking a mnemonic import as coming from the Quantum Purse
 /// v1 web wallet, which used a different single-sig address format.
-/// Shared by the setup screen and the import modal so the two entry
-/// points can never drift apart.
-pub(crate) fn v1_import_checkbox(ui: &mut egui::Ui, colors: &AppColors, checked: &mut bool) {
-    let w = colors.warn;
-    let (fill, stroke, label) = if *checked {
-        (
-            colors.warn_tint,
-            egui::Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), 90),
-            colors.warn,
+/// Turns amber when checked, since it changes which addresses the wallet
+/// derives. Shown on the second step of the create / import form.
+pub(crate) fn v1_import_checkbox(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    checked: &mut bool,
+) -> egui::Response {
+    let label = if *checked { colors.warn } else { colors.text };
+    ui.scope(|ui| {
+        if *checked {
+            // Tint the checkmark to match; egui draws it with the
+            // interact-state fg_stroke.
+            let v = ui.visuals_mut();
+            v.widgets.inactive.fg_stroke.color = colors.warn;
+            v.widgets.hovered.fg_stroke.color = colors.warn;
+            v.widgets.active.fg_stroke.color = colors.warn;
+        }
+        ui.checkbox(
+            checked,
+            egui::RichText::new("I'm coming from Quantum Purse v1")
+                .size(11.5)
+                .color(label),
         )
-    } else {
-        (egui::Color32::TRANSPARENT, colors.border, colors.text)
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if *checked {
-                // Tint the checkmark to match; egui draws it with the
-                // interact-state fg_stroke.
-                let v = ui.visuals_mut();
-                v.widgets.inactive.fg_stroke.color = w;
-                v.widgets.hovered.fg_stroke.color = w;
-                v.widgets.active.fg_stroke.color = w;
-            }
-            ui.checkbox(
-                checked,
-                egui::RichText::new("User comes from the Quantum Purse V1 wallet.")
-                    .size(12.0)
-                    .color(label),
-            );
-        });
+    })
+    .inner
 }
 
 /// A wallet's type as its badges show it: the AUTH column on the Wallets

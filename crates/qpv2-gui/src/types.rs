@@ -457,6 +457,43 @@ pub(crate) enum WalletModal {
     Import,
 }
 
+/// How a new wallet will be unlocked: the pick on the first step of the
+/// create / import form, which the second step then carries out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AuthChoice {
+    Keychain,
+    Fido2,
+    Password,
+    Trezor,
+}
+
+/// What the create / import form has collected so far. Kept together so
+/// that starting the form over is one assignment that can't miss a field.
+#[derive(Debug, Clone)]
+pub(crate) struct NewWalletForm {
+    /// How the wallet will unlock. Unset while the form shows its first
+    /// step, the choice; set while it shows the second, the details.
+    pub(crate) auth: Option<AuthChoice>,
+    /// The name typed; one is made up when it is left empty.
+    pub(crate) name: String,
+    /// The SPHINCS+ parameter set the wallet's keys and signatures will use.
+    pub(crate) variant: qpv2_core::types::SpxVariant,
+    /// Whether the mnemonic being imported comes from the Quantum Purse
+    /// v1 web wallet, which used a different single-sig address convention.
+    pub(crate) import_from_v1: bool,
+}
+
+impl Default for NewWalletForm {
+    fn default() -> Self {
+        Self {
+            auth: None,
+            name: String::new(),
+            variant: DEFAULT_SPX_VARIANT,
+            import_from_v1: false,
+        }
+    }
+}
+
 /// Sub-view within the DAO tab.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum DaoView {
@@ -511,6 +548,17 @@ pub(crate) struct AppColors {
     /// adoption on the dashboard. No other color means "not yours", so it
     /// can't be read as the wallet's own chart.
     pub(crate) signal: egui::Color32,
+    /// The colors of the ways to unlock a wallet, which tell the options on
+    /// the New Wallet form apart at a glance. Like the panel shades they
+    /// follow the background (`palette`) and are not set by users. Blue: the
+    /// platform keychain.
+    pub(crate) auth_keychain: egui::Color32,
+    /// Violet: a security key.
+    pub(crate) auth_fido2: egui::Color32,
+    /// Amber: a password.
+    pub(crate) auth_password: egui::Color32,
+    /// Teal: a Trezor.
+    pub(crate) auth_trezor: egui::Color32,
 }
 
 impl Default for AppColors {
@@ -531,6 +579,10 @@ impl Default for AppColors {
             text: egui::Color32::from_rgb(221, 232, 234), // #dde8ea
             text_muted: egui::Color32::from_rgb(109, 125, 130), // #6d7d82
             signal: egui::Color32::from_rgb(192, 132, 252), // #c084fc
+            auth_keychain: egui::Color32::from_rgb(96, 165, 250), // #60a5fa
+            auth_fido2: egui::Color32::from_rgb(167, 139, 250), // #a78bfa
+            auth_password: egui::Color32::from_rgb(242, 183, 89), // #f2b759
+            auth_trezor: egui::Color32::from_rgb(45, 212, 191), // #2dd4bf
         }
     }
 }
@@ -556,7 +608,28 @@ impl AppColors {
             text: egui::Color32::from_rgb(27, 27, 27),    // #1b1b1b
             text_muted: egui::Color32::from_rgb(109, 125, 130), // #6d7d82
             signal: egui::Color32::from_rgb(158, 90, 218), // #9e5ada
+            auth_keychain: egui::Color32::from_rgb(29, 100, 216), // #1d64d8
+            auth_fido2: egui::Color32::from_rgb(109, 63, 209), // #6d3fd1
+            auth_password: egui::Color32::from_rgb(180, 83, 9), // #b45309
+            auth_trezor: egui::Color32::from_rgb(15, 118, 110), // #0f766e
         }
+    }
+
+    /// The color of `choice`, a way to unlock a wallet.
+    pub(crate) fn auth(&self, choice: AuthChoice) -> egui::Color32 {
+        match choice {
+            AuthChoice::Keychain => self.auth_keychain,
+            AuthChoice::Fido2 => self.auth_fido2,
+            AuthChoice::Password => self.auth_password,
+            AuthChoice::Trezor => self.auth_trezor,
+        }
+    }
+
+    /// [`Self::auth`] at about 12% opacity: the disc behind the option's
+    /// icon, faint enough that the icon, in the full color, stands out on it.
+    pub(crate) fn auth_tint(&self, choice: AuthChoice) -> egui::Color32 {
+        let c = self.auth(choice);
+        egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 31)
     }
 }
 

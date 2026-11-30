@@ -88,17 +88,19 @@ impl App {
                         }
                         let create =
                             ghost_button(&self.colors, "NEW WALLET", egui::vec2(120.0, 24.0));
+                        // Off during a device task, as the wallet switcher's is:
+                        // the dialog's backdrop stops the mouse but not the
+                        // keyboard, and opening the form again would empty it
+                        // under a create that is still waiting on the device.
+                        // See `device_task_in_flight`.
                         if ui
-                            .add(create)
+                            .add_enabled(!self.device_task_in_flight(), create)
                             .on_hover_text(
                                 "Create a wallet, import a seed phrase, or connect a Trezor",
                             )
                             .clicked()
                         {
-                            self.wallet_modal = crate::types::WalletModal::Create;
-                            self.new_wallet_name.clear();
-                            self.new_wallet_variant = crate::types::DEFAULT_SPX_VARIANT;
-                            self.import_from_v1 = false;
+                            self.open_wallet_modal();
                         }
                     });
                     if self.fido2_export_rx.is_some() {

@@ -249,9 +249,8 @@ impl App {
         // NEW ACCOUNT to retry.
         let first_account = vault.gen_singlesig_account(AuthKey::CryptoKey(key_for_account), None);
 
-        // The other import buttons clear this at the click; this one keeps
-        // it for a retry until the wallet exists.
-        self.import_from_v1 = false;
+        // The form's v1 choice is kept for a retry until the wallet exists;
+        // the wipe in `finalize_wallet_setup` clears it now.
         self.finalize_wallet_setup(
             AuthMethod::Fido2 { credential_id },
             "Wallet imported with FIDO2 security key!",

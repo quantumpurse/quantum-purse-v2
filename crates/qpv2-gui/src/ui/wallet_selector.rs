@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::types::{label_font, WalletModal};
+use crate::types::label_font;
 use crate::ui::utils::{auth_badge_label, row_hover};
 use crate::App;
 
@@ -185,12 +185,9 @@ impl App {
             self.switch_wallet(id, &name);
         }
         if resp.clicked() && !paused {
-            // Hand off to the create modal with fresh name/variant
-            // inputs, mirroring the Wallets tab's create action.
-            self.wallet_modal = WalletModal::Create;
-            self.new_wallet_name.clear();
-            self.new_wallet_variant = crate::types::DEFAULT_SPX_VARIANT;
-            self.import_from_v1 = false;
+            // Hand off to the create modal, as the Wallets tab's create
+            // action does.
+            self.open_wallet_modal();
             self.wallet_selector_open = false;
         }
     }

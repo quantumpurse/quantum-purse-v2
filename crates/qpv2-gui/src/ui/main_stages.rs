@@ -642,51 +642,52 @@ impl App {
     // ────────────────────────────────────────────────────────────────
 
     pub(crate) fn show_welcome(&mut self, ui: &mut egui::Ui) {
-        // The form matches the dialog's; the extra 30 px is the panel's
-        // padding and border.
-        let panel_w = WALLET_FORM_W + 30.0;
+        // The New Wallet dialog's form, minus its panel and Cancel, centred
+        // on the stage both ways. Its height is only known once it is laid
+        // out, so each frame centres it by the height it had on the last.
+        // When that height changes, as on a change of step, this frame is
+        // laid out at the old height, so it is thrown away and laid out again
+        // at once, before it is shown; see below.
+        let height_id = ui.id().with("welcome_form_height");
+        let last_h: f32 = ui.ctx().data(|d| d.get_temp(height_id)).unwrap_or(0.0);
+        ui.add_space(((ui.available_height() - last_h) / 2.0).max(0.0));
+        let top = ui.cursor().top();
+        let mut form_bottom = top;
 
         ui.vertical_centered(|ui| {
-            ui.add_space(15.0);
-
-            // The qp∞ mark at full size — the one place it gets room.
-            let (logo, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-            draw_qp_logo_chip(ui.painter(), logo, self.colors.accent, self.colors.bg);
-            ui.add_space(10.0);
-
-            ui.label(
-                egui::RichText::new("QUANTUM PURSE // POST-QUANTUM HARDENED // NERVOS CKB")
-                    .font(label_font(10.0))
-                    .color(self.colors.text_muted),
-            );
-
-            ui.add_space(15.0);
-
             ui.allocate_ui_with_layout(
-                egui::vec2(panel_w, 0.0),
+                egui::vec2(WALLET_FORM_W, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    // The New Wallet dialog's form, minus its Cancel.
-                    panel_frame(&self.colors).show(ui, |ui| {
-                        ui.set_width(panel_w - 30.0);
-                        if let Some(is_import) =
-                            self.create_import_wallet_form(ui, self.is_import_mode)
-                        {
-                            self.is_import_mode = is_import;
-                        }
-                    });
+                    ui.set_width(WALLET_FORM_W);
+                    if let Some(is_import) =
+                        self.create_import_wallet_form(ui, self.is_import_mode, false)
+                    {
+                        self.is_import_mode = is_import;
+                    }
+                    form_bottom = ui.min_rect().bottom();
+                    // Only an error shows here: it is the one thing the user
+                    // has to act on before trying again. It hangs below the
+                    // form and is left out of the height the form is centred
+                    // by, so the form stays put when an error comes or goes.
+                    if matches!(self.status, Status::Error(_)) {
+                        ui.add_space(18.0);
+                        self.show_status(ui, false);
+                    }
                 },
             );
-
-            ui.add_space(16.0);
-            // Same centered block width as the panel above, so the
-            // status line's left edge aligns with the panel's.
-            ui.allocate_ui_with_layout(
-                egui::vec2(panel_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.show_status(ui, false),
-            );
         });
+
+        let h = form_bottom - top;
+        if (h - last_h).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
+            // Shown, this frame would put the new step at the old step's
+            // height for a frame. egui allows only so many redone passes a
+            // frame and may refuse this one; the repaint then corrects it on
+            // the next frame instead.
+            ui.ctx().request_discard("welcome form changed height");
+            ui.ctx().request_repaint();
+        }
     }
 
     // ────────────────────────────────────────────────────────────────

@@ -17,7 +17,6 @@ mod wallet;
 
 use ckb_node::{LocalNodeProcess, NodeConfig, QpClient};
 use eframe::egui;
-use qpv2_core::types::SpxVariant;
 use qpv2_core::KeyVault;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -72,12 +71,9 @@ pub(crate) struct App {
     // Wallet selector popup state.
     pub(crate) wallet_selector_open: bool,
     pub(crate) wallet_selector_rect: Option<egui::Rect>,
-    // Temporary values for new wallet creation in popup.
-    pub(crate) new_wallet_name: String,
-    pub(crate) new_wallet_variant: SpxVariant,
-    // Whether the mnemonic being imported comes from the Quantum Purse
-    // v1 web wallet, which used a different single-sig address convention.
-    pub(crate) import_from_v1: bool,
+    // The create / import form's inputs, shared by the setup screen and
+    // the New Wallet dialog.
+    pub(crate) new_wallet: types::NewWalletForm,
 
     // Wallet create/import modal state.
     pub(crate) wallet_modal: types::WalletModal,
@@ -496,9 +492,7 @@ impl App {
             wallet_cache,
             wallet_selector_open: false,
             wallet_selector_rect: None,
-            new_wallet_name: String::new(),
-            new_wallet_variant: types::DEFAULT_SPX_VARIANT,
-            import_from_v1: false,
+            new_wallet: types::NewWalletForm::default(),
             wallet_modal: types::WalletModal::None,
             is_import_mode: false,
             active_tab: Tab::Dashboard,

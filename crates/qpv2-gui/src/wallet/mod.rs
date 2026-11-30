@@ -4,7 +4,7 @@ use qpv2_core::types::{AuthKey, AuthMethod, SphincsPlusAccount};
 use qpv2_core::{KeyVault, SecureString};
 
 use crate::tx_history::TxHistoryStore;
-use crate::types::{CurrentWallet, Screen, Status, TransactionStatus};
+use crate::types::{AuthChoice, CurrentWallet, Screen, Status, TransactionStatus};
 use crate::App;
 
 mod with_fido2;
@@ -155,7 +155,6 @@ impl App {
                 self.status = Status::Info(success_msg.to_string());
                 self.register_lock_scripts_with_light_client(&lock_args, start);
                 self.last_poll_time = std::time::Instant::now();
-                self.new_wallet_name.clear();
                 self.wallet_selector_open = false;
                 save_last_wallet_id(self.wallet_id);
                 self.refresh_wallet_cache();
@@ -250,6 +249,7 @@ impl App {
         self.rename_wallet_id = None;
         self.rename_wallet_buf.clear();
         self.is_import_mode = false;
+        self.new_wallet = Default::default();
         self.wallet_modal = crate::types::WalletModal::None;
         self.set_block_editing = false;
         self.set_block_input.clear();
@@ -340,7 +340,7 @@ impl App {
     /// Trim the wallet name, check it is free, and claim the next wallet ID.
     /// Called before any prompt, so a duplicate name fails early.
     pub(crate) fn prepare_new_wallet(&self) -> Result<(u32, String), String> {
-        let trimmed = self.new_wallet_name.trim();
+        let trimmed = self.new_wallet.name.trim();
         let name = if trimmed.is_empty() {
             names::Generator::default()
                 .next()
@@ -710,6 +710,27 @@ impl App {
             }
             let _ = tx.send(result);
         });
+    }
+
+    /// Why `choice` can't be used for a new wallet now, when it needs a
+    /// device that isn't plugged in. The create / import form asks this when
+    /// the user picks how the wallet unlocks. The device is only used once
+    /// the form's last button is pressed, so without the check a missing one
+    /// would be reported after the user had filled in the form for nothing.
+    ///
+    /// Each device's crate says whether it is there, by a check and not a
+    /// connect: a connect would start the pairing or the touch the create is
+    /// for. A device that is there but busy passes, and is left for the
+    /// create itself to report.
+    pub(crate) fn missing_device(choice: AuthChoice) -> Option<String> {
+        match choice {
+            // The message a failed connect gives; see `with_trezor`.
+            AuthChoice::Trezor => trezor_connect::ensure_connected()
+                .err()
+                .map(|e| format!("Could not connect to Trezor: {}", e)),
+            AuthChoice::Fido2 => keychain::fido2::ensure_connected().err(),
+            AuthChoice::Keychain | AuthChoice::Password => None,
+        }
     }
 
     /// True while a Trezor connect or a security-key setup started from the

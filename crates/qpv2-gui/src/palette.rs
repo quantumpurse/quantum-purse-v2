@@ -135,9 +135,19 @@ fn warn_tint(warn: Color32) -> Color32 {
     with_alpha(warn, AppColors::default().warn_tint.a())
 }
 
+/// Whichever of `a` and `b` stands out more against `on`.
+fn higher_contrast(a: Color32, b: Color32, on: Color32) -> Color32 {
+    if contrast(a, on) >= contrast(b, on) {
+        a
+    } else {
+        b
+    }
+}
+
 /// The colors users set by name. The rest of the palette follows from them:
-/// the panel and border shades from the background, the dark accent and the
-/// highlight from the accent, and the caution fill from the warning.
+/// the panel and border shades and the unlock options' colors from the
+/// background, the dark accent and the highlight from the accent, and the
+/// caution fill from the warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColorRole {
     Background,
@@ -216,6 +226,19 @@ impl ColorRole {
                 colors.surface2 = same_step(color, factory.bg, factory.surface2);
                 colors.border = same_step(color, factory.bg, factory.border);
                 colors.border2 = same_step(color, factory.bg, factory.border2);
+                // The unlock options' colors can't keep a step from the
+                // background as the panels do: they have to stand out from
+                // it, and a step that suits a dark background would wash
+                // them out on a pale one. So each takes whichever theme's
+                // color stands out more on the new panel.
+                let light = AppColors::light();
+                let panel = colors.surface;
+                colors.auth_keychain =
+                    higher_contrast(factory.auth_keychain, light.auth_keychain, panel);
+                colors.auth_fido2 = higher_contrast(factory.auth_fido2, light.auth_fido2, panel);
+                colors.auth_password =
+                    higher_contrast(factory.auth_password, light.auth_password, panel);
+                colors.auth_trezor = higher_contrast(factory.auth_trezor, light.auth_trezor, panel);
             }
             ColorRole::Text => colors.text = color,
             ColorRole::MutedText => colors.text_muted = color,
@@ -253,7 +276,7 @@ pub(crate) fn parse_hex(text: &str) -> Option<Color32> {
 
 /// The palette's colors by field name, as saved. The two see-through fills
 /// aren't saved: they are rebuilt from the accent and the warning.
-fn saved_fields(colors: &mut AppColors) -> [(&'static str, &mut Color32); 13] {
+fn saved_fields(colors: &mut AppColors) -> [(&'static str, &mut Color32); 17] {
     [
         ("bg", &mut colors.bg),
         ("surface", &mut colors.surface),
@@ -268,6 +291,10 @@ fn saved_fields(colors: &mut AppColors) -> [(&'static str, &mut Color32); 13] {
         ("text", &mut colors.text),
         ("text_muted", &mut colors.text_muted),
         ("signal", &mut colors.signal),
+        ("auth_keychain", &mut colors.auth_keychain),
+        ("auth_fido2", &mut colors.auth_fido2),
+        ("auth_password", &mut colors.auth_password),
+        ("auth_trezor", &mut colors.auth_trezor),
     ]
 }
 
@@ -377,6 +404,10 @@ mod tests {
             ("border2", colors.border2, factory.border2),
             ("accent3", colors.accent3, factory.accent3),
             ("accent_tint", colors.accent_tint, factory.accent_tint),
+            ("auth_keychain", colors.auth_keychain, factory.auth_keychain),
+            ("auth_fido2", colors.auth_fido2, factory.auth_fido2),
+            ("auth_password", colors.auth_password, factory.auth_password),
+            ("auth_trezor", colors.auth_trezor, factory.auth_trezor),
         ] {
             assert!(
                 close(got, want),
