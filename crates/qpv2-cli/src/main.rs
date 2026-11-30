@@ -1511,7 +1511,19 @@ fn handle_msig_submit(
     Ok(())
 }
 
-fn main() -> Result<(), String> {
+/// Prints a failure as plain text and exits with code 1. Returning the error
+/// from `main` would print it in its debug form, in quotes.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
     if let Ok(data_dir) = qpv2_core::db::get_data_dir() {
         let log_path = data_dir.join("qpv2.log");
         if let Ok(file) = std::fs::OpenOptions::new()
