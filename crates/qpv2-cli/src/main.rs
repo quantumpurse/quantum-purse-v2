@@ -647,6 +647,16 @@ fn find_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
     }
 }
 
+/// The message of a refused wallet name. The core reports it as a database
+/// error, but the fault is in the name the user gave, so its "Database
+/// error" prefix is left out.
+fn name_error(e: qpv2_core::db::errors::KeyVaultDBError) -> String {
+    match e {
+        qpv2_core::db::errors::KeyVaultDBError::DatabaseError(message) => message,
+        other => other.to_string(),
+    }
+}
+
 /// Validates a wallet name for creation and returns the next available ID.
 fn prepare_new_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
     let name = match wallet_name {
@@ -655,10 +665,7 @@ fn prepare_new_wallet(wallet_name: &Option<String>) -> Result<(u32, String), Str
             .next()
             .unwrap_or_else(|| "wallet".to_string()),
     };
-    let wallets = KeyVault::list_wallets()?;
-    if wallets.iter().any(|w| w.name == name) {
-        return Err(format!("Wallet '{}' already exists.", name));
-    }
+    qpv2_core::db::wallets::validate_wallet_name(&name, None).map_err(name_error)?;
     let id = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
     Ok((id, name))
 }
@@ -1785,8 +1792,12 @@ fn run() -> Result<(), String> {
 
             WalletCommands::Rename { name, new_name } => {
                 let (wallet_id, old_name) = find_wallet(&Some(name))?;
-                qpv2_core::db::wallets::rename_wallet(wallet_id, &new_name)
-                    .map_err(|e| e.to_string())?;
+                // The core accepts a wallet's own name, so the app can save
+                // an unchanged one; here it can only be a mistake.
+                if new_name == old_name {
+                    return Err(format!("Wallet '{}' already has that name.", old_name));
+                }
+                qpv2_core::db::wallets::rename_wallet(wallet_id, &new_name).map_err(name_error)?;
                 eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, new_name);
             }
         },
