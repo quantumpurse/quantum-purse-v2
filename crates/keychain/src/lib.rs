@@ -20,6 +20,8 @@ pub(crate) fn account_name(wallet_id: u32) -> String {
 pub(crate) const KEY_LEN: usize = 32;
 
 pub mod hw_backed;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "fido2")]
 pub use hw_backed::fido2;
 pub use hw_backed::{delete_key, key_exists, retrieve_key};

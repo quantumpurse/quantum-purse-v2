@@ -9,6 +9,10 @@ license = "MIT"
 [features]
 default = []
 fido2 = ["ctap-hid-fido2", "zeroize"]
+# Replaces the system keychain with the mock in `hw_backed::mock`, for the
+# tests of a crate that depends on this one. This crate's own tests always
+# use the mock.
+test-keychain = []
 
 [dependencies]
 qpv2-core = { path = "../qpv2-core" }

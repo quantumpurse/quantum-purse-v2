@@ -97,6 +97,13 @@ powershell -ExecutionPolicy Bypass -File .\crates\qpv2-gui\scripts\bundle-window
 cargo test --workspace
 ```
 
+#### Hardware checks, run by hand
+
+`cargo test` cannot reach the real keychain or TPM. Before a release, run the probe for your platform. Each file's header says how to build and run it.
+
+- macOS: `crates/keychain/examples/macos_keychain_probe.rs` (needs a signed build and Touch ID)
+- Windows: `crates/keychain/examples/windows_tpm_probe.rs` (needs a TPM and a PIN)
+
 ### Trezor emulator
 Emulator MUST be used for testing purposes only. If you wish to test this wallet with Trezor emulator, here's how to start the emulator (tested on macos). From the repo root (`vendor/trezor-firmware`):
 
