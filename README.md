@@ -144,8 +144,11 @@ the credential store only holds the encryption key.
 
 ##### 1. macOS — Data Protection Keychain + Secure Enclave
 
-Items are stored in the Data Protection Keychain with
-`BiometryCurrentSet` access control. The encryption key (K1) never
+Items are stored in the Data Protection Keychain with `BiometryAny`
+access control: any fingerprint enrolled on the user's Mac account,
+including one added later, can release the key. Wallets created by a
+version that used `BiometryCurrentSet` keep that rule, under which
+adding or removing a fingerprint destroys the key. The encryption key (K1) never
 leaves the Secure Enclave in plaintext except at the moment it is
 returned to the app. The full key hierarchy below is hardware-enforced
 — the main CPU never sees any intermediate key.
@@ -159,7 +162,7 @@ K1 (the 32-byte AES encryption key your app stores)
                                                │── derived from ── KDF(hardware UID + user passcode)
                                                │── additionally wrapped by ── Biometric subsystem key
                                                                                  │── released only on Touch ID match
-                                                                                 │── bound to current fingerprint set
+                                                                                 │── for any enrolled fingerprint
 ```
 
 - **Hardware UID**: A 256-bit AES key fused into the Secure Enclave at

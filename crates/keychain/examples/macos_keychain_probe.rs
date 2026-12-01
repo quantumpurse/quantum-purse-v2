@@ -26,6 +26,17 @@
 //! 3. Checking whether a key is stored should never ask the user to
 //!    authenticate.
 //! 4. Deleting one wallet's key should leave another wallet's key.
+//!
+//! A fifth check runs in a mode of its own, because it asks the person to
+//! change a system setting:
+//!
+//!     ./target/debug/examples/macos_keychain_probe fingerprint-change
+//!
+//! 5. A key should survive when a fingerprint is added or removed.
+//!
+//! Changing the fingerprints destroys the key of any Touch ID wallet created
+//! by a version that bound keys to the fingerprints enrolled at the time. Run
+//! this mode only when no such wallet matters.
 
 #[cfg(target_os = "macos")]
 const WALLET_A: u32 = u32::MAX;
@@ -49,7 +60,13 @@ fn main() {
 fn main() {
     // A run that was interrupted may have left its keys behind.
     clean();
-    let outcome = run_checks();
+    let outcome = match std::env::args().nth(1).as_deref() {
+        None => run_checks(),
+        Some("fingerprint-change") => run_fingerprint_change_check(),
+        Some(other) => Err(format!(
+            "Unknown mode '{other}'. Run it with no argument, or with `fingerprint-change`."
+        )),
+    };
     clean();
     match outcome {
         Ok(()) => println!("\nALL CHECKS PASSED."),
@@ -58,6 +75,31 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Checks that a key survives a change of the enrolled fingerprints.
+#[cfg(target_os = "macos")]
+fn run_fingerprint_change_check() -> Result<(), String> {
+    let key: Vec<u8> = (0u8..32).collect();
+
+    pause("Press Enter to store a key.")?;
+    keychain::store_key(WALLET_A, &key)?;
+
+    pause(
+        "\nNow add or remove a fingerprint in System Settings > Touch ID & Password.\n\
+         Then come back here and press Enter.",
+    )?;
+    if !keychain::key_exists(WALLET_A)? {
+        return Err("The key was lost when the fingerprints changed.".to_string());
+    }
+
+    pause("\nPress Enter to read the key back. A fingerprint prompt should appear: approve it.")?;
+    let read_back = keychain::retrieve_key(WALLET_A, "check the key after the change")?;
+    if read_back.as_ref() != key.as_slice() {
+        return Err("The key that came back is not the key that was stored.".to_string());
+    }
+    println!("ok: the key survived the change of fingerprints.");
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
