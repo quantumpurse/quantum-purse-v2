@@ -349,8 +349,39 @@ impl App {
             trimmed.to_string()
         };
         qpv2_core::db::wallets::validate_wallet_name(&name, None).map_err(|e| e.to_string())?;
-        let wallet_id = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+        let wallet_id = Self::new_wallet_id()?;
         Ok((wallet_id, name))
+    }
+
+    /// The number a new wallet takes: the core's next number, passing over
+    /// any number the keychain still holds a key for.
+    ///
+    /// Such a key belongs to a wallet whose folder is no longer here. A
+    /// stored key is never replaced, so taking its number would make the new
+    /// wallet's key be refused. Leaving the number free also lets the old
+    /// folder be put back where its key expects it.
+    ///
+    /// The core knows the wallets on disk and the keychain knows the keys,
+    /// and neither knows the other, so the two are combined here. The CLI
+    /// does the same.
+    pub(crate) fn new_wallet_id() -> Result<u32, String> {
+        // Far more than the keys any user could have left behind, and few
+        // enough that a keychain answering "a key is stored" for every
+        // number, as a misbehaving one might, is reported at once instead of
+        // being searched without end.
+        const MAX_WALLETS: u32 = 1024;
+
+        let first = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+        for id in first..first.saturating_add(MAX_WALLETS) {
+            if !keychain::key_exists(id)? {
+                return Ok(id);
+            }
+        }
+        Err(format!(
+            "Could not create the wallet, because no free wallet number was found. A key is \
+             already stored for each of the next {MAX_WALLETS} numbers, starting at {first}. \
+             Please try again, and report this if it keeps happening."
+        ))
     }
 
     /// Switch the active wallet. Clears previous wallet state, loads

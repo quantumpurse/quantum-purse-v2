@@ -92,7 +92,7 @@ impl App {
             credential_id,
             key,
         } = setup;
-        let wallet_id = match qpv2_core::db::wallets::next_wallet_id() {
+        let wallet_id = match Self::new_wallet_id() {
             Ok(id) => id,
             Err(e) => {
                 let msg = e.to_string();
@@ -215,7 +215,7 @@ impl App {
             credential_id,
             key,
         } = setup;
-        let wallet_id = match qpv2_core::db::wallets::next_wallet_id() {
+        let wallet_id = match Self::new_wallet_id() {
             Ok(id) => id,
             Err(e) => {
                 let msg = e.to_string();

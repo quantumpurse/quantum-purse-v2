@@ -677,8 +677,34 @@ fn prepare_new_wallet(wallet_name: &Option<String>) -> Result<(u32, String), Str
             .unwrap_or_else(|| "wallet".to_string()),
     };
     qpv2_core::db::wallets::validate_wallet_name(&name, None).map_err(name_error)?;
-    let id = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+    let id = new_wallet_id()?;
     Ok((id, name))
+}
+
+/// Picks the number for a new wallet.
+///
+/// It starts from the core's next number and skips any number that still has
+/// a key in the keychain. Such a key is left from a wallet whose folder is
+/// gone. Skipping it keeps that key, so the wallet can be opened again if its
+/// folder is put back.
+fn new_wallet_id() -> Result<u32, String> {
+    // Far more than the keys any user could have left behind, and few enough
+    // that a keychain answering "a key is stored" for every number, as a
+    // misbehaving one might, is reported at once instead of being searched
+    // without end.
+    const MAX_WALLETS: u32 = 1024;
+
+    let first = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+    for id in first..first.saturating_add(MAX_WALLETS) {
+        if !keychain::key_exists(id)? {
+            return Ok(id);
+        }
+    }
+    Err(format!(
+        "Could not create the wallet, because no free wallet number was found. A key is already \
+         stored for each of the next {MAX_WALLETS} numbers, starting at {first}. Please try \
+         again, and report this if it keeps happening."
+    ))
 }
 
 fn lock_args_to_address(lock_args: &str, is_mainnet: bool) -> Result<ckb_sdk::Address, String> {
