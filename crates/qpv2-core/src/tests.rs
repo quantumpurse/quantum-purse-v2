@@ -677,6 +677,146 @@ fn password_rule_should_refuse_a_password_missing_a_kind_of_character() {
     }
 }
 
+/// The password rule should refuse a password of fewer than 20 characters
+/// when its characters take more than one byte each.
+///
+/// The rule is about how much there is to guess, which is a matter of
+/// characters. This password has 12: an uppercase letter, a lowercase
+/// letter, a digit, a symbol and eight accented letters. Counted in bytes it
+/// is 20 long.
+#[test]
+fn password_rule_should_count_characters_not_bytes() {
+    assert!(check_password("Aa1!éééééééé").is_err());
+}
+
+/// Whether `error` gives away `seed_phrase`: all of it, or any three of its
+/// words in a row. Single words are not counted, as a word such as "seed"
+/// or "word" can be part of an honest message.
+fn reveals_seed_phrase(error: &str, seed_phrase: &str) -> bool {
+    let words: Vec<&str> = seed_phrase.split_whitespace().collect();
+    words.windows(3).any(|run| error.contains(&run.join(" ")))
+}
+
+/// An error should not contain the password, key, passphrase or seed phrase
+/// when an unlock or import fails.
+///
+/// Errors are shown on screen, written to the log file and pasted into bug
+/// reports. A secret inside one would be copied to all of those. Each
+/// failure below uses secrets that can be recognised in a message: both the
+/// one that was tried and the right one.
+#[test]
+fn error_should_not_contain_a_secret_when_an_unlock_or_import_fails() {
+    let _store = TestStore::new();
+
+    // A wrong password.
+    let password = "correct horse battery staple 2026";
+    let wrong_password = "correct horse battery staple 2027";
+    let id = crate::db::wallets::next_wallet_id().unwrap();
+    let password_wallet = KeyVault::new(SpxVariant::Sha2128F, id);
+    password_wallet
+        .generate_master_seed(
+            AuthKey::Password(SecureString::from_string(password.into())),
+            AuthMethod::Password,
+            "Password wallet",
+            false,
+        )
+        .unwrap();
+    let error = password_wallet
+        .export_seed_phrase(AuthKey::Password(SecureString::from_string(
+            wrong_password.into(),
+        )))
+        .err()
+        .unwrap();
+    assert!(!error.contains(password), "{error}");
+    assert!(!error.contains(wrong_password), "{error}");
+
+    // A wrong key.
+    let (key_based, _, key) = key_wallet("Key wallet");
+    let wrong_key = new_key();
+    let error = key_based
+        .export_seed_phrase(auth(&wrong_key))
+        .err()
+        .unwrap();
+    for secret in [&key, &wrong_key] {
+        assert!(!error.contains(&hex::encode(&**secret)), "{error}");
+        assert!(!error.contains(&hex::encode_upper(&**secret)), "{error}");
+    }
+
+    // A wrong passphrase.
+    let (passphrase_wallet, _, passphrase_key) =
+        key_wallet_with("Passphrase wallet", SpxVariant::Sha2128F, true);
+    new_accounts(
+        &passphrase_wallet,
+        &passphrase_key,
+        Some("orange river 42"),
+        1,
+    );
+    let error = passphrase_wallet
+        .gen_singlesig_account(auth(&passphrase_key), Some("orange river 43"))
+        .err()
+        .unwrap();
+    assert!(!error.contains("orange river 42"), "{error}");
+    assert!(!error.contains("orange river 43"), "{error}");
+
+    // A seed phrase that cannot be imported: one word is not a word at all.
+    let seed_phrase = key_based.export_seed_phrase(auth(&key)).unwrap();
+    let mut words: Vec<&str> = seed_phrase.split_whitespace().collect();
+    words[0] = "notaword";
+    let misspelt = words.join(" ");
+    let id = crate::db::wallets::next_wallet_id().unwrap();
+    let error = KeyVault::new(SpxVariant::Sha2128F, id)
+        .import_seed_phrase(
+            SecureString::from_string(misspelt.clone()),
+            auth(&new_key()),
+            AuthMethod::Keychain,
+            "Misspelt",
+            SingleSigConvention::Standard,
+            false,
+        )
+        .err()
+        .unwrap();
+    assert!(!reveals_seed_phrase(&error, &misspelt), "{error}");
+
+    // A seed phrase for another strength.
+    let id = crate::db::wallets::next_wallet_id().unwrap();
+    let error = KeyVault::new(SpxVariant::Sha2256F, id)
+        .import_seed_phrase(
+            SecureString::from_string(seed_phrase.to_string()),
+            auth(&new_key()),
+            AuthMethod::Keychain,
+            "Other strength",
+            SingleSigConvention::Standard,
+            false,
+        )
+        .err()
+        .unwrap();
+    assert!(!reveals_seed_phrase(&error, &seed_phrase), "{error}");
+}
+
+/// Many newly created wallets should all have different seed phrases, and
+/// none should be made of one repeated value.
+///
+/// This is a tripwire for a random source that is stuck or returns a
+/// constant: such a seed gives a phrase of one or two words repeated. It
+/// cannot show that the source is truly random, as a weak generator's output
+/// looks just as varied. With an honest source, the chance of this test
+/// failing is far below one in a billion billion.
+#[test]
+fn new_wallets_should_all_have_different_seed_phrases() {
+    let _store = TestStore::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for n in 0..32 {
+        let (wallet, _, key) = key_wallet(&format!("Wallet {n}"));
+        let seed_phrase = wallet.export_seed_phrase(auth(&key)).unwrap();
+        let words: Vec<&str> = seed_phrase.split_whitespace().collect();
+        let different_words: std::collections::HashSet<&str> = words.iter().copied().collect();
+
+        assert!(different_words.len() >= words.len() / 2, "wallet {n}");
+        assert!(seen.insert(words.join(" ")), "wallet {n}");
+    }
+}
+
 // ── Recovery and passphrase ────────────────────────────────────────────────
 
 /// A passphrase wallet should give the same accounts when imported from its
@@ -806,6 +946,71 @@ fn v1_account_address_should_be_the_lock_scripts_address_for_the_v1_config() {
     let expected = lock_script_args([0x80, 0x00, 0x01, 0x01, flag], &public_key);
 
     assert_eq!(account.trim_start_matches("0x"), expected);
+}
+
+/// Import should refuse a seed phrase when one of its words has been
+/// replaced and the phrase's built-in check no longer matches.
+///
+/// A typo must not open a different, empty wallet. A seed phrase is standard
+/// 18-word phrases in a row, each with its own check. That check doesn't
+/// catch every replacement: for an 18-word phrase, about one in 64 still
+/// makes a valid one. So the test picks a replacement the check does catch,
+/// as judged by the seed-phrase library on its own, not by the wallet's
+/// code.
+#[test]
+fn import_should_refuse_a_seed_phrase_when_a_word_has_been_replaced() {
+    /// The length of each standard phrase a seed phrase is made of.
+    const WORDS_PER_PHRASE: usize = 18;
+
+    let _store = TestStore::new();
+    let (original, _, key) = key_wallet("Original");
+    let seed_phrase = original.export_seed_phrase(auth(&key)).unwrap();
+    let mut words: Vec<&str> = seed_phrase.split_whitespace().collect();
+    let replacement = bip39::Language::English
+        .word_list()
+        .iter()
+        .copied()
+        .find(|candidate| {
+            let mut first_phrase = words[..WORDS_PER_PHRASE].to_vec();
+            first_phrase[0] = *candidate;
+            *candidate != words[0]
+                && bip39::Mnemonic::parse_in_normalized(
+                    bip39::Language::English,
+                    &first_phrase.join(" "),
+                )
+                .is_err()
+        })
+        .unwrap();
+    words[0] = replacement;
+
+    let id = crate::db::wallets::next_wallet_id().unwrap();
+    let result = KeyVault::new(SpxVariant::Sha2128F, id).import_seed_phrase(
+        SecureString::from_string(words.join(" ")),
+        auth(&new_key()),
+        AuthMethod::Keychain,
+        "With a typo",
+        SingleSigConvention::Standard,
+        false,
+    );
+
+    assert!(result.is_err());
+}
+
+/// A wallet should refuse a new account when it is given a passphrase but
+/// was created without one.
+///
+/// A passphrase changes every address. Accepting one here would show the
+/// user an empty wallet where their funds should be. The same call without
+/// a passphrase is accepted, so the refusal can only come from it.
+#[test]
+fn wallet_made_without_a_passphrase_should_refuse_a_new_account_when_given_one() {
+    let _store = TestStore::new();
+    let (wallet, _, key) = key_wallet("Savings");
+
+    let result = wallet.gen_singlesig_account(auth(&key), Some("orange river 42"));
+
+    assert!(result.is_err());
+    assert!(wallet.gen_singlesig_account(auth(&key), None).is_ok());
 }
 
 // ── Lock script rules ──────────────────────────────────────────────────────
@@ -1059,6 +1264,82 @@ fn multisig_account_should_be_refused_when_no_signer_is_the_wallets_own_key() {
     assert!(result.is_err());
 }
 
+/// A wallet's id and one account of its own, followed by one account from
+/// each of `others` other wallets: the parties of a multisig.
+fn multisig_parties(others: usize) -> (u32, Vec<SphincsPlusAccount>) {
+    let (wallet, id, key) = key_wallet("Mine");
+    let mut accounts = vec![wallet.gen_singlesig_account(auth(&key), None).unwrap()];
+    for n in 0..others {
+        let (other, _, other_key) = key_wallet(&format!("Co-signer {n}"));
+        accounts.push(other.gen_singlesig_account(auth(&other_key), None).unwrap());
+    }
+    (id, accounts)
+}
+
+/// A multisig account should be refused when its threshold is zero.
+///
+/// A threshold of zero asks for no signature at all. Funds sent to such an
+/// account could be taken by anyone, or by no one, depending on how the
+/// lock script reads it. The same signers with a threshold of one are
+/// accepted, so the refusal can only come from the zero.
+#[test]
+fn multisig_account_should_be_refused_when_its_threshold_is_zero() {
+    let _store = TestStore::new();
+    let (id, parties) = multisig_parties(1);
+    let signers = || vec![signer_at(0, &parties[0]), signer_at(1, &parties[1])];
+
+    assert!(KeyVault::gen_multisig_account(id, signers(), 0, 0).is_err());
+    assert!(KeyVault::gen_multisig_account(id, signers(), 1, 0).is_ok());
+}
+
+/// A multisig account should be refused when more of its signers are
+/// required than its threshold allows.
+///
+/// With a threshold of one, exactly one signature unlocks the account. If
+/// the first two signers must both sign, no set of signatures can ever
+/// satisfy both rules, and funds sent there are locked for good. The same
+/// signers with one required signer are accepted, so the refusal can only
+/// come from the two.
+#[test]
+fn multisig_account_should_be_refused_when_it_requires_more_signers_than_its_threshold() {
+    let _store = TestStore::new();
+    let (id, parties) = multisig_parties(2);
+    let signers = || {
+        vec![
+            signer_at(0, &parties[0]),
+            signer_at(1, &parties[1]),
+            signer_at(2, &parties[2]),
+        ]
+    };
+
+    assert!(KeyVault::gen_multisig_account(id, signers(), 1, 2).is_err());
+    assert!(KeyVault::gen_multisig_account(id, signers(), 1, 1).is_ok());
+}
+
+/// A multisig account should be refused when two of its signers have the
+/// same key.
+///
+/// The holder of that key could give both signatures and meet a threshold
+/// of two alone, so the account would be weaker than it looks. With another
+/// party's key in the second place the account is accepted, so the refusal
+/// can only come from the repeated key.
+#[test]
+fn multisig_account_should_be_refused_when_two_signers_have_the_same_key() {
+    let _store = TestStore::new();
+    let (id, parties) = multisig_parties(1);
+    let with_second = |second: &SphincsPlusAccount| {
+        KeyVault::gen_multisig_account(
+            id,
+            vec![signer_at(0, &parties[0]), signer_at(1, second)],
+            2,
+            0,
+        )
+    };
+
+    assert!(with_second(&parties[0]).is_err());
+    assert!(with_second(&parties[1]).is_ok());
+}
+
 /// A multisig account creation should be refused on a hardware wallet.
 ///
 /// The device only signs for its own single-sig accounts, so funds sent to
@@ -1272,6 +1553,25 @@ fn new_wallet_number_should_never_be_an_existing_wallets() {
     assert!(next != id_a && next != id_b);
 }
 
+/// A new wallet number should never be one an existing wallet has, when a
+/// wallet in the middle has been removed.
+///
+/// Counting the wallets would give the number of the last one here: three
+/// wallets less one leaves two, and the last wallet's number is 2. The new
+/// wallet would then be written over it.
+#[test]
+fn new_wallet_number_should_never_be_an_existing_wallets_after_one_is_removed() {
+    let _store = TestStore::new();
+    let (_first, id_first, _) = key_wallet("First");
+    let (_second, id_second, _) = key_wallet("Second");
+    let (_third, id_third, _) = key_wallet("Third");
+    KeyVault::remove_wallet(id_second).unwrap();
+
+    let next = crate::db::wallets::next_wallet_id().unwrap();
+
+    assert!(next != id_first && next != id_third);
+}
+
 /// Creating a wallet should refuse a name another wallet already has.
 ///
 /// Two wallets of one name could be mixed up when choosing which to open or
@@ -1324,6 +1624,61 @@ fn renaming_a_wallet_should_refuse_an_empty_name() {
 
     assert!(crate::db::wallets::rename_wallet(id, "").is_err());
     assert_eq!(KeyVault::get_meta(id).unwrap().name, "Savings");
+}
+
+/// A wallet should never be written over when its stored data cannot be
+/// read.
+///
+/// Damaged is not the same as absent: the seed may still be recoverable.
+/// Each of the wallet's files is damaged in turn, on its own, as a failing
+/// disk would do it. Whichever file it is, a new wallet must get another
+/// number, creating a wallet at the damaged one's number must be refused,
+/// and that attempt must leave every one of the wallet's files as it was.
+/// A refusal alone would not show that: an attempt can fail after it has
+/// already written.
+///
+/// The test reaches into the store's files to damage them, so it will need
+/// rewriting when the storage changes.
+#[test]
+fn wallet_should_never_be_written_over_when_its_stored_data_cannot_be_read() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Savings");
+    new_accounts(&wallet, &key, None, 1);
+    let wallet_dir = crate::db::get_wallet_dir(id).unwrap();
+    // Every file of the wallet with its bytes, in a fixed order.
+    let stored = || {
+        let mut files: Vec<_> = files_under(&wallet_dir)
+            .into_iter()
+            .map(|file| {
+                let bytes = std::fs::read(&file).unwrap();
+                (file, bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let files = files_under(&wallet_dir);
+    // No file would make the loop pass without damaging anything.
+    assert!(!files.is_empty());
+
+    for file in files {
+        let intact = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"\x00damaged\xff").unwrap();
+        let before = stored();
+
+        let next = crate::db::wallets::next_wallet_id().unwrap();
+        let written_over = KeyVault::new(SpxVariant::Sha2128F, id).generate_master_seed(
+            auth(&new_key()),
+            AuthMethod::Keychain,
+            "Replacement",
+            false,
+        );
+
+        assert_ne!(next, id, "{}", file.display());
+        assert!(written_over.is_err(), "{}", file.display());
+        assert!(stored() == before, "{}", file.display());
+        std::fs::write(&file, &intact).unwrap();
+    }
 }
 
 // ── Display ────────────────────────────────────────────────────────────────
