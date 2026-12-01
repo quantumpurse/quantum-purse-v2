@@ -56,7 +56,8 @@ pub fn store_key(wallet_id: u32, key: &[u8]) -> Result<(), String> {
         }
     }
     let mut opts = protected_opts(wallet_id);
-    opts.set_access_control_options(AccessControlOptions::BIOMETRY_CURRENT_SET);
+    // when users add a new user by adding their fingerprint, they can access the wallet too.
+    opts.set_access_control_options(AccessControlOptions::BIOMETRY_ANY);
     set_generic_password_options(key, opts).map_err(map_err)
 }
 
