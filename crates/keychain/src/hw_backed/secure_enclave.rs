@@ -35,7 +35,12 @@ fn protected_opts(wallet_id: u32) -> PasswordOptions {
 fn map_err(e: security_framework::base::Error) -> String {
     match e.code() {
         -128 => "Cancelled.".to_string(),
-        -25293 => "Touch ID authentication failed.".to_string(),
+        // macOS gives this code for any failed authentication, so the message
+        // cannot name the cause. The lockout after too many failed fingerprint
+        // attempts is one cause, and the advice for it is given as an "if".
+        -25293 => "Touch ID authentication failed. If you tried your fingerprint too many \
+             times, Touch ID is locked: lock your Mac, log in with your password, then try again."
+            .to_string(),
         -25300 => "Keychain key not found.".to_string(),
         -25308 => "Keychain interaction not allowed.".to_string(),
         -34018 => "Touch ID is unavailable in this build: its entitlements are not authorised \
