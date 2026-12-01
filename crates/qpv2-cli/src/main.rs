@@ -2,12 +2,22 @@ use clap::{Parser, Subcommand};
 use qpv2_core::types::{AuthKey, AuthMethod, SingleSigConvention, SpxVariant};
 use qpv2_core::KeyVault;
 use qpv2_core::SecureString;
-use rpassword::read_password;
 use std::fs;
 use std::io::{self, IsTerminal};
 
 #[cfg(test)]
 mod tests;
+
+// The keyboard and the screen. A test build swaps them for stand-ins, so a
+// test can type a command's answers and read what it printed (see `tests/`).
+// The program itself uses the real ones.
+#[cfg(test)]
+use tests::{
+    macros::{eprint, eprintln, println},
+    stand_ins::{read_password, stdin},
+};
+#[cfg(not(test))]
+use {rpassword::read_password, std::io::stdin};
 
 #[derive(Parser)]
 #[command(name = "qp", version)]
@@ -1478,32 +1488,41 @@ fn handle_msig_submit(
     Ok(())
 }
 
-/// Stops, as clap does for a usage error, when `--wallet`, `--network` or
-/// `--rpc-url` is written more than once.
+/// Refuses, with the error clap gives for a usage error, a command line that
+/// writes `--wallet`, `--network` or `--rpc-url` more than once.
 ///
 /// clap refuses this itself when both are in the same place. But these three
 /// can be written before or after a sub-command, and across those two places
 /// clap takes the later one silently. A command that names two networks or
 /// two wallets should stop, not pick one. Arguments meant to be repeated,
 /// such as `--signer` and `--response`, are not checked.
-fn refuse_repeated_arguments() {
+fn refuse_repeated_arguments(args: &[String]) -> Result<(), clap::Error> {
     use clap::CommandFactory;
     for name in ["--wallet", "--network", "--rpc-url"] {
         let with_value = format!("{}=", name);
-        let count = std::env::args()
+        let count = args
+            .iter()
             // Everything after a bare `--` is a value, never an argument.
-            .take_while(|arg| arg != "--")
-            .filter(|arg| arg == name || arg.starts_with(&with_value))
+            .take_while(|arg| arg.as_str() != "--")
+            .filter(|arg| arg.as_str() == name || arg.starts_with(&with_value))
             .count();
         if count > 1 {
-            Cli::command()
-                .error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    format!("the argument '{}' cannot be used multiple times", name),
-                )
-                .exit();
+            return Err(Cli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '{}' cannot be used multiple times", name),
+            ));
         }
     }
+    Ok(())
+}
+
+/// Reads a command line into a command, as the program does when it starts.
+///
+/// It is apart from `run` so that a command line typed in a test passes the
+/// same checks as the program's own.
+fn parse_command(args: &[String]) -> Result<Cli, clap::Error> {
+    refuse_repeated_arguments(args)?;
+    Cli::try_parse_from(args)
 }
 
 /// Prints a failure as plain text and exits with code 1. Returning the error
@@ -1538,9 +1557,18 @@ fn run() -> Result<(), String> {
         }
     }
 
-    refuse_repeated_arguments();
-    let cli = Cli::parse();
+    let args: Vec<String> = std::env::args().collect();
+    // A refused command line, `--help` and `--version` all end the program
+    // here, with the message and exit code clap gives each.
+    let cli = parse_command(&args).unwrap_or_else(|e| e.exit());
+    run_command(cli)
+}
 
+/// Runs one command.
+///
+/// It is apart from `run` so that a test can run a command as typed, without
+/// being the program's own command line.
+fn run_command(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Wallet { command } => match command {
             WalletCommands::Create {
@@ -1699,7 +1727,7 @@ fn run() -> Result<(), String> {
                 );
 
                 let mut confirmation = String::new();
-                io::stdin()
+                stdin()
                     .read_line(&mut confirmation)
                     .map_err(|e| e.to_string())?;
 

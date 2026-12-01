@@ -30,3 +30,6 @@ names = { version = "0.14.0", default-features = false }
 # The tests get the core's throwaway wallet store, and can't reach the real
 # one: with this feature on, a storage call without a store panics.
 qpv2-core = { path = "../qpv2-core", features = ["test-store"] }
+# The tests get the mock keychain, and can't reach the system's: with this
+# feature on, a keychain call without a mock panics.
+keychain = { path = "../keychain", features = ["test-keychain"] }
