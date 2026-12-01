@@ -22,33 +22,30 @@ pub(crate) const KEY_LEN: usize = 32;
 pub mod hw_backed;
 #[cfg(feature = "fido2")]
 pub use hw_backed::fido2;
-pub use hw_backed::{delete_key, retrieve_key};
+pub use hw_backed::{delete_key, key_exists, retrieve_key};
 
-/// Stores the encryption key of a wallet that is about to be created.
+/// Stores the encryption key of a wallet that is about to be created. It
+/// never replaces a key.
 ///
-/// Refused when a wallet with this number already exists. Every backend
-/// replaces whatever key the number had, and a wallet's seed can only be
-/// decrypted with the key it was created with, so storing over an existing
-/// wallet's key would lock that wallet for good. The existing key is not
-/// touched.
+/// A wallet's seed can only be decrypted with the key the wallet was created
+/// with, and every backend would replace whatever key the number had. So
+/// when a key is already stored under this number, storing is refused and
+/// nothing is touched, even with no wallet on disk. That wallet's folder may
+/// only have been moved, or may come back from a backup, and its key is then
+/// the only way to open it.
 ///
-/// A key left under the number of a wallet that no longer exists belongs to
-/// no wallet, and is replaced. That is why the check is on the wallet and
-/// not on a key being present: a leftover would otherwise block every new
-/// wallet that gets its number.
-///
-/// Also refused when the wallet's stored data cannot be read. Whether a
-/// wallet is there is then unknown, and damaged is not the same as absent.
+/// A new wallet avoids that by taking a number that has no key: the apps ask
+/// [`key_exists`] when they choose the number. Whether a wallet already
+/// exists under the number is not checked here: the core refuses to create
+/// or import over one.
 pub fn store_key(wallet_id: u32, key: &[u8]) -> Result<(), String> {
-    match qpv2_core::KeyVault::has_master_seed(wallet_id) {
-        Ok(false) => hw_backed::store_key(wallet_id, key),
-        Ok(true) => Err(format!(
-            "Wallet {wallet_id} already exists. Its key was kept, and no new key was stored for it."
-        )),
-        Err(e) => Err(format!(
-            "Could not tell whether wallet {wallet_id} already exists, so no key was stored for it: {e}"
-        )),
+    if key_exists(wallet_id)? {
+        return Err(format!(
+            "A key is already stored for wallet number {wallet_id}, and was kept. A new wallet \
+             must take another number."
+        ));
     }
+    hw_backed::store_key(wallet_id, key)
 }
 
 pub fn display_name() -> &'static str {

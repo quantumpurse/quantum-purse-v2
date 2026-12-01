@@ -419,6 +419,16 @@ pub fn retrieve_key(wallet_id: u32, purpose: &str) -> Result<SecureVec, String> 
     unseal(hkey.0, &blob, &pin)
 }
 
+/// Whether a sealed key is stored for this wallet.
+///
+/// It only looks for the sealed file, so it needs no PIN and does not touch
+/// the TPM. A file that cannot be looked for is an error, not "no key".
+pub fn key_exists(wallet_id: u32) -> Result<bool, String> {
+    sealed_blob_path(wallet_id)?
+        .try_exists()
+        .map_err(|e| format!("Failed to look for {}: {}.", SEALED_BLOB_FILE, e))
+}
+
 pub fn delete_key(wallet_id: u32) -> Result<(), String> {
     // Nothing is persisted inside the TPM — the seal key belongs to the
     // provider and is shared — so removing the blob is the whole job.

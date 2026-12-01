@@ -3574,10 +3574,12 @@ dependencies = [
 name = "keychain"
 version = "0.1.0"
 dependencies = [
+ "core-foundation 0.10.1",
  "ctap-hid-fido2",
  "dbus-secret-service",
  "qpv2-core",
  "security-framework",
+ "security-framework-sys",
  "tss-esapi",
  "windows-sys 0.61.2",
  "zeroize",

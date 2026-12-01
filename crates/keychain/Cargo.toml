@@ -17,6 +17,10 @@ zeroize = { version = "1.8.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", features = ["OSX_10_13", "OSX_10_15"] }
+# Both are what security-framework itself is built on. They are named here
+# for one Keychain option it has no setter for: see `key_exists`.
+security-framework-sys = "2.17"
+core-foundation = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [

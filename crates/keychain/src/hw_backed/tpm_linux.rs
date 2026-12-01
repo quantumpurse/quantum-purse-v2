@@ -230,6 +230,16 @@ fn load_and_unseal(
     Ok(bytes)
 }
 
+/// Whether a sealed key is stored for this wallet.
+///
+/// It only looks for the sealed file, so it needs no PIN and does not touch
+/// the TPM. A file that cannot be looked for is an error, not "no key".
+pub fn key_exists(wallet_id: u32) -> Result<bool, String> {
+    sealed_blob_path(wallet_id)?
+        .try_exists()
+        .map_err(|e| format!("Failed to look for {}: {}.", SEALED_BLOB_FILE, e))
+}
+
 pub fn delete_key(wallet_id: u32) -> Result<(), String> {
     let path = sealed_blob_path(wallet_id)?;
     match std::fs::remove_file(&path) {
