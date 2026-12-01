@@ -368,7 +368,7 @@ impl KeyVault {
     }
 
     /// Imports master seed from a mnemonic phrase, encrypts it, and stores it.
-    /// Overwrites the existing master seed.
+    /// Errors if the master seed already exists.
     ///
     /// **Parameters**:
     /// - `seed_phrase: SecureString` - The mnemonic phrase to import.
@@ -414,6 +414,11 @@ impl KeyVault {
     ) -> Result<(), String> {
         Self::validate_auth(&auth)?;
         db::wallets::validate_wallet_name(name, None).map_err(|e| e.to_string())?;
+
+        if Self::has_master_seed(self.wallet_id)? {
+            tracing::error!("Master seed already exists (wallet_id={})", self.wallet_id);
+            return Err("Master seed already exists".to_string());
+        }
 
         if seed_phrase.is_empty() || seed_phrase.is_uninitialized() {
             tracing::error!("Seed phrase cannot be empty or uninitialized");

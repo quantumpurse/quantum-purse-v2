@@ -604,6 +604,33 @@ fn creating_a_wallet_should_refuse_to_replace_an_existing_wallets_seed() {
     assert!(phrase_after == phrase_before);
 }
 
+/// Importing a wallet should refuse to replace an existing wallet's seed.
+///
+/// Replacing it would lose the old seed, and with it the funds, for good.
+/// The old wallet must still open with its own key and give the same seed
+/// phrase afterwards.
+#[test]
+fn importing_a_wallet_should_refuse_to_replace_an_existing_wallets_seed() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Savings");
+    let phrase_before = wallet.export_seed_phrase(auth(&key)).unwrap();
+    let (other, _, other_key) = key_wallet("Other");
+    let other_phrase = other.export_seed_phrase(auth(&other_key)).unwrap();
+
+    let again = KeyVault::new(SpxVariant::Sha2128F, id).import_seed_phrase(
+        other_phrase,
+        auth(&new_key()),
+        AuthMethod::Keychain,
+        "Another",
+        SingleSigConvention::Standard,
+        false,
+    );
+
+    assert!(again.is_err());
+    let phrase_after = wallet.export_seed_phrase(auth(&key)).unwrap();
+    assert!(phrase_after == phrase_before);
+}
+
 /// Removing a wallet should leave the other wallets listed and openable.
 #[test]
 fn removing_a_wallet_should_leave_the_other_wallets_listed_and_openable() {
