@@ -27,12 +27,17 @@ pub(crate) enum StartingBlock {
 
 impl App {
     /// Build the wallet caches from disk: the wallets that can be opened,
-    /// and those whose data can't be read. Called as an associated function
-    /// during `App::new` (before `self` exists) and as a method thereafter.
-    pub(crate) fn current_wallet_cache() -> (Vec<CurrentWallet>, Vec<UnreadableWallet>) {
+    /// and those whose data can't be read. An error means the wallets
+    /// couldn't be listed at all, and says why. Called as an associated
+    /// function during `App::new` (before `self` exists) and as a method
+    /// thereafter.
+    pub(crate) fn current_wallet_cache(
+    ) -> Result<(Vec<CurrentWallet>, Vec<UnreadableWallet>), String> {
+        let entries =
+            KeyVault::list_wallets().map_err(|e| format!("Wallets can't be listed: {}", e))?;
         let mut readable = Vec::new();
         let mut unreadable = Vec::new();
-        for entry in KeyVault::list_wallets().unwrap_or_default() {
+        for entry in entries {
             let path = qpv2_core::db::get_wallet_dir(entry.id)
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
@@ -54,12 +59,25 @@ impl App {
                 _ => unreadable.push(UnreadableWallet { id: entry.id, path }),
             }
         }
-        (readable, unreadable)
+        Ok((readable, unreadable))
     }
 
-    /// Refresh the in-memory wallet caches from disk.
+    /// Refresh the in-memory wallet caches from disk. When the wallets can't
+    /// be listed, the caches are emptied and the status says why, rather
+    /// than the app looking as if there were no wallets.
     pub(crate) fn refresh_wallet_cache(&mut self) {
-        (self.wallet_cache, self.unreadable_wallets) = Self::current_wallet_cache();
+        match Self::current_wallet_cache() {
+            Ok((readable, unreadable)) => {
+                self.wallet_cache = readable;
+                self.unreadable_wallets = unreadable;
+            }
+            Err(msg) => {
+                tracing::error!("{}", msg);
+                self.wallet_cache.clear();
+                self.unreadable_wallets.clear();
+                self.status = Status::Error(msg);
+            }
+        }
     }
 
     /// Reads what opening a wallet needs: its auth method and accounts. The

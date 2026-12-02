@@ -415,7 +415,16 @@ impl App {
         // Discover existing wallets and pick the active one.
         // Last-used wallet is remembered; falls back to the first in the
         // list. If no wallet can be opened, go straight to Setup.
-        let (wallet_cache, unreadable_wallets) = Self::current_wallet_cache();
+        // Wallets that can't be listed at all must say so rather than look
+        // absent: the reason becomes the first status message, below.
+        let (wallet_cache, unreadable_wallets, wallet_list_error) =
+            match Self::current_wallet_cache() {
+                Ok((readable, unreadable)) => (readable, unreadable, None),
+                Err(msg) => {
+                    tracing::error!("{}", msg);
+                    (Vec::new(), Vec::new(), Some(msg))
+                }
+            };
         // A wallet whose files can't be read must say so rather than open
         // looking empty: the error becomes the first status message.
         let mut load_wallet_error = None;
@@ -477,6 +486,10 @@ impl App {
         if let Some(e) = load_wallet_error {
             let msg = format!("Can't open wallet '{}': {}", wallet_name, e);
             tracing::error!("{}", msg);
+            startup_status = Status::Error(msg);
+        }
+        // So do wallets that can't be listed at all.
+        if let Some(msg) = wallet_list_error {
             startup_status = Status::Error(msg);
         }
 
