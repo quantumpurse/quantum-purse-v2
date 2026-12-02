@@ -69,7 +69,8 @@ pub enum AuthKey {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WalletEntry {
     pub id: u32,
-    pub name: String,
+    /// The wallet's name, or `None` when its details can't be read.
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

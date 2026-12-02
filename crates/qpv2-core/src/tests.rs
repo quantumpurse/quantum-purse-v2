@@ -184,7 +184,10 @@ fn wallet_list_should_include_a_wallet_by_its_name_when_it_has_been_created() {
 
     let wallets = KeyVault::list_wallets().unwrap();
     assert_eq!(wallets.len(), 1);
-    assert_eq!((wallets[0].id, wallets[0].name.as_str()), (id, "Savings"));
+    assert_eq!(
+        (wallets[0].id, wallets[0].name.as_deref()),
+        (id, Some("Savings"))
+    );
 }
 
 /// A wallet should give the same accounts as the original when it is
@@ -1628,7 +1631,10 @@ fn renaming_a_wallet_should_show_the_new_name_in_the_list() {
 
     crate::db::wallets::rename_wallet(id, "Holiday fund").unwrap();
 
-    assert_eq!(KeyVault::list_wallets().unwrap()[0].name, "Holiday fund");
+    assert_eq!(
+        KeyVault::list_wallets().unwrap()[0].name.as_deref(),
+        Some("Holiday fund")
+    );
 }
 
 /// Renaming a wallet should refuse a name another wallet has, and keep the
@@ -1718,11 +1724,12 @@ fn wallets_should_be_listed_in_the_order_they_were_created() {
         key_wallet(name);
     }
 
-    let names: Vec<String> = KeyVault::list_wallets()
+    let names: Vec<Option<String>> = KeyVault::list_wallets()
         .unwrap()
         .into_iter()
         .map(|w| w.name)
         .collect();
 
-    assert_eq!(names, ["First", "Second", "Third"]);
+    let expected = ["First", "Second", "Third"].map(|name| Some(name.to_string()));
+    assert_eq!(names, expected);
 }
