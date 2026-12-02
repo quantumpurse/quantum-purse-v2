@@ -17,7 +17,6 @@ mod wallet;
 
 use ckb_node::{LocalNodeProcess, NodeConfig, QpClient};
 use eframe::egui;
-use qpv2_core::KeyVault;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -67,6 +66,8 @@ pub(crate) struct App {
     // Cached wallet registry — populated on startup, refreshed on
     // create/delete/switch so rendering never hits the filesystem.
     pub(crate) wallet_cache: Vec<types::CurrentWallet>,
+    /// Wallets whose data can't be read, refreshed with `wallet_cache`.
+    pub(crate) unreadable_wallets: Vec<types::UnreadableWallet>,
 
     // Wallet selector popup state.
     pub(crate) wallet_selector_open: bool,
@@ -413,20 +414,20 @@ impl App {
 
         // Discover existing wallets and pick the active one.
         // Last-used wallet is remembered; falls back to the first in the
-        // list. If no wallets exist at all, go straight to Setup.
-        let wallets = KeyVault::list_wallets().unwrap_or_default();
+        // list. If no wallet can be opened, go straight to Setup.
+        let (wallet_cache, unreadable_wallets) = Self::current_wallet_cache();
         // A wallet whose files can't be read must say so rather than open
         // looking empty: the error becomes the first status message.
         let mut load_wallet_error = None;
         let (screen, wallet_id, wallet_name, auth_method, accounts, needs_initial_fetch) =
-            if wallets.is_empty() {
+            if wallet_cache.is_empty() {
                 (Screen::Setup, 0, String::new(), None, Vec::new(), false)
             } else {
                 let last_id = load_last_wallet_id();
-                let entry = wallets
+                let entry = wallet_cache
                     .iter()
                     .find(|w| Some(w.id) == last_id)
-                    .unwrap_or(&wallets[0]);
+                    .unwrap_or(&wallet_cache[0]);
                 let wid = entry.id;
                 let wname = entry.name.clone();
                 save_last_wallet_id(wid);
@@ -478,8 +479,17 @@ impl App {
             tracing::error!("{}", msg);
             startup_status = Status::Error(msg);
         }
-
-        let wallet_cache = Self::current_wallet_cache();
+        // With no wallet to open, the app starts on the welcome screen, not
+        // the Wallets screen that lists an unreadable wallet: name it here.
+        if wallet_cache.is_empty() && !unreadable_wallets.is_empty() {
+            let folders: Vec<&str> = unreadable_wallets.iter().map(|w| w.path.as_str()).collect();
+            let msg = format!(
+                "A wallet's data can't be read, so it can't be opened: {}",
+                folders.join(", ")
+            );
+            tracing::error!("{}", msg);
+            startup_status = Status::Error(msg);
+        }
 
         Self {
             screen,
@@ -490,6 +500,7 @@ impl App {
             wallet_id,
             wallet_name,
             wallet_cache,
+            unreadable_wallets,
             wallet_selector_open: false,
             wallet_selector_rect: None,
             new_wallet: types::NewWalletForm::default(),

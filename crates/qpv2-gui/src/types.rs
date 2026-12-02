@@ -220,6 +220,14 @@ pub(crate) struct CurrentWallet {
     pub path: String,
 }
 
+/// A wallet whose data can't be read. It is listed on the Wallets screen
+/// rather than left out, so it doesn't look deleted: its seed may still be
+/// recoverable from its folder.
+pub(crate) struct UnreadableWallet {
+    pub id: u32,
+    pub path: String,
+}
+
 /// Navigation modules listed in the left rail. Order here is the rail
 /// order and the 1–7 keyboard shortcut order.
 #[derive(Debug, Clone, Copy, PartialEq)]

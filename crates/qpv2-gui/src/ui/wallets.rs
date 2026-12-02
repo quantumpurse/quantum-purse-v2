@@ -69,7 +69,10 @@ impl App {
                                     ui,
                                     &self.colors,
                                     "01",
-                                    &format!("Wallet Registry // {}", self.wallet_cache.len()),
+                                    &format!(
+                                        "Wallet Registry // {}",
+                                        self.wallet_cache.len() + self.unreadable_wallets.len()
+                                    ),
                                 );
                             },
                         );
@@ -109,7 +112,7 @@ impl App {
                     }
                     ui.add_space(10.0);
 
-                    if self.wallet_cache.is_empty() {
+                    if self.wallet_cache.is_empty() && self.unreadable_wallets.is_empty() {
                         ui.label(
                             egui::RichText::new("NO WALLETS REGISTERED — CREATE ONE TO BEGIN.")
                                 .font(label_font(9.5))
@@ -400,7 +403,89 @@ impl App {
 
                 table_rule(ui, &self.colors);
             }
+
+            for i in 0..self.unreadable_wallets.len() {
+                let id = self.unreadable_wallets[i].id;
+                let path = self.unreadable_wallets[i].path.clone();
+                self.unreadable_wallet_row(ui, id, &path, delete_target, switch_target);
+                table_rule(ui, &self.colors);
+            }
         });
+    }
+
+    /// A wallet whose data can't be read, listed so it doesn't look deleted:
+    /// its seed may still be recoverable from its folder. It has no name or
+    /// details to show. SWITCH tries to open it, which says why it can't be.
+    fn unreadable_wallet_row(
+        &self,
+        ui: &mut egui::Ui,
+        id: u32,
+        path: &str,
+        delete_target: &mut Option<u32>,
+        switch_target: &mut Option<(u32, String)>,
+    ) {
+        let full_w = ui.available_width();
+        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(full_w, ROW_H));
+        if ui.rect_contains_pointer(rect) {
+            row_hover(ui.painter(), rect, &self.colors);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(full_w, ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_space(6.0);
+                // Spans the name and detail columns, which it has no data for.
+                let details_w = COL_NAME + COL_VAR + COL_AUTH + COL_ACCT;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(details_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(details_w);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new("(data cannot be read)")
+                                .size(11.5)
+                                .color(self.colors.warn),
+                        ))
+                        .on_hover_text(
+                            "This wallet's data can't be read, so it can't be opened. Its seed \
+                             may still be recoverable from its folder.",
+                        );
+                    },
+                );
+
+                let path_w = (ui.available_width() - ACTIONS_W).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(path_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(path_w);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(truncate_middle(path, 14, 16))
+                                .size(10.5)
+                                .color(self.colors.text_muted),
+                        ))
+                        .on_hover_text(path);
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // As for other rows: a device task waiting on the user
+                    // would be dropped by a switch. See `device_task_in_flight`.
+                    let paused = self.device_task_in_flight();
+                    ui.add_space(6.0);
+                    self.delete_hold_button(ui, id, delete_target);
+                    ui.add_space(4.0);
+                    let sw = ghost_button(&self.colors, "SWITCH", egui::vec2(64.0, 20.0));
+                    if ui
+                        .add_enabled(!paused, sw)
+                        .on_hover_text("Show why it can't be opened")
+                        .clicked()
+                    {
+                        *switch_target = Some((id, format!("#{}", id)));
+                    }
+                });
+            },
+        );
     }
 
     /// Ghost-style DELETE in semantic red that must be held for

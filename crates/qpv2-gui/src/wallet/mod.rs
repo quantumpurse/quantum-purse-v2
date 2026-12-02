@@ -4,7 +4,9 @@ use qpv2_core::types::{AuthKey, AuthMethod, SphincsPlusAccount};
 use qpv2_core::{KeyVault, SecureString};
 
 use crate::tx_history::TxHistoryStore;
-use crate::types::{AuthChoice, CurrentWallet, Screen, Status, TransactionStatus};
+use crate::types::{
+    AuthChoice, CurrentWallet, Screen, Status, TransactionStatus, UnreadableWallet,
+};
 use crate::App;
 
 mod with_fido2;
@@ -24,36 +26,40 @@ pub(crate) enum StartingBlock {
 }
 
 impl App {
-    /// Build the wallet cache from disk. Called as an associated function
+    /// Build the wallet caches from disk: the wallets that can be opened,
+    /// and those whose data can't be read. Called as an associated function
     /// during `App::new` (before `self` exists) and as a method thereafter.
-    pub(crate) fn current_wallet_cache() -> Vec<CurrentWallet> {
-        let wallets = KeyVault::list_wallets().unwrap_or_default();
-        wallets
-            .into_iter()
-            .filter_map(|entry| {
-                let info = KeyVault::get_meta(entry.id).ok()?;
-                let account_count = KeyVault::get_all_lock_args(entry.id)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let path = qpv2_core::db::get_wallet_dir(entry.id)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                Some(CurrentWallet {
-                    id: entry.id,
-                    name: entry.name,
-                    spx_variant: info.spx_variant,
-                    auth_method: info.auth_method,
-                    single_sig_convention: info.single_sig_convention,
-                    account_count,
-                    path,
-                })
-            })
-            .collect()
+    pub(crate) fn current_wallet_cache() -> (Vec<CurrentWallet>, Vec<UnreadableWallet>) {
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        for entry in KeyVault::list_wallets().unwrap_or_default() {
+            let path = qpv2_core::db::get_wallet_dir(entry.id)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            match (entry.name, KeyVault::get_meta(entry.id)) {
+                (Some(name), Ok(info)) => {
+                    let account_count = KeyVault::get_all_lock_args(entry.id)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    readable.push(CurrentWallet {
+                        id: entry.id,
+                        name,
+                        spx_variant: info.spx_variant,
+                        auth_method: info.auth_method,
+                        single_sig_convention: info.single_sig_convention,
+                        account_count,
+                        path,
+                    });
+                }
+                _ => unreadable.push(UnreadableWallet { id: entry.id, path }),
+            }
+        }
+        (readable, unreadable)
     }
 
-    /// Refresh the in-memory wallet cache from disk.
+    /// Refresh the in-memory wallet caches from disk.
     pub(crate) fn refresh_wallet_cache(&mut self) {
-        self.wallet_cache = Self::current_wallet_cache();
+        (self.wallet_cache, self.unreadable_wallets) = Self::current_wallet_cache();
     }
 
     /// Reads what opening a wallet needs: its auth method and accounts. The
