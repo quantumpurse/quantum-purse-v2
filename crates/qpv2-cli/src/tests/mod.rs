@@ -47,7 +47,7 @@ fn wallet_names() -> Vec<String> {
     KeyVault::list_wallets()
         .unwrap()
         .into_iter()
-        .map(|wallet| wallet.name)
+        .map(|wallet| wallet.name.expect("A wallet's data cannot be read."))
         .collect()
 }
 
@@ -56,7 +56,7 @@ fn wallet_id(name: &str) -> u32 {
     KeyVault::list_wallets()
         .unwrap()
         .into_iter()
-        .find(|wallet| wallet.name == name)
+        .find(|wallet| wallet.name.as_deref() == Some(name))
         .map(|wallet| wallet.id)
         .expect("No wallet has that name.")
 }

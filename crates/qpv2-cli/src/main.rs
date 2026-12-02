@@ -129,6 +129,42 @@ fn refuse_overwrite(path: &str, force: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Saves `seed_phrase` to a new file at `path`, readable by its owner only.
+///
+/// A file already at `path` may be another wallet's only backup, so it is
+/// never replaced, and there is no `--force`. The file gets its owner-only
+/// permissions as it is created, so the phrase is never readable by other
+/// users, not even for a moment.
+fn write_seed_phrase_to_new_file(path: &str, seed_phrase: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!(
+            "'{}' already exists, and was left as it is. Choose a new file name.",
+            path
+        ),
+        _ => format!("Failed to create '{}': {}", path, e),
+    })?;
+    // Synced to the disk before success is reported, so a crash right after
+    // can't leave an empty backup the user believes is saved.
+    if let Err(e) = file
+        .write_all(seed_phrase.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        // A file cut short is not a backup, so it is not left behind.
+        let _ = fs::remove_file(path);
+        return Err(format!("Failed to write '{}': {}", path, e));
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Wallet operations (create/import/export/delete/list/rename)
@@ -652,12 +688,18 @@ fn find_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
     if let Some(name) = wallet_name {
         let entry = wallets
             .into_iter()
-            .find(|w| w.name == *name)
+            .find(|w| w.name.as_deref() == Some(name.as_str()))
             .ok_or_else(|| format!("Wallet '{}' not found.", name))?;
-        Ok((entry.id, entry.name))
+        Ok((entry.id, name.clone()))
     } else if wallets.len() == 1 {
         let entry = wallets.into_iter().next().unwrap();
-        Ok((entry.id, entry.name))
+        let name = entry.name.ok_or_else(|| {
+            format!(
+                "Wallet {}'s data cannot be read, so it can't be used. See `qp wallet list`.",
+                entry.id
+            )
+        })?;
+        Ok((entry.id, name))
     } else if wallets.is_empty() {
         Err("No wallet found. Run 'wallet create' first.".to_string())
     } else {
@@ -1701,13 +1743,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 let seed_phrase = vault.export_seed_phrase(auth)?;
 
                 if let Some(output_path) = output {
-                    fs::write(&output_path, &*seed_phrase).map_err(|e| e.to_string())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&output_path, fs::Permissions::from_mode(0o600))
-                            .map_err(|e| e.to_string())?;
-                    }
+                    write_seed_phrase_to_new_file(&output_path, &seed_phrase)?;
                     eprintln!("✓ Seed phrase exported to file");
                 } else {
                     // The heading is for a person at a terminal; piped or
@@ -1747,10 +1783,25 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 } else {
                     println!("Wallets ({}):\n", wallets.len());
                     for entry in &wallets {
-                        let wallet_info = KeyVault::get_meta(entry.id)?;
-                        let accounts = KeyVault::get_all_lock_args(entry.id)?;
                         let data_path =
                             qpv2_core::db::get_wallet_dir(entry.id).map_err(|e| e.to_string())?;
+                        // A wallet whose data can't be read is listed, with
+                        // the reason, so it doesn't look deleted: its seed
+                        // may still be recoverable from its folder.
+                        let details = KeyVault::get_meta(entry.id)
+                            .and_then(|info| Ok((info, KeyVault::get_all_lock_args(entry.id)?)));
+                        let (name, wallet_info, accounts) = match (&entry.name, details) {
+                            (Some(name), Ok((info, accounts))) => (name, info, accounts),
+                            (_, details) => {
+                                let reason = details
+                                    .err()
+                                    .unwrap_or_else(|| "its details can't be read".to_string());
+                                println!("  [{}] (data cannot be read: {})", entry.id, reason);
+                                println!("      Path                  : {}", data_path.display());
+                                println!();
+                                continue;
+                            }
+                        };
 
                         let auth_method_display = match wallet_info.auth_method {
                             AuthMethod::Password => "Password".to_string(),
@@ -1761,7 +1812,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                             AuthMethod::Trezor { ref model } => model.clone(),
                         };
 
-                        println!("  [{}] {}", entry.id, entry.name);
+                        println!("  [{}] {}", entry.id, name);
                         println!("      Variant               : {}", wallet_info.spx_variant);
                         println!("      Authentication        : {}", auth_method_display);
                         println!(
