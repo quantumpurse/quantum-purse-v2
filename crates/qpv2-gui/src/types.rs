@@ -220,9 +220,10 @@ pub(crate) struct CurrentWallet {
     pub path: String,
 }
 
-/// A wallet whose data can't be read. It is listed on the Wallets screen
-/// rather than left out, so it doesn't look deleted: its seed may still be
-/// recoverable from its folder.
+/// A wallet whose data can't be read. It is listed on the Wallets screen,
+/// and on the welcome screen when no wallet can be opened, rather than left
+/// out, so it doesn't look deleted: its seed may still be recoverable from
+/// its folder.
 pub(crate) struct UnreadableWallet {
     pub id: u32,
     pub path: String,

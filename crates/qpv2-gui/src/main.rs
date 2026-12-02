@@ -479,17 +479,6 @@ impl App {
             tracing::error!("{}", msg);
             startup_status = Status::Error(msg);
         }
-        // With no wallet to open, the app starts on the welcome screen, not
-        // the Wallets screen that lists an unreadable wallet: name it here.
-        if wallet_cache.is_empty() && !unreadable_wallets.is_empty() {
-            let folders: Vec<&str> = unreadable_wallets.iter().map(|w| w.path.as_str()).collect();
-            let msg = format!(
-                "A wallet's data can't be read, so it can't be opened: {}",
-                folders.join(", ")
-            );
-            tracing::error!("{}", msg);
-            startup_status = Status::Error(msg);
-        }
 
         Self {
             screen,

@@ -674,6 +674,33 @@ impl App {
                         ui.add_space(18.0);
                         self.show_status(ui, false);
                     }
+                    // With no wallet to open, the app lands exactly  here (Only here).
+                    // We can show users some info to let them know about what happened.
+                    if !self.unreadable_wallets.is_empty() {
+                        ui.add_space(18.0);
+                        ui.label(
+                            egui::RichText::new("WALLETS THAT CAN'T BE READ")
+                                .font(label_font(9.5))
+                                .color(self.colors.warn),
+                        );
+                        ui.add_space(4.0);
+                        for wallet in &self.unreadable_wallets {
+                            ui.label(
+                                egui::RichText::new(&wallet.path)
+                                    .size(10.5)
+                                    .color(self.colors.text_muted),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Each wallet's seed may still be recoverable from its folder, \
+                                 so keep the folder.",
+                            )
+                            .size(11.0)
+                            .color(self.colors.text_muted),
+                        );
+                    }
                 },
             );
         });
