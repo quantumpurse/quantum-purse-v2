@@ -23,7 +23,8 @@ pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
     user_data_dir()
 }
 
-/// The user's real data folder, created if missing.
+/// The user's real data folder, created if missing, and kept reachable by
+/// its owner only.
 ///
 /// A test build compiles this but never calls it, and no test can: it is
 /// private to this module. It stays compiled there, marked as unused on
@@ -39,6 +40,24 @@ fn user_data_dir() -> Result<PathBuf, KeyVaultDBError> {
 
     if !data_dir.exists() {
         fs::create_dir_all(&data_dir)?;
+    }
+
+    // The wallets' files inside are created readable by every user, so this
+    // folder is what keeps other users on the same machine out of them,
+    // whatever the folders above it allow. A folder that an earlier version
+    // left open to others is closed here too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&data_dir)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                KeyVaultDBError::IoError(format!(
+                    "Could not make {} private to its owner: {}",
+                    data_dir.display(),
+                    e
+                ))
+            })?;
+        }
     }
 
     Ok(data_dir)
