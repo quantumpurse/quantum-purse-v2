@@ -1,5 +1,5 @@
 //! App chrome (telemetry strip, module rail, status line) and the
-//! Setup and cover screens.
+//! Welcome and cover screens.
 
 use crate::palette;
 use crate::types::{label_font, AppColors, Status, Tab};
@@ -638,7 +638,7 @@ impl App {
     }
 
     // ────────────────────────────────────────────────────────────────
-    // Setup — wallet bootstrap terminal
+    // Welcome — wallet bootstrap terminal
     // ────────────────────────────────────────────────────────────────
 
     pub(crate) fn show_welcome(&mut self, ui: &mut egui::Ui) {
@@ -676,7 +676,7 @@ impl App {
                     }
                     // With no wallet to open, the app lands exactly  here (Only here).
                     // We can show users some info to let them know about what happened.
-                    if !self.unreadable_wallets.is_empty() {
+                    if !self.unopenable_wallets.is_empty() {
                         ui.add_space(18.0);
                         ui.label(
                             egui::RichText::new("WALLETS THAT CAN'T BE READ")
@@ -684,7 +684,7 @@ impl App {
                                 .color(self.colors.warn),
                         );
                         ui.add_space(4.0);
-                        for wallet in &self.unreadable_wallets {
+                        for wallet in &self.unopenable_wallets {
                             ui.label(
                                 egui::RichText::new(&wallet.path)
                                     .size(10.5)
@@ -729,7 +729,7 @@ impl App {
         let panel_w = 520.0;
 
         let variant = self
-            .wallet_cache
+            .openable_wallets
             .iter()
             .find(|w| w.id == self.wallet_id)
             .map(|cw| format!("SPHINCS+ {}", cw.spx_variant))

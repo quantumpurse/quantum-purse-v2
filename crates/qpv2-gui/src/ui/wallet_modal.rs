@@ -2,7 +2,7 @@
 //! hairline-framed surface.
 //! Seed phrase entry/reveal happens in the external pinentry prompt,
 //! so the modal only collects how the wallet unlocks, its name, and its
-//! parameter set. Its form, `create_import_wallet_form`, is also the setup
+//! parameter set. Its form, `create_import_wallet_form`, is also the Welcome
 //! screen's, which shows it straight on the stage, without a panel.
 
 use eframe::egui;
@@ -16,7 +16,7 @@ use crate::ui::utils::{
 use crate::App;
 
 /// Width of the create / import form, shared by the New Wallet dialog and
-/// the setup screen.
+/// the Welcome screen.
 pub(crate) const WALLET_FORM_W: f32 = 440.0;
 
 /// Width of one option on the form's first step, and the space between two
@@ -90,7 +90,7 @@ impl App {
                             WalletModal::Create
                         };
                     }
-                    // An error shows under the form, as on the setup screen:
+                    // An error shows under the form, as on the Welcome screen:
                     // the status bar is dimmed behind the dialog, where an
                     // error would go unseen and the click that caused it
                     // would seem to have done nothing.
@@ -129,9 +129,9 @@ impl App {
         }
     }
 
-    /// The create / import form, shared by the New Wallet dialog and the setup
+    /// The create / import form, shared by the New Wallet dialog and the Welcome
     /// screen. Returns the mode picked on its switch; each caller stores it.
-    /// `in_dialog` adds the dialog's Cancel, which the setup screen has no use
+    /// `in_dialog` adds the dialog's Cancel, which the Welcome screen has no use
     /// for.
     ///
     /// It has two steps: first how the wallet unlocks, alone, so the choice
@@ -589,7 +589,7 @@ impl App {
     /// Creates or imports the wallet the form describes, unlocked by `choice`.
     ///
     /// The form's inputs are left alone here. Success empties them, through
-    /// the wipe in `finalize_wallet_setup`; after a failure the setup screen
+    /// the wipe in `finalize_wallet_setup`; after a failure the Welcome screen
     /// stays on this step, and a retry has to find them as the user set
     /// them, the v1 choice above all: importing without it would hide the
     /// funds on the v1 addresses.
@@ -697,7 +697,7 @@ fn variant_with(parts: VariantParts) -> SpxVariant {
 /// centred by the width it had on the last frame, which also holds when
 /// words are added to a line later. When that width changes, as on a change
 /// of step or of the words, the frame is thrown away and laid out again
-/// before it is shown, as the setup screen does with the form's height.
+/// before it is shown, as the Welcome screen does with the form's height.
 fn centred_line<R>(
     ui: &mut egui::Ui,
     id_salt: impl egui::AsIdSalt,

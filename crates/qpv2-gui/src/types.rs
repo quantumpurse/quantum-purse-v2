@@ -326,7 +326,7 @@ pub(crate) type NodeStatusUpdate = Result<NodeStatus, String>;
 
 /// Result of a background Trezor connect + account import: the device model,
 /// the parameter set the accounts were derived under, and the accounts
-/// themselves. The variant travels with the result so the setup screen can
+/// themselves. The variant travels with the result so the Welcome screen can
 /// change selection while the device is still being confirmed.
 pub(crate) type TrezorConnectUpdate = Result<
     (
@@ -396,7 +396,7 @@ pub(crate) type Fido2SignResult = (TransactionKind, Result<SignedTx, String>);
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Screen {
     /// No wallet exists yet — user chooses variant and creates one.
-    Setup,
+    Welcome,
     /// Wallet open but hidden behind the cover; a hold shows it.
     Locked,
     /// Wallet unlocked — show wallet info.

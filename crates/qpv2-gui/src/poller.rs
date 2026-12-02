@@ -632,7 +632,7 @@ impl App {
 
     /// Pick up the accounts read from a Trezor by `start_create_trezor_watch_only_wallet`
     /// and turn them into a wallet. Runs on every screen, unlike the balance
-    /// pollers: the import can start on the setup screen, where they don't
+    /// pollers: the import can start on the Welcome screen, where they don't
     /// run, and is what moves us off it. It can also start from the New Wallet
     /// dialog once a wallet is open.
     pub(crate) fn poll_trezor_wallet_setup(&mut self) {

@@ -92,7 +92,7 @@ impl App {
         // the user. See `device_task_in_flight`.
         let paused = self.device_task_in_flight();
         let mut switch_target: Option<(u32, String)> = None;
-        for cw in &self.wallet_cache {
+        for cw in &self.openable_wallets {
             let active = cw.id == self.wallet_id;
             let switchable = !active && !paused;
             let (rect, resp) = ui.allocate_exact_size(

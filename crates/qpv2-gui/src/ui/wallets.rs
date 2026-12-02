@@ -48,7 +48,7 @@ impl App {
                 ui.add_space(14.0);
 
                 // Targets are collected during the loop and applied after
-                // it: the handlers mutate `wallet_cache` (the Vec being
+                // it: the handlers mutate `openable_wallets` (the Vec being
                 // iterated) via `refresh_wallet_cache` / `switch_wallet`.
                 let mut delete_target: Option<u32> = None;
                 let mut rename_target: Option<(u32, String)> = None;
@@ -71,7 +71,7 @@ impl App {
                                     "01",
                                     &format!(
                                         "Wallet Registry // {}",
-                                        self.wallet_cache.len() + self.unreadable_wallets.len()
+                                        self.openable_wallets.len() + self.unopenable_wallets.len()
                                     ),
                                 );
                             },
@@ -112,7 +112,7 @@ impl App {
                     }
                     ui.add_space(10.0);
 
-                    if self.wallet_cache.is_empty() && self.unreadable_wallets.is_empty() {
+                    if self.openable_wallets.is_empty() && self.unopenable_wallets.is_empty() {
                         ui.label(
                             egui::RichText::new("NO WALLETS REGISTERED — CREATE ONE TO BEGIN.")
                                 .font(label_font(9.5))
@@ -138,14 +138,14 @@ impl App {
                             if id == self.wallet_id {
                                 self.lock_wallet();
                                 self.refresh_wallet_cache();
-                                if let Some(first) = self.wallet_cache.first() {
+                                if let Some(first) = self.openable_wallets.first() {
                                     let fid = first.id;
                                     let fname = first.name.clone();
                                     self.switch_wallet(fid, &fname);
                                 } else {
                                     self.wallet_id = 0;
                                     self.wallet_name.clear();
-                                    self.screen = crate::types::Screen::Setup;
+                                    self.screen = crate::types::Screen::Welcome;
                                 }
                             } else {
                                 self.refresh_wallet_cache();
@@ -211,10 +211,10 @@ impl App {
             ui.add_space(4.0);
             table_rule(ui, &self.colors);
 
-            for i in 0..self.wallet_cache.len() {
+            for i in 0..self.openable_wallets.len() {
                 // Snapshot the row fields so the cell closures don't hold a
-                // borrow of `wallet_cache` while mutating rename state.
-                let cw = &self.wallet_cache[i];
+                // borrow of `openable_wallets` while mutating rename state.
+                let cw = &self.openable_wallets[i];
                 let cw_id = cw.id;
                 let cw_name = cw.name.clone();
                 let cw_variant = format!("{}", cw.spx_variant);
@@ -404,9 +404,9 @@ impl App {
                 table_rule(ui, &self.colors);
             }
 
-            for i in 0..self.unreadable_wallets.len() {
-                let id = self.unreadable_wallets[i].id;
-                let path = self.unreadable_wallets[i].path.clone();
+            for i in 0..self.unopenable_wallets.len() {
+                let id = self.unopenable_wallets[i].id;
+                let path = self.unopenable_wallets[i].path.clone();
                 self.unreadable_wallet_row(ui, id, &path, delete_target, switch_target);
                 table_rule(ui, &self.colors);
             }

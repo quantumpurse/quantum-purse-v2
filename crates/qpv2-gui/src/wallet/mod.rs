@@ -68,13 +68,13 @@ impl App {
     pub(crate) fn refresh_wallet_cache(&mut self) {
         match Self::current_wallet_cache() {
             Ok((readable, unreadable)) => {
-                self.wallet_cache = readable;
-                self.unreadable_wallets = unreadable;
+                self.openable_wallets = readable;
+                self.unopenable_wallets = unreadable;
             }
             Err(msg) => {
                 tracing::error!("{}", msg);
-                self.wallet_cache.clear();
-                self.unreadable_wallets.clear();
+                self.openable_wallets.clear();
+                self.unopenable_wallets.clear();
                 self.status = Status::Error(msg);
             }
         }
@@ -151,7 +151,7 @@ impl App {
         }
     }
 
-    /// Common transition from Setup to Unlocked after successful wallet
+    /// Common transition from Welcome to Unlocked after successful wallet
     /// creation or import. Loads accounts, registers LC scripts, sets
     /// the screen, and kicks off all background fetches.
     fn finalize_wallet_setup(

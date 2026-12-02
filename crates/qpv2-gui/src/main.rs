@@ -65,21 +65,21 @@ pub(crate) struct App {
 
     // Cached wallet registry — populated on startup, refreshed on
     // create/delete/switch so rendering never hits the filesystem.
-    pub(crate) wallet_cache: Vec<types::CurrentWallet>,
-    /// Wallets whose data can't be read, refreshed with `wallet_cache`.
-    pub(crate) unreadable_wallets: Vec<types::UnreadableWallet>,
+    pub(crate) openable_wallets: Vec<types::CurrentWallet>,
+    /// Wallets whose data can't be read, refreshed with `openable_wallets`.
+    pub(crate) unopenable_wallets: Vec<types::UnreadableWallet>,
 
     // Wallet selector popup state.
     pub(crate) wallet_selector_open: bool,
     pub(crate) wallet_selector_rect: Option<egui::Rect>,
-    // The create / import form's inputs, shared by the setup screen and
+    // The create / import form's inputs, shared by the Welcome screen and
     // the New Wallet dialog.
     pub(crate) new_wallet: types::NewWalletForm,
 
     // Wallet create/import modal state.
     pub(crate) wallet_modal: types::WalletModal,
 
-    // Setup screen state: whether its wallet form is in import mode.
+    // Welcome screen state: whether its wallet form is in import mode.
     pub(crate) is_import_mode: bool,
 
     // Unlocked screen state.
@@ -205,7 +205,7 @@ pub(crate) struct App {
     // (Touch ID button vs none) and per-op routing (Touch ID async
     // flow vs synchronous pinentry prompt).
     pub(crate) auth_method: Option<qpv2_core::types::AuthMethod>,
-    // In-flight Trezor connect + account import kicked off from the setup
+    // In-flight Trezor connect + account import kicked off from the Welcome
     // screen. Some(_) means the device is being talked to — the connect
     // button waits and tells the user to look at the device, since a locked
     // Trezor holds the handshake open until its PIN is entered.
@@ -414,10 +414,10 @@ impl App {
 
         // Discover existing wallets and pick the active one.
         // Last-used wallet is remembered; falls back to the first in the
-        // list. If no wallet can be opened, go straight to Setup.
+        // list. If no wallet can be opened, go straight to Welcome.
         // Wallets that can't be listed at all must say so rather than look
         // absent: the reason becomes the first status message, below.
-        let (wallet_cache, unreadable_wallets, wallet_list_error) =
+        let (openable_wallets, unopenable_wallets, wallet_list_error) =
             match Self::current_wallet_cache() {
                 Ok((readable, unreadable)) => (readable, unreadable, None),
                 Err(msg) => {
@@ -429,14 +429,14 @@ impl App {
         // looking empty: the error becomes the first status message.
         let mut load_wallet_error = None;
         let (screen, wallet_id, wallet_name, auth_method, accounts, needs_initial_fetch) =
-            if wallet_cache.is_empty() {
-                (Screen::Setup, 0, String::new(), None, Vec::new(), false)
+            if openable_wallets.is_empty() {
+                (Screen::Welcome, 0, String::new(), None, Vec::new(), false)
             } else {
                 let last_id = load_last_wallet_id();
-                let entry = wallet_cache
+                let entry = openable_wallets
                     .iter()
                     .find(|w| Some(w.id) == last_id)
-                    .unwrap_or(&wallet_cache[0]);
+                    .unwrap_or(&openable_wallets[0]);
                 let wid = entry.id;
                 let wname = entry.name.clone();
                 save_last_wallet_id(wid);
@@ -501,8 +501,8 @@ impl App {
             saved_colors: colors,
             wallet_id,
             wallet_name,
-            wallet_cache,
-            unreadable_wallets,
+            openable_wallets,
+            unopenable_wallets,
             wallet_selector_open: false,
             wallet_selector_rect: None,
             new_wallet: types::NewWalletForm::default(),
@@ -558,7 +558,7 @@ impl App {
             lc_qr_dep_warmup: QrLockDepWarmup::Idle,
             lc_script_registration_reeval: false,
             // Auth method is read from meta.json on demand by
-            // each flow that needs it; cached `None` here. Setup screen
+            // each flow that needs it; cached `None` here. Welcome screen
             // doesn't need it; Locked screen reads it before rendering.
             auth_method,
             trezor_connect_rx: None,
@@ -662,7 +662,7 @@ impl eframe::App for App {
 
         self.tick_status(&ctx);
 
-        // Not gated on the screen: these can start on Setup and are what
+        // Not gated on the screen: these can start on Welcome and are what
         // move us off it (they can also start from the New Wallet dialog).
         self.poll_trezor_wallet_setup();
         self.poll_fido2_wallet_setup();
@@ -740,7 +740,7 @@ impl eframe::App for App {
 
         // Polling main stages of the wallet.
         match self.screen.clone() {
-            Screen::Setup => {
+            Screen::Welcome => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(self.colors.bg))
                     .show(ui, |ui| {

@@ -72,7 +72,7 @@ impl App {
         draw_instrument_bg(ui, &self.colors, true);
     }
 
-    /// Background for the Setup / Locked terminal screens: same grid,
+    /// Background for the Welcome / Locked terminal screens: same grid,
     /// stronger sweep, plus HUD corner brackets framing the viewport.
     pub(crate) fn draw_gradient_bg(&self, ui: &mut egui::Ui, _animate: bool) {
         draw_instrument_bg(ui, &self.colors, true);
@@ -86,7 +86,7 @@ impl App {
     ///
     /// `one_line` is for the bottom bar, which has room for one line: a long
     /// message is cut with "…" and shown whole on hover. Otherwise it wraps
-    /// at the caller's width (e.g. the setup panel).
+    /// at the caller's width (e.g. the Welcome screen).
     pub(crate) fn show_status(&self, ui: &mut egui::Ui, one_line: bool) {
         let c = &self.colors;
         let (tag, tag_color, msg, msg_color, copy) = match &self.status {
@@ -495,7 +495,7 @@ pub(crate) fn panel_frame(colors: &AppColors) -> egui::Frame {
 /// pass. Both layers must sit at `Order::Foreground`, which is where egui
 /// puts ComboBox popups.
 pub(crate) fn pin_popup_above_modal(ui: &egui::Ui, combo: &egui::Response) {
-    // Only dialogs need this. On the setup screen the form sits on the background layer,
+    // Only dialogs need this. On the Welcome screen the form sits on the background layer,
     // and egui forbids linking that to the dropdown's foreground layer (debug builds abort).
     if ui.layer_id().order != egui::Order::Foreground {
         return;
@@ -852,7 +852,7 @@ pub(crate) const FIDO2_WAITING_TEXT: &str = "Touch your blinking FIDO2 key, or f
 
 /// The line shown under the create buttons while a Trezor connect or a
 /// security-key setup waits on the device, which is where the user has to
-/// act; `text` says what to do there. Used by the setup screen and the New
+/// act; `text` says what to do there. Used by the Welcome screen and the New
 /// Wallet dialog, by the accounts panel while a new account waits, and by
 /// the transaction log while a Trezor signature is pending.
 pub(crate) fn device_waiting_line(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
