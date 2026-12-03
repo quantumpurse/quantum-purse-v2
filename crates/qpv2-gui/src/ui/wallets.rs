@@ -398,15 +398,23 @@ impl App {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_min_width(path_w);
-                                ui.add(egui::Label::new(
+                                let label = egui::Label::new(
                                     egui::RichText::new(truncate_middle_to(
                                         &cw_path,
                                         path_chars(path_w),
                                     ))
                                     .size(10.5)
                                     .color(self.colors.text_muted),
-                                ))
-                                .on_hover_text(&cw_path);
+                                )
+                                .sense(egui::Sense::click());
+                                let resp = ui
+                                    .add(label)
+                                    .on_hover_text(&cw_path)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    ui.ctx().copy_text(cw_path.clone());
+                                    self.status = Status::Info("Path copied!".to_string());
+                                }
                             },
                         );
 
@@ -463,7 +471,7 @@ impl App {
     /// its seed may still be recoverable from its folder. It has no name or
     /// details to show. SWITCH tries to open it, which says why it can't be.
     fn unreadable_wallet_row(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         id: u32,
         path: &str,
@@ -505,12 +513,22 @@ impl App {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.set_min_width(path_w);
-                        ui.add(egui::Label::new(
+                        // Copyable here most of all: this folder may be what
+                        // the wallet's seed is recovered from.
+                        let label = egui::Label::new(
                             egui::RichText::new(truncate_middle_to(path, path_chars(path_w)))
                                 .size(10.5)
                                 .color(self.colors.text_muted),
-                        ))
-                        .on_hover_text(path);
+                        )
+                        .sense(egui::Sense::click());
+                        let resp = ui
+                            .add(label)
+                            .on_hover_text(path)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            ui.ctx().copy_text(path.to_string());
+                            self.status = Status::Info("Path copied!".to_string());
+                        }
                     },
                 );
 
