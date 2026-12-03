@@ -638,6 +638,86 @@ pub(crate) fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
+/// One QR module (square), in points: 3 pixels on a Retina screen. A CKB
+/// address (116 characters) makes a 45-module code, 53 modules with its
+/// border, so the code is about an 80-point square.
+const QR_MODULE: f32 = 1.5;
+/// The fewest screen pixels a module may take: below 2, a phone camera
+/// struggles to tell one module from the next.
+const QR_MODULE_MIN_PX: f32 = 2.0;
+/// Light modules around the code, the margin the QR standard asks for so a
+/// scanner can find its edges.
+const QR_BORDER: i32 = 4;
+
+/// Shows the address's QR code while `response`, an address in a table, is
+/// hovered. It opens above the address, not below where tooltips go: the
+/// pointer's arrow or hand hangs below its tip, so a code shown below would
+/// sit partly under the pointer.
+pub(crate) fn show_address_qr(response: &egui::Response, colors: &AppColors, text: &str) {
+    egui::Popup::from_response(response)
+        .kind(egui::PopupKind::Tooltip)
+        .open(response.hovered())
+        .align(egui::RectAlign::TOP_START)
+        .gap(6.0)
+        .sense(egui::Sense::hover())
+        .show(|ui| paint_qr(ui, colors, text));
+}
+
+/// Paints `text` as a QR code, black on white whatever the theme, since
+/// scanners read dark on light most reliably. Medium error correction.
+fn paint_qr(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
+    use egui::emath::GuiRounding;
+
+    let qr = match qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) {
+        Ok(qr) => qr,
+        Err(e) => {
+            ui.label(egui::RichText::new(format!("No QR code: {e}")).color(colors.danger));
+            return;
+        }
+    };
+    // A module is a whole number of screen pixels, at least two, and the
+    // code starts on a pixel edge. Otherwise module edges blur into grey on
+    // displays scaled by, say, 1.5, which a code this small can't afford.
+    let ppp = ui.ctx().pixels_per_point();
+    let module = (QR_MODULE * ppp).round().max(QR_MODULE_MIN_PX) / ppp;
+    let n = qr.size();
+    let side = (n + 2 * QR_BORDER) as f32 * module;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let origin = rect.min.round_to_pixels(ppp);
+    let painter = ui.painter();
+    painter.rect_filled(
+        egui::Rect::from_min_size(origin, rect.size()),
+        0.0,
+        egui::Color32::WHITE,
+    );
+    // Each row's dark modules are painted as runs, one rectangle per run, so
+    // neighbouring squares meet without hairline seams between them.
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if !qr.get_module(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && qr.get_module(x, y) {
+                x += 1;
+            }
+            let min = origin
+                + egui::vec2(
+                    (start + QR_BORDER) as f32 * module,
+                    (y + QR_BORDER) as f32 * module,
+                );
+            let size = egui::vec2((x - start) as f32 * module, module);
+            painter.rect_filled(
+                egui::Rect::from_min_size(min, size),
+                0.0,
+                egui::Color32::BLACK,
+            );
+        }
+    }
+}
+
 /// What a hold button did this frame.
 pub(crate) struct Hold {
     /// How far through the hold the press is, 0 to 1; 0 when not held.

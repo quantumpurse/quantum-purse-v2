@@ -5,8 +5,8 @@ use qpv2_core::KeyVault;
 
 use super::utils::{
     accent_button, auth_badge_label, badge, ckb_split, device_waiting_line, fido2_waiting_line,
-    ghost_button, panel_frame, row_hover, section_header, truncate_middle, FIDO2_WAITING_TEXT,
-    TREZOR_WAITING_TEXT,
+    ghost_button, panel_frame, row_hover, section_header, show_address_qr, truncate_middle,
+    FIDO2_WAITING_TEXT, TREZOR_WAITING_TEXT,
 };
 use crate::types::{display_font, label_font, AppColors, Status};
 use crate::App;
@@ -234,8 +234,8 @@ impl App {
                                 .sense(egui::Sense::click());
                                 let resp = ui
                                     .add(label)
-                                    .on_hover_text(&row.address)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                show_address_qr(&resp, &self.colors, &row.address);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
                                     self.status = Status::Info("Address copied!".to_string());

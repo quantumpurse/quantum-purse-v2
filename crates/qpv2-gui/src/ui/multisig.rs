@@ -7,7 +7,7 @@ use super::multisig_modal::NEW_SIGNER_VARIANT;
 use super::utils::truncate_middle;
 use super::utils::{
     accent_button, badge, ckb_split, ghost_button, panel_frame, row_hover, section_header,
-    SectionCounter,
+    show_address_qr, SectionCounter,
 };
 use crate::types::{display_font, label_font, Status};
 use crate::App;
@@ -242,8 +242,8 @@ impl App {
                                 .sense(egui::Sense::click());
                                 let resp = ui
                                     .add(label)
-                                    .on_hover_text(&row.address)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                show_address_qr(&resp, &self.colors, &row.address);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
                                     self.status = Status::Info("Address copied!".to_string());
