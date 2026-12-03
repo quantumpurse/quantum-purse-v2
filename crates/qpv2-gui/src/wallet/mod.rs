@@ -52,6 +52,7 @@ impl App {
                         spx_variant: info.spx_variant,
                         auth_method: info.auth_method,
                         single_sig_convention: info.single_sig_convention,
+                        is_passphrase: info.is_passphrase,
                         account_count,
                         path,
                     });

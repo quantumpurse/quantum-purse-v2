@@ -6,7 +6,7 @@ use qpv2_core::types::{AuthMethod, SingleSigConvention};
 use qpv2_core::KeyVault;
 
 use super::accounts::{header_cell, table_rule};
-use super::utils::truncate_middle;
+use super::utils::truncate_middle_to;
 use super::utils::{
     auth_badge_label, badge, breathing_dot, fido2_waiting_line, ghost_button, hold_button,
     paint_hold_fill, panel_frame, row_hover, section_header,
@@ -17,10 +17,21 @@ use crate::App;
 const COL_NAME: f32 = 210.0;
 const COL_VAR: f32 = 110.0;
 const COL_AUTH: f32 = 100.0;
+const COL_PASS: f32 = 84.0;
 const COL_ACCT: f32 = 56.0;
 const ROW_H: f32 = 32.0;
 /// Width reserved for the right-aligned SWITCH / DELETE actions.
 const ACTIONS_W: f32 = 160.0;
+
+/// How many characters of a wallet's path fit in a PATH cell `width` wide,
+/// at about 6.5 points a character (10.5-point monospace, as the Settings
+/// tables measure it), less a 12-point margin in case the font runs wider.
+/// The path is cut in the middle to fit, so it never runs under the SWITCH
+/// and DELETE buttons; the hover shows it whole.
+fn path_chars(width: f32) -> usize {
+    ((width - 12.0) / 6.5) as usize
+}
+
 /// Hold duration on DELETE before the backup question opens — destructive,
 /// so a plain click must never be enough.
 const HOLD_SECS: f64 = 5.0;
@@ -210,6 +221,7 @@ impl App {
                 header_cell(ui, &self.colors, COL_NAME, "NAME", false);
                 header_cell(ui, &self.colors, COL_VAR, "VARIANT", false);
                 header_cell(ui, &self.colors, COL_AUTH, "AUTH", false);
+                header_cell(ui, &self.colors, COL_PASS, "PASSPHRASE", false);
                 header_cell(ui, &self.colors, COL_ACCT, "ACCTS", false);
                 header_cell(ui, &self.colors, 120.0, "PATH", false);
             });
@@ -225,6 +237,7 @@ impl App {
                 let cw_variant = format!("{}", cw.spx_variant);
                 let auth_label = auth_badge_label(&cw.auth_method);
                 let cw_is_v1 = cw.single_sig_convention == SingleSigConvention::V1;
+                let cw_is_passphrase = cw.is_passphrase;
                 let fixed_name = matches!(cw.auth_method, AuthMethod::Fido2 { .. });
                 let cw_acct_count = cw.account_count;
                 let cw_path = cw.path.clone();
@@ -342,6 +355,31 @@ impl App {
                         );
 
                         ui.allocate_ui_with_layout(
+                            egui::vec2(COL_PASS, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(COL_PASS);
+                                if cw_is_passphrase {
+                                    ui.label(
+                                        egui::RichText::new("YES")
+                                            .size(11.5)
+                                            .color(self.colors.warn),
+                                    )
+                                    .on_hover_text(
+                                        "This wallet's keys also come from a passphrase. \
+                                         Restoring it takes the seed phrase and the passphrase.",
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("NO")
+                                            .size(11.5)
+                                            .color(self.colors.text_muted),
+                                    );
+                                }
+                            },
+                        );
+
+                        ui.allocate_ui_with_layout(
                             egui::vec2(COL_ACCT, ROW_H),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
@@ -361,9 +399,12 @@ impl App {
                             |ui| {
                                 ui.set_min_width(path_w);
                                 ui.add(egui::Label::new(
-                                    egui::RichText::new(truncate_middle(&cw_path, 14, 16))
-                                        .size(10.5)
-                                        .color(self.colors.text_muted),
+                                    egui::RichText::new(truncate_middle_to(
+                                        &cw_path,
+                                        path_chars(path_w),
+                                    ))
+                                    .size(10.5)
+                                    .color(self.colors.text_muted),
                                 ))
                                 .on_hover_text(&cw_path);
                             },
@@ -440,7 +481,7 @@ impl App {
             |ui| {
                 ui.add_space(6.0);
                 // Spans the name and detail columns, which it has no data for.
-                let details_w = COL_NAME + COL_VAR + COL_AUTH + COL_ACCT;
+                let details_w = COL_NAME + COL_VAR + COL_AUTH + COL_PASS + COL_ACCT;
                 ui.allocate_ui_with_layout(
                     egui::vec2(details_w, ROW_H),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -465,7 +506,7 @@ impl App {
                     |ui| {
                         ui.set_min_width(path_w);
                         ui.add(egui::Label::new(
-                            egui::RichText::new(truncate_middle(path, 14, 16))
+                            egui::RichText::new(truncate_middle_to(path, path_chars(path_w)))
                                 .size(10.5)
                                 .color(self.colors.text_muted),
                         ))

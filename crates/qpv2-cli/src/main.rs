@@ -1852,6 +1852,14 @@ fn run_command(cli: Cli) -> Result<(), String> {
                         println!("      Variant               : {}", wallet_info.spx_variant);
                         println!("      Authentication        : {}", auth_method_display);
                         println!(
+                            "      Passphrase            : {}",
+                            if wallet_info.is_passphrase {
+                                "yes"
+                            } else {
+                                "no"
+                            }
+                        );
+                        println!(
                             "      Single-sig convention : {}",
                             wallet_info.single_sig_convention
                         );

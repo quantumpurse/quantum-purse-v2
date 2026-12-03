@@ -216,6 +216,9 @@ pub(crate) struct CurrentWallet {
     pub spx_variant: qpv2_core::types::SpxVariant,
     pub auth_method: qpv2_core::types::AuthMethod,
     pub single_sig_convention: qpv2_core::types::SingleSigConvention,
+    /// Whether the wallet's keys are derived with a passphrase: restoring
+    /// it takes the passphrase as well as the seed phrase.
+    pub is_passphrase: bool,
     pub account_count: usize,
     pub path: String,
 }
