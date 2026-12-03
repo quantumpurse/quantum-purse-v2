@@ -21,9 +21,9 @@ const COL_ACCT: f32 = 56.0;
 const ROW_H: f32 = 32.0;
 /// Width reserved for the right-aligned SWITCH / DELETE actions.
 const ACTIONS_W: f32 = 160.0;
-/// Hold duration on DELETE before a wallet is removed — destructive,
+/// Hold duration on DELETE before the backup question opens — destructive,
 /// so a plain click must never be enough.
-const HOLD_SECS: f64 = 10.0;
+const HOLD_SECS: f64 = 5.0;
 
 impl App {
     pub(crate) fn show_wallets_tab(&mut self, ui: &mut egui::Ui) {
@@ -128,7 +128,12 @@ impl App {
                     }
                 });
 
+                // A completed hold only opens the backup question; the
+                // wallet is deleted once the user answers yes.
                 if let Some(id) = delete_target {
+                    self.pending_wallet_delete = Some(id);
+                }
+                if let Some(id) = self.confirm_delete_dialog(ui.ctx()) {
                     let _ = keychain::delete_key(id);
                     let lock_args = KeyVault::get_all_lock_args(id).unwrap_or_default();
                     let _ = ckb_node::lc::clear_wallet_scripts(&self.qp_client, &lock_args);
@@ -498,15 +503,22 @@ impl App {
         delete_target: &mut Option<u32>,
     ) {
         let del_id = ui.id().with(("wallet-del-hold", wallet_id));
-        let hold = hold_button(
-            ui,
-            del_id,
-            "DELETE",
-            self.colors.danger,
-            egui::vec2(64.0, 20.0),
-            HOLD_SECS,
-            Some("Hold to delete"),
-        );
+        // Off while the backup question is open: `hold_button` reads the
+        // pointer and keys directly, past the dialog's backdrop, so a hold
+        // there could otherwise swap the wallet the dialog asks about.
+        let hold = ui
+            .add_enabled_ui(self.pending_wallet_delete.is_none(), |ui| {
+                hold_button(
+                    ui,
+                    del_id,
+                    "DELETE",
+                    self.colors.danger,
+                    egui::vec2(64.0, 20.0),
+                    HOLD_SECS,
+                    Some("Hold to delete"),
+                )
+            })
+            .inner;
         paint_hold_fill(ui, &hold, self.colors.danger);
         if hold.fired {
             *delete_target = Some(wallet_id);
@@ -516,8 +528,110 @@ impl App {
 
 /// Width of the notice shown while a seed export is in flight.
 const SEED_EXPORT_NOTICE_W: f32 = 420.0;
+/// Width of the dialog that asks about the backup before a delete.
+const DELETE_CONFIRM_W: f32 = 420.0;
 
 impl App {
+    /// The last step before a wallet is deleted: while `pending_wallet_delete` is
+    /// set, ask whether the user has the wallet's seed phrase backed up.
+    /// Returns the wallet to delete once they answer yes. CANCEL, Escape or
+    /// a click outside closes the dialog without deleting.
+    fn confirm_delete_dialog(&mut self, ctx: &egui::Context) -> Option<u32> {
+        let id = self.pending_wallet_delete?;
+        let name = self
+            .openable_wallets
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.clone());
+        let unreadable = self.unopenable_wallets.iter().any(|w| w.id == id);
+        // Gone from both lists since the hold: nothing left to ask about.
+        if name.is_none() && !unreadable {
+            self.pending_wallet_delete = None;
+            return None;
+        }
+        let title = match &name {
+            Some(name) => format!("DELETE WALLET '{}'?", name),
+            None => format!("DELETE WALLET #{}?", id),
+        };
+
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::new("wallet_delete_confirm"))
+            .backdrop_color(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180))
+            .frame(
+                egui::Frame::new()
+                    .fill(self.colors.surface)
+                    .stroke(egui::Stroke::new(1.0, self.colors.border2))
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(DELETE_CONFIRM_W);
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(label_font(12.0))
+                        .color(self.colors.danger),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "This removes the wallet from this computer. After that, its funds \
+                         can be recovered only from its seed phrase.",
+                    )
+                    .size(12.0)
+                    .color(self.colors.text_muted),
+                );
+                if unreadable {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Its data can't be read. Deleting also removes the folder its \
+                             seed may still be recovered from.",
+                        )
+                        .size(12.0)
+                        .color(self.colors.warn),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Do you have its seed phrase backed up?")
+                        .size(12.0)
+                        .color(self.colors.text),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Laid out right to left: YES, DELETE sits rightmost.
+                    let yes = egui::Button::new(
+                        egui::RichText::new("YES, DELETE")
+                            .font(label_font(11.0))
+                            .color(self.colors.danger),
+                    )
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::new(1.0, self.colors.danger))
+                    .corner_radius(0.0)
+                    .min_size(egui::vec2(110.0, 24.0));
+                    if ui.add(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    ui.add_space(8.0);
+                    let cancel = ghost_button(&self.colors, "CANCEL", egui::vec2(90.0, 24.0));
+                    if ui.add(cancel).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+
+        match answer {
+            Some(true) => self.pending_wallet_delete.take(),
+            Some(false) => {
+                self.pending_wallet_delete = None;
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Drawn while a seed export pinentry dialog is in flight.
     pub(crate) fn show_seed_export_blocking_overlay(&self, ctx: &egui::Context) {
         if self.seed_export_dialog_done_rx.is_none() {

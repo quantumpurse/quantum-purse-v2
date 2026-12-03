@@ -87,6 +87,9 @@ pub(crate) struct App {
     pub(crate) accounts: Vec<qpv2_core::types::SphincsPlusAccount>,
     pub(crate) rename_wallet_id: Option<u32>,
     pub(crate) rename_wallet_buf: String,
+    // The wallet whose DELETE hold completed. It is deleted only once the
+    // user confirms, in the dialog this keeps open, that they have its backup.
+    pub(crate) pending_wallet_delete: Option<u32>,
 
     // Balance cache: lock_args -> balance in shannons (None = not yet fetched).
     pub(crate) balances: HashMap<String, Option<u64>>,
@@ -512,6 +515,7 @@ impl App {
             accounts,
             rename_wallet_id: None,
             rename_wallet_buf: String::new(),
+            pending_wallet_delete: None,
             balances: HashMap::new(),
             spendable_balances: HashMap::new(),
             local_node,
