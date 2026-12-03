@@ -246,25 +246,10 @@ impl App {
         let mut colors = self.colors;
         let mut follow_system = self.follow_system;
         setting_row(ui, &self.colors, "Palette", |ui| {
-            // LIGHT or DARK is marked as chosen only while every color is
-            // its own: one changed by hand makes it neither.
-            let chosen = if follow_system {
-                Some(2)
-            } else if colors == AppColors::light() {
-                Some(0)
-            } else if colors == AppColors::default() {
-                Some(1)
-            } else {
-                None
-            };
-            let options = ["LIGHT", "DARK", "SYSTEM"];
-            if let Some(i) = text_choice(ui, &self.colors, &options, chosen) {
-                follow_system = i == 2;
-                colors = match i {
-                    0 => AppColors::light(),
-                    1 => AppColors::default(),
-                    _ => palette::system_colors(ui.ctx()),
-                };
+            // Shared with the top bar's theme button, so the two agree.
+            let chosen = palette::chosen_palette(&colors, follow_system);
+            if let Some(i) = text_choice(ui, &self.colors, &palette::PALETTES, chosen) {
+                (colors, follow_system) = palette::palette_option(ui.ctx(), i);
             }
         });
         for role in ColorRole::ALL {

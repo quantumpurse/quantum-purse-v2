@@ -307,6 +307,47 @@ pub(crate) fn system_colors(ctx: &Context) -> AppColors {
     }
 }
 
+/// The palette options, in the order Settings lists them and the top bar's
+/// theme button steps through them.
+pub(crate) const PALETTES: [&str; 3] = ["LIGHT", "DARK", "SYSTEM"];
+/// The index of SYSTEM's in the array
+const SYSTEM_PALETTE: usize = 2;
+
+/// The palette option in use: SYSTEM while the colors follow the system,
+/// LIGHT or DARK while every color is that theme's own, and none once a
+/// color has been changed by hand.
+pub(crate) fn chosen_palette(colors: &AppColors, follow_system: bool) -> Option<usize> {
+    if follow_system {
+        Some(SYSTEM_PALETTE)
+    } else if *colors == AppColors::light() {
+        Some(0)
+    } else if *colors == AppColors::default() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// The colors palette option `i` stands for, and whether they follow the
+/// system.
+pub(crate) fn palette_option(ctx: &Context, i: usize) -> (AppColors, bool) {
+    match i {
+        0 => (AppColors::light(), false),
+        1 => (AppColors::default(), false),
+        _ => (system_colors(ctx), true),
+    }
+}
+
+/// The option the theme button moves to from `chosen`, wrapping round after
+/// SYSTEM. Hand-picked colors, which are none of the options, go to SYSTEM,
+/// the default.
+pub(crate) fn next_palette(chosen: Option<usize>) -> usize {
+    match chosen {
+        Some(i) => (i + 1) % PALETTES.len(),
+        None => SYSTEM_PALETTE,
+    }
+}
+
 /// Saved file key: whether the colors follow the system's light or dark mode.
 const FOLLOW_SYSTEM: &str = "follow_system";
 
@@ -440,6 +481,32 @@ mod tests {
                 to_hex(shade)
             );
         }
+    }
+
+    #[test]
+    fn each_palette_option_reads_back_as_chosen() {
+        let ctx = Context::default();
+        for (i, name) in PALETTES.iter().enumerate() {
+            let (colors, follow_system) = palette_option(&ctx, i);
+            assert_eq!(chosen_palette(&colors, follow_system), Some(i), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_theme_button_steps_light_dark_system_then_light() {
+        assert_eq!(PALETTES, ["LIGHT", "DARK", "SYSTEM"]);
+        assert_eq!(next_palette(Some(0)), 1);
+        assert_eq!(next_palette(Some(1)), 2);
+        assert_eq!(next_palette(Some(2)), 0);
+    }
+
+    #[test]
+    fn hand_picked_colors_step_to_system() {
+        let mut colors = AppColors::light();
+        ColorRole::Accent.set(&mut colors, Color32::from_rgb(0x11, 0x22, 0x33));
+        let chosen = chosen_palette(&colors, false);
+        assert_eq!(chosen, None);
+        assert_eq!(PALETTES[next_palette(chosen)], "SYSTEM");
     }
 
     #[test]

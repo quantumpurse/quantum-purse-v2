@@ -2,7 +2,7 @@
 //! Welcome and cover screens.
 
 use crate::palette;
-use crate::types::{label_font, AppColors, Status, Tab};
+use crate::types::{label_font, Status, Tab};
 use crate::ui::cover::{draw_cover, letters_bottom, reserve_stage, restart_cover};
 use crate::ui::utils::{
     breathing_dot, draw_qp_logo_chip, ghost_button, hold_button, paint_sync_meter, panel_frame,
@@ -387,29 +387,40 @@ impl App {
         });
     }
 
-    /// Square button that swaps the light and dark themes, showing the one it
-    /// switches to: a moon on a light background, a sun on a dark one. It
-    /// reads the background rather than matching a theme, so custom colors
-    /// switch the right way too, and are replaced like a theme picked in
-    /// Settings. A click also stops following the system's mode.
+    /// Square button that steps through the palette options Settings offers,
+    /// LIGHT, DARK and SYSTEM, and shows the one in use: a sun, a moon, or a
+    /// half-filled circle. Hand-picked colors are none of them: they show a
+    /// sun or a moon by their background, and a click goes to SYSTEM, the
+    /// default.
     fn draw_theme_toggle(&mut self, ui: &mut egui::Ui) {
-        let bg = self.colors.bg;
-        let light = palette::contrast(bg, egui::Color32::BLACK)
-            > palette::contrast(bg, egui::Color32::WHITE);
-        let (next, hover) = if light {
-            (AppColors::default(), "Dark theme")
-        } else {
-            (AppColors::light(), "Light theme")
+        let chosen = palette::chosen_palette(&self.colors, self.follow_system);
+        let (icon, hover) = match chosen {
+            Some(0) => (ThemeIcon::Sun, "Light theme. Click for dark."),
+            Some(1) => (ThemeIcon::Moon, "Dark theme. Click for system."),
+            Some(_) => (ThemeIcon::System, "System theme. Click for light."),
+            None => {
+                let bg = self.colors.bg;
+                let light = palette::contrast(bg, egui::Color32::BLACK)
+                    > palette::contrast(bg, egui::Color32::WHITE);
+                let icon = if light {
+                    ThemeIcon::Sun
+                } else {
+                    ThemeIcon::Moon
+                };
+                (icon, "Custom colors. Click for system.")
+            }
         };
         let button = ui
             .add(ghost_button(&self.colors, "", egui::vec2(22.0, 22.0)))
             .on_hover_text(hover);
-        let icon = egui::Rect::from_center_size(button.rect.center(), egui::vec2(14.0, 14.0));
-        paint_theme_icon(ui.painter(), icon, self.colors.accent, light);
+        let icon_rect = egui::Rect::from_center_size(button.rect.center(), egui::vec2(14.0, 14.0));
+        paint_theme_icon(ui.painter(), icon_rect, self.colors.accent, icon);
         if button.clicked() {
-            self.colors = next;
-            self.follow_system = false;
-            crate::apply_visuals(ui.ctx(), &next);
+            let next = palette::next_palette(chosen);
+            let (colors, follow_system) = palette::palette_option(ui.ctx(), next);
+            self.colors = colors;
+            self.follow_system = follow_system;
+            crate::apply_visuals(ui.ctx(), &colors);
             self.save_colors();
         }
     }
@@ -936,10 +947,25 @@ fn type_on(
     }
 }
 
-/// The theme toggle's icon on the rail icons' 24-unit grid: a crescent moon
-/// (`moon`) or a sun. The crescent is a 9-radius circle with a 7-radius one
-/// bitten out of its top right; the two meet at 5° and 265° on the first.
-fn paint_theme_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, moon: bool) {
+/// The drawing on the theme button: the palette option in use.
+#[derive(Clone, Copy)]
+enum ThemeIcon {
+    Sun,
+    Moon,
+    System,
+}
+
+/// The theme toggle's icon on the rail icons' 24-unit grid: a sun, a
+/// crescent moon, or for SYSTEM a circle with its left half filled, the
+/// usual mark for "follows the system". The crescent is a 9-radius circle
+/// with a 7-radius one bitten out of its top right; the two meet at 5° and
+/// 265° on the first.
+fn paint_theme_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: egui::Color32,
+    icon: ThemeIcon,
+) {
     let scale = rect.width() / 24.0;
     let at = |x: f32, y: f32| rect.min + egui::vec2(x, y) * scale;
     let stroke = egui::Stroke::new(1.5 * scale, color);
@@ -951,24 +977,33 @@ fn paint_theme_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Colo
         })
     };
 
-    if moon {
-        // Two open curves, not one closed outline: egui joins a closed
-        // outline's corners with a miter, and at the crescent's thin tips
-        // that miter shoots out as a long spike.
-        let outer = arc(12.0, 12.0, 9.0, 5.0, 265.0).collect();
-        let inner = arc(16.85, 7.15, 7.0, 216.0, 54.0).collect();
-        painter.add(egui::Shape::line(outer, stroke));
-        painter.add(egui::Shape::line(inner, stroke));
-    } else {
-        painter.circle_stroke(at(12.0, 12.0), 4.5 * scale, stroke);
-        for ray in 0..8 {
-            let a = (ray as f32 * 45.0).to_radians();
-            let (dx, dy) = (a.cos(), a.sin());
-            let points = vec![
-                at(12.0 + 7.5 * dx, 12.0 + 7.5 * dy),
-                at(12.0 + 10.5 * dx, 12.0 + 10.5 * dy),
-            ];
-            painter.add(egui::Shape::line(points, stroke));
+    match icon {
+        ThemeIcon::Moon => {
+            // Two open curves, not one closed outline: egui joins a closed
+            // outline's corners with a miter, and at the crescent's thin tips
+            // that miter shoots out as a long spike.
+            let outer = arc(12.0, 12.0, 9.0, 5.0, 265.0).collect();
+            let inner = arc(16.85, 7.15, 7.0, 216.0, 54.0).collect();
+            painter.add(egui::Shape::line(outer, stroke));
+            painter.add(egui::Shape::line(inner, stroke));
+        }
+        ThemeIcon::Sun => {
+            painter.circle_stroke(at(12.0, 12.0), 4.5 * scale, stroke);
+            for ray in 0..8 {
+                let a = (ray as f32 * 45.0).to_radians();
+                let (dx, dy) = (a.cos(), a.sin());
+                let points = vec![
+                    at(12.0 + 7.5 * dx, 12.0 + 7.5 * dy),
+                    at(12.0 + 10.5 * dx, 12.0 + 10.5 * dy),
+                ];
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
+        ThemeIcon::System => {
+            // The left half, from the bottom (90°) round to the top (270°).
+            let half = arc(12.0, 12.0, 9.0, 90.0, 270.0).collect();
+            painter.add(egui::Shape::convex_polygon(half, color, egui::Stroke::NONE));
+            painter.circle_stroke(at(12.0, 12.0), 9.0 * scale, stroke);
         }
     }
 }
