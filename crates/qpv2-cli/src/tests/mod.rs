@@ -189,7 +189,7 @@ fn wallet_delete_should_remove_the_named_wallet_and_its_key_and_leave_the_others
     let second = keychain_wallet("second");
     let third = keychain_wallet("third");
 
-    qp(&["wallet", "delete", "second"], &["yes"]).unwrap();
+    qp(&["wallet", "delete", "second"], &["yes", "yes"]).unwrap();
 
     assert_eq!(wallet_names(), ["first", "third"]);
     assert!(!keychain::key_exists(second).unwrap());
@@ -347,6 +347,27 @@ fn wallet_delete_should_remove_nothing_when_the_answer_is_not_yes() {
     let not_yes: [&[&str]; 3] = [&["no"], &[""], &[]];
 
     for typed in not_yes {
+        let _ = qp(&["wallet", "delete", "kept"], typed);
+
+        assert_eq!(wallet_names(), ["kept"]);
+        assert!(opens_with_its_key(kept));
+    }
+}
+
+/// `wallet delete` should remove nothing unless the user also confirms that
+/// the seed phrase is backed up.
+///
+/// Once the wallet is gone, its funds can be recovered only from its seed
+/// phrase. A "yes" to the first question, then "no", an empty line or no
+/// answer to the second, must leave the wallet and its key as they were.
+#[test]
+fn wallet_delete_should_remove_nothing_unless_the_seed_phrase_backup_is_confirmed() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let kept = keychain_wallet("kept");
+    let not_backed_up: [&[&str]; 3] = [&["yes", "no"], &["yes", ""], &["yes"]];
+
+    for typed in not_backed_up {
         let _ = qp(&["wallet", "delete", "kept"], typed);
 
         assert_eq!(wallet_names(), ["kept"]);

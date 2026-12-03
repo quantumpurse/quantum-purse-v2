@@ -592,14 +592,21 @@ fn fido2_cue(verification: &keychain::fido2::Verification, step: &str) {
 
 /// Prints a line asking the user to act on a device (a security key or a
 /// Trezor), in yellow so it stands out from the progress lines around it.
-/// Plain when standard error is not a terminal or `NO_COLOR` is set, and on
-/// Windows, whose classic console prints the colour codes as text unless a
-/// program switches them on.
 fn device_cue(text: &str) {
-    if cfg!(not(windows)) && io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        eprintln!("\x1b[33m{}\x1b[0m", text);
+    eprintln!("{}", yellow(text, io::stderr().is_terminal()));
+}
+
+/// `text` in yellow, the colour of the lines the user must not miss: a
+/// device waiting on them, and warnings. `on_terminal` says whether the
+/// stream it is printed to is a terminal. Plain when it isn't, so a script
+/// reading the output never gets colour codes, when `NO_COLOR` is set, and
+/// on Windows, whose classic console prints the colour codes as text unless
+/// a program switches them on.
+fn yellow(text: &str, on_terminal: bool) -> String {
+    if cfg!(not(windows)) && on_terminal && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[33m{}\x1b[0m", text)
     } else {
-        eprintln!("{}", text);
+        text.to_string()
     }
 }
 
@@ -680,6 +687,15 @@ fn import_with_fido2(
         false,
     )?;
     Ok(AuthKey::CryptoKey(key))
+}
+
+/// Asks `question` and reads one line: true only for "yes", in any case.
+/// Anything else, including an empty line or the end of input, is a no.
+fn answered_yes(question: &str) -> Result<bool, String> {
+    eprint!("{} (yes/no): ", question);
+    let mut answer = String::new();
+    stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    Ok(answer.trim().to_lowercase() == "yes")
 }
 
 /// Finds an existing wallet by name. Auto-selects if only one wallet exists.
@@ -945,8 +961,14 @@ fn submit_transaction(
             break;
         };
         eprintln!(
-            "No answer from the node ({}). Checking transaction {:#x}...",
-            e, hash
+            "{}",
+            yellow(
+                &format!(
+                    "No answer from the node ({}). Checking transaction {:#x}...",
+                    e, hash
+                ),
+                io::stderr().is_terminal(),
+            )
         );
         std::thread::sleep(ckb_node::tx_builder::SUBMIT_WAIT);
         outcome = ckb_node::tx_builder::resubmit(qp_client, signed_tx);
@@ -1675,7 +1697,11 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 };
                 eprintln!("✓ Master seed generated successfully");
                 eprintln!(
-                    "⚠️  Make sure to backup your seed phrase using the 'wallet export' command"
+                    "{}",
+                    yellow(
+                        "Make sure to backup your seed phrase using the 'wallet export' command",
+                        io::stderr().is_terminal(),
+                    )
                 );
                 create_first_account(&vault, auth)?;
             }
@@ -1757,17 +1783,20 @@ fn run_command(cli: Cli) -> Result<(), String> {
 
             WalletCommands::Delete { name } => {
                 let (wallet_id, name) = find_wallet(&Some(name))?;
-                eprint!(
-                    "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
+                // Two questions, as the GUI's hold and dialog: deleting is
+                // final, and afterwards only the seed phrase can bring the
+                // funds back. The second is asked only after a yes.
+                let confirmed = answered_yes(&format!(
+                    "Are you sure you want to remove wallet '{}' and all its data?",
                     name
-                );
+                ))? && {
+                    answered_yes(&yellow(
+                        "After the removal, its funds can only be recovered from its seed phrase. Do you have its seed phrase backed up?",
+                        io::stderr().is_terminal(),
+                    ))?
+                };
 
-                let mut confirmation = String::new();
-                stdin()
-                    .read_line(&mut confirmation)
-                    .map_err(|e| e.to_string())?;
-
-                if confirmation.trim().to_lowercase() == "yes" {
+                if confirmed {
                     let _ = keychain::delete_key(wallet_id);
                     KeyVault::remove_wallet(wallet_id)?;
                     eprintln!("✓ Wallet '{}' removed", name);
@@ -1796,7 +1825,14 @@ fn run_command(cli: Cli) -> Result<(), String> {
                                 let reason = details
                                     .err()
                                     .unwrap_or_else(|| "its details can't be read".to_string());
-                                println!("  [{}] (data cannot be read: {})", entry.id, reason);
+                                println!(
+                                    "  [{}] {}",
+                                    entry.id,
+                                    yellow(
+                                        &format!("(data cannot be read: {})", reason),
+                                        io::stdout().is_terminal(),
+                                    )
+                                );
                                 println!("      Path                  : {}", data_path.display());
                                 println!();
                                 continue;
