@@ -354,6 +354,9 @@ impl App {
                                 }
                             });
                         pin_popup_above_modal(ui, &from_combo.response);
+                        from_combo
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if self.dao_deposit_from_account != prev_picked_from_account
                             && self.dao_deposit_all
                         {
@@ -460,7 +463,9 @@ impl App {
                                     .font(egui::FontId::monospace(12.0))
                                     .interactive(!is_busy);
                             ui.add(fee_edit);
-                        });
+                        })
+                        .header_response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
 
                         ui.add_space(12.0);
 

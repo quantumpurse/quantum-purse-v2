@@ -233,10 +233,13 @@ impl App {
             meter_w + GAP + text_w(pct_text) + GAP
         });
         let w = LABEL_W + 4.0 + DOT_W + sync_w + text_w(&network_text) + 10.0;
+        // A click opens Settings, but not while a device task waits on the
+        // user (see `device_task_in_flight`), so it doesn't look clickable then.
+        let locked = self.device_task_in_flight();
         let (rect, seg) =
             ui.allocate_exact_size(egui::vec2(w, TELEMETRY_H - 10.0), egui::Sense::click());
         let painter = ui.painter();
-        if seg.hovered() {
+        if seg.hovered() && !locked {
             painter.rect_filled(rect, 0.0, self.colors.accent_tint);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -275,7 +278,7 @@ impl App {
             self.colors.text,
         );
 
-        if seg.clicked() && !self.device_task_in_flight() {
+        if seg.clicked() && !locked {
             self.active_tab = Tab::Settings;
         }
         seg.on_hover_text(if foreign_node.is_some() {

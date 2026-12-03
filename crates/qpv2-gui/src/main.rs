@@ -329,6 +329,11 @@ pub(crate) fn apply_visuals(ctx: &egui::Context, colors: &AppColors) {
     visuals.widgets.active.fg_stroke.color = colors.text;
     visuals.widgets.open.fg_stroke.color = colors.text;
     visuals.text_cursor.stroke.color = colors.accent;
+    // Anything clickable shows the pointing hand. This covers every egui
+    // Button, the hold buttons and dropdown items included; a disabled one
+    // keeps the arrow. Dropdowns, collapsing headers, checkboxes and the
+    // painted widgets don't read it, so each sets the hand where it's drawn.
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     ctx.set_visuals(visuals);
 }

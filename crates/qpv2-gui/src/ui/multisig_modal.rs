@@ -274,6 +274,9 @@ impl App {
                                     }
                                 });
                             pin_popup_above_modal(&ui, &variant_combo.response);
+                            variant_combo
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
 
                             // The key takes whatever the buttons leave.
                             let actions_w = 3.0 * ACTION_W + 2.0 * ACTION_GAP;

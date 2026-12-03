@@ -604,6 +604,7 @@ pub(crate) fn v1_import_checkbox(
                 .size(11.5)
                 .color(label),
         )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
     })
     .inner
 }

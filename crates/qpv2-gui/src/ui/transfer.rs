@@ -165,7 +165,9 @@ impl App {
                             );
                             ui.selectable_value(&mut self.transfer_from_account, i, text);
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 // On account switch, clear send_all and the amount it
                 // filled in — that number is the old account's balance.
                 if self.transfer_from_account != prev_picked_from_account && self.transfer_all {
@@ -301,7 +303,9 @@ impl App {
                     .font(egui::FontId::monospace(12.0))
                     .interactive(!is_busy);
                 ui.add(fee_edit);
-            });
+            })
+            .header_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
 
             ui.add_space(12.0);
 
