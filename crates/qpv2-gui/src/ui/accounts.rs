@@ -4,8 +4,8 @@ use eframe::egui;
 use qpv2_core::KeyVault;
 
 use super::utils::{
-    accent_button, auth_badge_label, badge, ckb_split, device_waiting_line, fido2_waiting_line,
-    ghost_button, panel_frame, row_hover, section_header, show_address_qr, truncate_middle,
+    accent_button, address_qr_thumb, auth_badge_label, badge, ckb_split, device_waiting_line,
+    fido2_waiting_line, panel_frame, row_hover, section_header, truncate_middle,
     FIDO2_WAITING_TEXT, TREZOR_WAITING_TEXT,
 };
 use crate::types::{display_font, label_font, AppColors, Status};
@@ -235,7 +235,6 @@ impl App {
                                 let resp = ui
                                     .add(label)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                show_address_qr(&resp, &self.colors, &row.address);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
                                     self.status = Status::Info("Address copied!".to_string());
@@ -312,9 +311,7 @@ impl App {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(6.0);
-                            let copy_btn =
-                                ghost_button(&self.colors, "COPY", egui::vec2(52.0, 20.0));
-                            if ui.add(copy_btn).on_hover_text("Copy address").clicked() {
+                            if address_qr_thumb(ui, &self.colors, &row.address).clicked() {
                                 ui.ctx().copy_text(row.address.clone());
                                 self.status = Status::Info("Address copied!".to_string());
                             }

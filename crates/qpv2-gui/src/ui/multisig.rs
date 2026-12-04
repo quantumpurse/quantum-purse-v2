@@ -6,8 +6,8 @@ use super::accounts::{header_cell, table_rule};
 use super::multisig_modal::NEW_SIGNER_VARIANT;
 use super::utils::truncate_middle;
 use super::utils::{
-    accent_button, badge, ckb_split, ghost_button, panel_frame, row_hover, section_header,
-    show_address_qr, SectionCounter,
+    accent_button, address_qr_thumb, badge, ckb_split, panel_frame, row_hover, section_header,
+    SectionCounter,
 };
 use crate::types::{display_font, label_font, Status};
 use crate::App;
@@ -243,7 +243,6 @@ impl App {
                                 let resp = ui
                                     .add(label)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                show_address_qr(&resp, &self.colors, &row.address);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
                                     self.status = Status::Info("Address copied!".to_string());
@@ -289,15 +288,20 @@ impl App {
                             },
                         );
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(6.0);
-                            let copy_btn =
-                                ghost_button(&self.colors, "COPY", egui::vec2(52.0, 20.0));
-                            if ui.add(copy_btn).on_hover_text("Copy address").clicked() {
-                                ui.ctx().copy_text(row.address.clone());
-                                self.status = Status::Info("Address copied!".to_string());
-                            }
-                        });
+                        // The QR thumbnail is centred on the whole block, not
+                        // this line alone, so it's laid out over the block's
+                        // rect, which reaches down past this line.
+                        let mut qr_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center))
+                                .id_salt(("multisig-qr", row.index)),
+                        );
+                        qr_ui.add_space(6.0);
+                        if address_qr_thumb(&mut qr_ui, &self.colors, &row.address).clicked() {
+                            ui.ctx().copy_text(row.address.clone());
+                            self.status = Status::Info("Address copied!".to_string());
+                        }
                     },
                 );
 

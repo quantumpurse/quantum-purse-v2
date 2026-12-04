@@ -3,6 +3,8 @@
 
 use eframe::egui;
 use qpv2_core::types::AuthMethod;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::types::{label_font, AppColors, Status, TransactionStatus};
@@ -650,49 +652,113 @@ const QR_MODULE_MIN_PX: f32 = 2.0;
 /// scanner can find its edges.
 const QR_BORDER: i32 = 4;
 
-/// Shows the address's QR code while `response`, an address in a table, is
-/// hovered. It opens above the address, not below where tooltips go: the
-/// pointer's arrow or hand hangs below its tip, so a code shown below would
-/// sit partly under the pointer.
-pub(crate) fn show_address_qr(response: &egui::Response, colors: &AppColors, text: &str) {
+/// The largest side of an address's QR thumbnail, in points: small enough
+/// for a 30-point table row, where it replaces a COPY button.
+const QR_THUMB_MAX: f32 = 24.0;
+
+/// A small copy of the address's QR code, for the end of a table row. It's
+/// drawn in the theme's colours, since a white square on every row would
+/// glare in the dark theme, so it isn't meant for scanning: hovering it shows
+/// the full-size code. The caller acts on a click.
+pub(crate) fn address_qr_thumb(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    address: &str,
+) -> egui::Response {
+    use egui::emath::GuiRounding;
+
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(QR_THUMB_MAX, QR_THUMB_MAX), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A code that can't be made leaves the square empty, and hovering it
+    // says why (see `show_address_qr`).
+    if let Ok(qr) = cached_qr(ui.ctx(), address) {
+        // A module is a whole number of screen pixels where that fits, so
+        // the code stays sharp: one pixel each on a Retina screen, where a
+        // 45-module address code is 22.5 points. On a non-Retina screen a
+        // pixel each doesn't fit, so a module shrinks under a pixel and blurs.
+        let ppp = ui.ctx().pixels_per_point();
+        let n = qr.size() as f32;
+        let px = (QR_THUMB_MAX * ppp / n).floor();
+        let module = if px >= 1.0 {
+            px / ppp
+        } else {
+            QR_THUMB_MAX / n
+        };
+        let side = n * module;
+        let origin = (rect.center() - egui::vec2(side, side) / 2.0).round_to_pixels(ppp);
+        let color = if response.hovered() {
+            colors.text
+        } else {
+            colors.text_muted
+        };
+        paint_qr_modules(ui.painter(), &qr, origin, module, color);
+    }
+    show_address_qr(&response, colors, address);
+    response
+}
+
+/// Shows the address's QR code while `response`, its thumbnail, is hovered.
+/// It opens above the thumbnail, not below where tooltips go: the pointer's
+/// arrow or hand hangs below its tip, so a code shown below would sit partly
+/// under the pointer. Its right edge lines up with the thumbnail's, which
+/// ends a row, so the code never runs off the window. The code is black on
+/// white whatever the theme, since scanners read dark on light most reliably.
+fn show_address_qr(response: &egui::Response, colors: &AppColors, address: &str) {
+    use egui::emath::GuiRounding;
+
     egui::Popup::from_response(response)
         .kind(egui::PopupKind::Tooltip)
         .open(response.hovered())
-        .align(egui::RectAlign::TOP_START)
+        .align(egui::RectAlign::TOP_END)
         .gap(6.0)
         .sense(egui::Sense::hover())
-        .show(|ui| paint_qr(ui, colors, text));
+        .show(|ui| {
+            let qr = match cached_qr(ui.ctx(), address) {
+                Ok(qr) => qr,
+                Err(e) => {
+                    ui.label(egui::RichText::new(format!("No QR code: {e}")).color(colors.danger));
+                    return;
+                }
+            };
+            // A module is a whole number of screen pixels, at least two, and
+            // the code starts on a pixel edge. Otherwise module edges blur
+            // into grey on displays scaled by, say, 1.5, which a code this
+            // small can't afford.
+            let ppp = ui.ctx().pixels_per_point();
+            let module = (QR_MODULE * ppp).round().max(QR_MODULE_MIN_PX) / ppp;
+            let n = qr.size();
+            let side = (n + 2 * QR_BORDER) as f32 * module;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let origin = rect.min.round_to_pixels(ppp);
+            let painter = ui.painter();
+            painter.rect_filled(
+                egui::Rect::from_min_size(origin, rect.size()),
+                0.0,
+                egui::Color32::WHITE,
+            );
+            let border = QR_BORDER as f32 * module;
+            paint_qr_modules(
+                painter,
+                &qr,
+                origin + egui::vec2(border, border),
+                module,
+                egui::Color32::BLACK,
+            );
+        });
 }
 
-/// Paints `text` as a QR code, black on white whatever the theme, since
-/// scanners read dark on light most reliably. Medium error correction.
-fn paint_qr(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
-    use egui::emath::GuiRounding;
-
-    let qr = match qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) {
-        Ok(qr) => qr,
-        Err(e) => {
-            ui.label(egui::RichText::new(format!("No QR code: {e}")).color(colors.danger));
-            return;
-        }
-    };
-    // A module is a whole number of screen pixels, at least two, and the
-    // code starts on a pixel edge. Otherwise module edges blur into grey on
-    // displays scaled by, say, 1.5, which a code this small can't afford.
-    let ppp = ui.ctx().pixels_per_point();
-    let module = (QR_MODULE * ppp).round().max(QR_MODULE_MIN_PX) / ppp;
+/// Paints `qr`'s dark modules, `module` points each, from `origin`. Each
+/// row's dark modules are painted as runs, one rectangle per run, so
+/// neighbouring squares meet without hairline seams between them.
+fn paint_qr_modules(
+    painter: &egui::Painter,
+    qr: &qrcodegen::QrCode,
+    origin: egui::Pos2,
+    module: f32,
+    color: egui::Color32,
+) {
     let n = qr.size();
-    let side = (n + 2 * QR_BORDER) as f32 * module;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let origin = rect.min.round_to_pixels(ppp);
-    let painter = ui.painter();
-    painter.rect_filled(
-        egui::Rect::from_min_size(origin, rect.size()),
-        0.0,
-        egui::Color32::WHITE,
-    );
-    // Each row's dark modules are painted as runs, one rectangle per run, so
-    // neighbouring squares meet without hairline seams between them.
     for y in 0..n {
         let mut x = 0;
         while x < n {
@@ -704,19 +770,40 @@ fn paint_qr(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
             while x < n && qr.get_module(x, y) {
                 x += 1;
             }
-            let min = origin
-                + egui::vec2(
-                    (start + QR_BORDER) as f32 * module,
-                    (y + QR_BORDER) as f32 * module,
-                );
+            let min = origin + egui::vec2(start as f32 * module, y as f32 * module);
             let size = egui::vec2((x - start) as f32 * module, module);
-            painter.rect_filled(
-                egui::Rect::from_min_size(min, size),
-                0.0,
-                egui::Color32::BLACK,
-            );
+            painter.rect_filled(egui::Rect::from_min_size(min, size), 0.0, color);
         }
     }
+}
+
+/// An address's QR code, or why it couldn't be made into one.
+type QrResult = Result<Arc<qrcodegen::QrCode>, String>;
+
+/// Each address's QR code, filed under the address itself: a lookup compares
+/// the whole address, so a code is only ever found for the address it was
+/// made from. The type is private, so only `cached_qr` can put a code in.
+#[derive(Clone, Default)]
+struct QrCodes(HashMap<String, QrResult>);
+
+/// `address` as a QR code, encoded the first time it's asked for and kept in
+/// memory for the session, never saved. Every row paints its thumbnail every
+/// frame, and one encoding takes about 0.4 ms in a release build, 3 ms in a
+/// debug one, too slow to repeat for every row. A code takes about 2 KB.
+fn cached_qr(ctx: &egui::Context, address: &str) -> QrResult {
+    ctx.data_mut(|d| {
+        let codes = &mut d
+            .get_temp_mut_or_default::<QrCodes>(egui::Id::new("address-qr-codes"))
+            .0;
+        if let Some(qr) = codes.get(address) {
+            return qr.clone();
+        }
+        let qr = qrcodegen::QrCode::encode_text(address, qrcodegen::QrCodeEcc::Medium)
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        codes.insert(address.to_owned(), qr.clone());
+        qr
+    })
 }
 
 /// What a hold button did this frame.
