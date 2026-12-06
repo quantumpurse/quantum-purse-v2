@@ -43,7 +43,7 @@ fn check_qr_lock_dep_ready(qp_client: &QpClient) -> Result<(), String> {
 
 /// What a single-sig transaction does, decoded from the transaction itself,
 /// in the words a co-signer reads, with the account called "this account".
-/// 
+///
 /// The multisig path doesn't need this: the file it produces contains the summary in itself.
 fn single_sig_summary(
     tx: &TransactionView,
@@ -793,7 +793,7 @@ impl App {
         let (tx, summary) = match signed {
             SignedTx::SingleSig { tx, summary } => (ReviewTx::Ready(Box::new(tx)), summary),
             SignedTx::Multisig(tx) => {
-                let summary = tx.request().summary().lines();
+                let summary = tx.request().summary().lines_for("this multisig");
                 if !tx.is_complete() {
                     (ReviewTx::NeedsSignatures(tx), summary)
                 } else {
@@ -884,7 +884,7 @@ impl App {
     /// Saves a multisig transaction that still needs other signers as the
     /// file they pass around, where the user chooses. A cancelled Save dialog
     /// or a failed save keeps it waiting, so the user can try again.
-    /// 
+    ///
     /// not neccesaraly fully signed.
     pub(crate) fn download_multisigned_step(&mut self) {
         let TransactionStatus::Signed {

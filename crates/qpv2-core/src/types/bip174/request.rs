@@ -867,7 +867,7 @@ mod tests {
                 value: value.to_string(),
             };
             assert_eq!(
-                request.summary().lines(),
+                request.summary().lines_for("this multisig"),
                 vec![
                     line("From", &address(&lock_of(&multisig()))),
                     line("Change 200.005 CKB to", "this multisig"),
@@ -889,7 +889,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                request.summary().lines()[1],
+                request.summary().lines_for("this multisig")[1],
                 SummaryLine {
                     label: "DAO deposit 199 CKB for".to_string(),
                     value: format!("{} (not this multisig)", address(&friend())),

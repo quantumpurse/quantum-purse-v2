@@ -129,7 +129,7 @@ impl App {
             let config = open.tx.request().multisig_config();
             let signers = config.signers().len();
             Shown {
-                summary: open.tx.request().summary().lines(),
+                summary: open.tx.request().summary().lines_for("this multisig"),
                 threshold: usize::from(config.threshold()),
                 signers,
                 required: usize::from(config.required_first_n()),

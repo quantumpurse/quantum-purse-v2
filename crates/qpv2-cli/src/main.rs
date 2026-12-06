@@ -1225,7 +1225,7 @@ fn print_multisig_summary(tx: &qpv2_core::types::PartiallySignedTx) {
     eprintln!("Network: {}", network_name(request.is_mainnet()));
     // Built from the transaction itself rather than taken from the
     // requester's description.
-    for line in request.summary().lines() {
+    for line in request.summary().lines_for("this multisig") {
         eprintln!("{}: {}", line.label, line.value);
     }
     eprintln!(

@@ -330,7 +330,7 @@ impl App {
                 return;
             }
         };
-        let summary = open.tx.request().summary().lines();
+        let summary = open.tx.request().summary().lines_for("this multisig");
 
         tracing::info!("Multisig transaction finished, waiting for the user to send or save it.");
         let kind = TransactionKind::Multisig;

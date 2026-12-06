@@ -66,16 +66,11 @@ pub struct SummaryLine {
 }
 
 impl TxSummary {
-    /// The lines a co-signer reads before signing: where the coins come
-    /// from, each created cell in output order, then the interest and the
-    /// fee. The CLI and the app both show these, so a co-signer reads the
-    /// same words in either.
-    pub fn lines(&self) -> Vec<SummaryLine> {
-        self.lines_for("this multisig")
-    }
-
-    /// The same lines, with the account the coins leave called `sender`,
-    /// such as "this account" for a single-sig transaction.
+    /// The lines a signer reads before signing or sending: where the coins
+    /// come from, each created cell in output order, then the interest and
+    /// the fee. The account the coins leave is called `sender`, such as
+    /// "this multisig" or "this account". The CLI and the app both show
+    /// these, so a signer reads the same words in either.
     pub fn lines_for(&self, sender: &str) -> Vec<SummaryLine> {
         // A DAO cell names its owner either way: a deposit for someone else
         // is easy to mistake for one's own.
