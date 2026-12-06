@@ -296,7 +296,8 @@ impl App {
         // And a pending new account: it belongs to the wallet being left.
         self.trezor_new_account_rx = None;
         self.fido2_new_account_rx = None;
-        // And a pending security-key signature, co-signature or seed export.
+        // And a pending signature, co-signature or seed export.
+        self.trezor_sign_rx = None;
         self.fido2_sign_rx = None;
         self.fido2_sign_open_multisig_rx = None;
         self.fido2_export_rx = None;
@@ -504,6 +505,15 @@ impl App {
         // that may have gone through, so the check ends here instead.
         if self.qp_client.config().network != network {
             self.stop_checking_submission();
+            // So does a signed transaction waiting for review: broadcast to
+            // the new network, it could only fail.
+            if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
+                self.tx_status = TransactionStatus::Idle;
+                self.status = Status::Info(
+                    "The network changed, so the signed transaction was dropped. Nothing was sent."
+                        .to_string(),
+                );
+            }
         }
 
         // Replace the manager + client with fresh ones bound to the

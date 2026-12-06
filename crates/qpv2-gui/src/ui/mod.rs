@@ -11,6 +11,7 @@ mod multisig_tx_review;
 mod new_multisig_modal;
 mod settings;
 mod transfer;
+mod tx_review;
 mod utils;
 mod wallet_modal;
 mod wallet_selector;

@@ -1,5 +1,6 @@
 //! Shared utility functions.
 
+use ckb_types::prelude::Entity;
 use qpv2_core::constants::{
     CKB_MAINNET_CODE_HASH, CKB_MAINNET_HASH_TYPE, CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE,
 };
@@ -99,6 +100,43 @@ pub(crate) struct UnsavedFile {
     /// Suggested file name for the Save dialog.
     pub(crate) name: String,
     pub(crate) bytes: Vec<u8>,
+}
+
+impl UnsavedFile {
+    /// A signed transaction, as the JSON the node's `send_transaction` takes,
+    /// so any CKB node can broadcast it. The suggested name says what it is
+    /// and starts with its hash.
+    pub(crate) fn from_signed_tx(
+        kind: crate::types::TransactionKind,
+        tx: &ckb_types::core::TransactionView,
+    ) -> Result<Self, String> {
+        let json: ckb_jsonrpc_types::Transaction = tx.data().into();
+        let bytes = serde_json::to_vec_pretty(&json)
+            .map_err(|e| format!("Failed to write the transaction as JSON: {}.", e))?;
+        let hash = hex::encode(tx.hash().as_slice());
+        Ok(UnsavedFile {
+            name: format!(
+                "signed-{}-{}.json",
+                kind.label().to_lowercase().replace(' ', "-"),
+                &hash[..8]
+            ),
+            bytes,
+        })
+    }
+
+    /// A multisig transaction as the file its signers pass around, suggested
+    /// under `name`.
+    pub(crate) fn from_multisig_tx(
+        tx: &qpv2_core::types::PartiallySignedTx,
+        name: &str,
+    ) -> Result<Self, String> {
+        let bytes = serde_json::to_vec_pretty(tx)
+            .map_err(|e| format!("Failed to write the transaction as JSON: {}.", e))?;
+        Ok(UnsavedFile {
+            name: name.to_string(),
+            bytes,
+        })
+    }
 }
 
 /// Asks the user where to save `file` with the system's Save dialog, then
@@ -241,5 +279,42 @@ mod tests {
         assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A downloaded transaction reads back, in the node's JSON, as exactly the
+    /// transaction that was signed, witness included, under a name that says
+    /// what it is and starts with its hash.
+    #[test]
+    fn downloaded_transaction_reads_back_as_the_signed_one() {
+        use ckb_types::bytes::Bytes;
+        use ckb_types::core::{Capacity, TransactionBuilder};
+        use ckb_types::packed;
+        use ckb_types::prelude::*;
+
+        let tx = TransactionBuilder::default()
+            .input(packed::CellInput::new(
+                packed::OutPoint::new([7u8; 32].pack(), 1),
+                0,
+            ))
+            .output(
+                packed::CellOutput::new_builder()
+                    .capacity(Capacity::shannons(6_100_000_000).pack())
+                    .build(),
+            )
+            .output_data(Bytes::new().pack())
+            .witness(Bytes::from(vec![1u8, 2, 3]).pack())
+            .build();
+
+        let file =
+            UnsavedFile::from_signed_tx(crate::types::TransactionKind::DaoPrepare, &tx).unwrap();
+
+        let json: ckb_jsonrpc_types::Transaction = serde_json::from_slice(&file.bytes).unwrap();
+        let read_back: packed::Transaction = json.into();
+        assert_eq!(read_back.as_slice(), tx.data().as_slice());
+        let hash = hex::encode(tx.hash().as_slice());
+        assert_eq!(
+            file.name,
+            format!("signed-dao-withdrawal-request-{}.json", &hash[..8])
+        );
     }
 }

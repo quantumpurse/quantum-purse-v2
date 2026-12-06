@@ -2,7 +2,7 @@
 
 use crate::types::{
     BalanceResult, DaoQueryEvent, Fido2WalletFlow, QrLockDepWarmup, Status, SubmissionResult,
-    TransactionKind, TransactionStatus, TxHistoryEvent, TxKind,
+    TransactionStatus, TxHistoryEvent, TxKind,
 };
 use crate::App;
 use qpv2_core::types::AuthMethod;
@@ -25,27 +25,11 @@ impl App {
         match rx.try_recv() {
             Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args))) => {
                 self.transaction_build_rx = None;
-                // Stops a new multisig transaction from silently replacing one that's open and unsaved
-                let is_multisig = self
-                    .accounts
-                    .iter()
-                    .any(|a| a.lock_args == lock_args && !a.config.is_single_sig());
-                if is_multisig && self.has_unsaved_multisig_tx() {
-                    self.tx_status = TransactionStatus::Error(
-                        "The multisig transaction open on the Multisig tab isn't saved. \
-                         Save it or discard it, then try again."
-                            .to_string(),
-                    );
-                    return;
-                }
                 self.tx_status = TransactionStatus::AwaitingSignature;
 
                 match &self.auth_method {
                     Some(AuthMethod::Password) | Some(AuthMethod::Keychain) => {
-                        self.sign_and_broadcast(kind, unsigned_tx, input_cells, headers, lock_args);
-                    }
-                    Some(AuthMethod::Fido2 { .. }) => {
-                        self.sign_and_broadcast_with_fido2(
+                        self.sign_with_password_or_keychain(
                             kind,
                             unsigned_tx,
                             input_cells,
@@ -53,13 +37,11 @@ impl App {
                             lock_args,
                         );
                     }
+                    Some(AuthMethod::Fido2 { .. }) => {
+                        self.sign_with_fido2(kind, unsigned_tx, input_cells, headers, lock_args);
+                    }
                     Some(AuthMethod::Trezor { .. }) => {
-                        self.delegate_trezor_sign_and_send(
-                            kind,
-                            unsigned_tx,
-                            input_cells,
-                            lock_args,
-                        );
+                        self.sign_with_trezor(kind, unsigned_tx, input_cells, headers, lock_args);
                     }
                     None => {
                         tracing::error!("No authentication method set.");
@@ -97,22 +79,7 @@ impl App {
             Ok((kind, SubmissionResult::Sent(hash))) => {
                 self.transaction_submission_rx = None;
                 self.tx_status = TransactionStatus::Success(hash);
-
-                match kind {
-                    TransactionKind::Transfer => {
-                        self.transfer_recipient.clear();
-                        self.transfer_amount.clear();
-                        self.transfer_all = false;
-                    }
-                    TransactionKind::DaoDeposit
-                    | TransactionKind::DaoPrepare
-                    | TransactionKind::DaoWithdraw => {
-                        self.dao_deposit_amount.clear();
-                        self.dao_deposit_all = false;
-                    }
-                    // Sent: the file has done its job. If saved, it's kept.
-                    TransactionKind::Multisig => self.open_multisig_tx = None,
-                }
+                self.clear_form(kind);
             }
             Ok((_, SubmissionResult::Failed(e))) => {
                 self.transaction_submission_rx = None;
@@ -769,8 +736,34 @@ impl App {
         }
     }
 
-    /// Pick up the transaction signed by `sign_and_broadcast_with_fido2` and act
-    /// on it.
+    /// Pick up the transaction signed by `sign_with_trezor` and act on it.
+    pub(crate) fn poll_trezor_sign(&mut self) {
+        let rx = match &self.trezor_sign_rx {
+            Some(rx) => rx,
+            None => return,
+        };
+
+        match rx.try_recv() {
+            Ok((kind, Ok(signed))) => {
+                self.trezor_sign_rx = None;
+                self.forward_signed_tx(kind, signed);
+            }
+            Ok((_, Err(e))) => {
+                self.trezor_sign_rx = None;
+                tracing::error!("{}", e);
+                self.tx_status = TransactionStatus::Error(e);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.trezor_sign_rx = None;
+                let msg = "Trezor signing thread terminated unexpectedly.".to_string();
+                tracing::error!("{}", msg);
+                self.tx_status = TransactionStatus::Error(msg);
+            }
+        }
+    }
+
+    /// Pick up the transaction signed by `sign_with_fido2` and act on it.
     pub(crate) fn poll_fido2_sign(&mut self) {
         let rx = match &self.fido2_sign_rx {
             Some(rx) => rx,

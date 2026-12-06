@@ -1,10 +1,10 @@
-//! The Multisig tab's panel for a multisig transaction: the file its signers
-//! pass around, which any of them opens, reads, signs, merges, saves and,
-//! once it has enough signatures, sends. A transaction made from a multisig
-//! account opens here too. The logic is in `cosign.rs`.
+//! The Multisig tab's panel for a multisig transaction file: the file its
+//! signers pass around, which any of them opens, reads, signs, merges, saves
+//! and, once it has enough signatures, finishes into the review dialog to
+//! send. The logic is in `multisig_tx.rs`.
 
 use eframe::egui;
-use qpv2_core::types::{AuthMethod, SummaryLine};
+use qpv2_core::types::{AuthMethod, PartiallySignedTx, SummaryLine};
 
 use crate::types::{label_font, AppColors, TransactionKind, TransactionStatus};
 use crate::ui::utils::{
@@ -41,13 +41,14 @@ struct Shown {
     threshold: usize,
     signers: usize,
     required: usize,
-    signed: Vec<bool>,
+    /// Who has signed, and what's still needed: see `signing_status`.
+    status: (String, Option<String>),
     complete: bool,
     /// Whether this wallet holds a key still needed, or why that couldn't be
     /// checked.
     can_sign: Result<bool, String>,
     unsaved: bool,
-    file: Option<String>,
+    file: String,
     /// The file's network, and whether it's the one the app is on now.
     network: &'static str,
     on_app_network: bool,
@@ -55,42 +56,43 @@ struct Shown {
 
 /// Who has signed, as "2 of 3 needed (S1, S3)", and what's still needed, as
 /// "S1, and 1 more of S3, S4", or `None` once it's complete. The same words
-/// as `qp multisig show`.
-fn signing_status(shown: &Shown) -> (String, Option<String>) {
+/// as `qp multisig show`, here and in the review dialog.
+pub(super) fn signing_status(tx: &PartiallySignedTx) -> (String, Option<String>) {
+    let config = tx.request().multisig_config();
+    let threshold = usize::from(config.threshold());
+    let required = usize::from(config.required_first_n());
+    let signers = config.signers().len();
     let label = |i: usize| format!("S{}", i + 1);
-    let signed: Vec<String> = (0..shown.signers)
-        .filter(|&i| shown.signed[i])
+    let signed: Vec<String> = (0..signers)
+        .filter(|&i| tx.has_signed(i))
         .map(label)
         .collect();
     let have = if signed.is_empty() {
-        format!("0 of {} needed", shown.threshold)
+        format!("0 of {} needed", threshold)
     } else {
         format!(
             "{} of {} needed ({})",
             signed.len(),
-            shown.threshold,
+            threshold,
             signed.join(", ")
         )
     };
-    if shown.complete {
+    if tx.is_complete() {
         return (have, None);
     }
 
-    let mut missing: Vec<String> = (0..shown.required)
-        .filter(|&i| !shown.signed[i])
+    let mut missing: Vec<String> = (0..required)
+        .filter(|&i| !tx.has_signed(i))
         .map(label)
         .collect();
-    let others_signed = (shown.required..shown.signers)
-        .filter(|&i| shown.signed[i])
-        .count();
-    let others_missing = shown
-        .threshold
-        .saturating_sub(shown.required)
+    let others_signed = (required..signers).filter(|&i| tx.has_signed(i)).count();
+    let others_missing = threshold
+        .saturating_sub(required)
         .saturating_sub(others_signed);
     if others_missing > 0 {
         // Only those who haven't signed: someone who has can't help again.
-        let not_yet_signed: Vec<String> = (shown.required..shown.signers)
-            .filter(|&i| !shown.signed[i])
+        let not_yet_signed: Vec<String> = (required..signers)
+            .filter(|&i| !tx.has_signed(i))
             .map(label)
             .collect();
         missing.push(format!(
@@ -131,11 +133,11 @@ impl App {
                 threshold: usize::from(config.threshold()),
                 signers,
                 required: usize::from(config.required_first_n()),
-                signed: (0..signers).map(|i| open.tx.has_signed(i)).collect(),
+                status: signing_status(&open.tx),
                 complete: open.tx.is_complete(),
                 can_sign: open.can_sign.clone(),
                 unsaved: open.unsaved,
-                file: open.path.as_ref().map(|path| path.display().to_string()),
+                file: open.path.display().to_string(),
                 network: if is_mainnet { "mainnet" } else { "testnet" },
                 on_app_network: is_mainnet == app_is_mainnet,
             }
@@ -150,8 +152,8 @@ impl App {
             let Some(shown) = shown else {
                 ui.label(
                     egui::RichText::new(
-                        "Open a multisig transaction file someone sent you, to read it, sign it, \
-                         or send it. A transaction you make from a multisig account opens here too.",
+                        "Open a multisig transaction file, one you saved or one someone sent \
+                         you, to read it, sign it, merge in others' signatures, or send it.",
                     )
                     .size(11.0)
                     .color(self.colors.text_muted),
@@ -171,13 +173,13 @@ impl App {
                         .font(label_font(9.5))
                         .color(self.colors.text_muted),
                 );
-                let (file, color) = match (&shown.file, shown.unsaved) {
-                    (Some(file), false) => (file.clone(), self.colors.text),
-                    (Some(file), true) => (
-                        format!("{} (has signatures not saved to it)", file),
+                let (file, color) = if shown.unsaved {
+                    (
+                        format!("{} (has signatures not saved to it)", shown.file),
                         self.colors.warn,
-                    ),
-                    (None, _) => ("Not saved yet".to_string(), self.colors.warn),
+                    )
+                } else {
+                    (shown.file.clone(), self.colors.text)
                 };
                 ui.label(egui::RichText::new(file).size(11.5).color(color));
             });
@@ -235,7 +237,7 @@ impl App {
             ui.add_space(10.0);
 
             // ── Who has signed, and what's still needed ──
-            let (have, missing) = signing_status(&shown);
+            let (have, missing) = shown.status.clone();
             ui.label(
                 egui::RichText::new(format!("Signed: {}.", have))
                     .size(11.5)
@@ -279,8 +281,7 @@ impl App {
                 }
                 let send = ghost_button(&self.colors, "Finish & Send", size);
                 let can_send = shown.complete && shown.on_app_network && idle && !device_busy;
-                if ui.add_enabled(can_send, send).clicked()
-                {
+                if ui.add_enabled(can_send, send).clicked() {
                     action = Some(Action::Send);
                 }
                 // Says what's lost when the transaction holds signatures its

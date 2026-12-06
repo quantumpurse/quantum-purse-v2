@@ -2,7 +2,7 @@
 //! Welcome and cover screens.
 
 use crate::palette;
-use crate::types::{label_font, Status, Tab};
+use crate::types::{label_font, Status, Tab, TransactionStatus};
 use crate::ui::cover::{draw_cover, letters_bottom, reserve_stage, restart_cover};
 use crate::ui::utils::{
     breathing_dot, draw_qp_logo_chip, ghost_button, hold_button, paint_sync_meter, panel_frame,
@@ -112,10 +112,15 @@ impl App {
             });
     }
 
-    /// Number keys 1–7 switch modules when no text field is focused and no
-    /// device task is waiting on the user (see `device_task_in_flight`).
+    /// Number keys 1–7 switch modules when no text field is focused, no
+    /// device task is waiting on the user (see `device_task_in_flight`), and
+    /// no signed transaction waits in the review dialog, which stays on the
+    /// screen it was made on.
     fn handle_module_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|m| m.focused().is_some()) || self.device_task_in_flight() {
+        if ctx.memory(|m| m.focused().is_some())
+            || self.device_task_in_flight()
+            || matches!(self.tx_status, TransactionStatus::Signed { .. })
+        {
             return;
         }
         const KEYS: [egui::Key; 7] = [

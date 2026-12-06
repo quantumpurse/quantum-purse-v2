@@ -1,15 +1,15 @@
 //! Transaction building, signing, and sending.
 
-use crate::multisig_tx::{labels, signed_signers};
+use crate::multisig_tx::DEFAULT_FILE_NAME;
 use crate::types::{
-    DaoView, OpenMultisigTx, SignedTx, Status, SubmissionResult, Tab, TransactionKind,
-    TransactionStatus,
+    DaoView, ReviewTx, SignedTx, Status, SubmissionResult, TransactionKind, TransactionStatus,
 };
+use crate::utils::{save_with_dialog, UnsavedFile};
 use crate::wallet::{get_fido2_dek, spawn_fido2_job};
 use crate::App;
 use ckb_node::{NodeType, QpClient};
-use ckb_types::core::TransactionView;
-use qpv2_core::types::{AuthKey, PartiallySignedTx, SphincsPlusAccount};
+use ckb_types::core::{HeaderView, TransactionView};
+use qpv2_core::types::{AuthKey, PartiallySignedTx, SphincsPlusAccount, SummaryLine};
 use qpv2_core::KeyVault;
 use std::sync::mpsc;
 
@@ -41,10 +41,38 @@ fn check_qr_lock_dep_ready(qp_client: &QpClient) -> Result<(), String> {
     }
 }
 
+/// What a single-sig transaction does, decoded from the transaction itself,
+/// in the words a co-signer reads, with the account called "this account".
+/// 
+/// The multisig path doesn't need this: the file it produces contains the summary in itself.
+fn single_sig_summary(
+    tx: &TransactionView,
+    input_cells: &[ckb_mock_tx_types::MockInput],
+    headers: &[HeaderView],
+    account: &SphincsPlusAccount,
+    is_mainnet: bool,
+) -> Result<Vec<SummaryLine>, String> {
+    qpv2_core::types::summarize_transaction(
+        tx,
+        input_cells,
+        headers,
+        &account.config.lock_script(is_mainnet),
+        is_mainnet,
+    )
+    .map(|summary| summary.lines_for("this account"))
+    .map_err(|e| {
+        format!(
+            "The transaction was signed, but what it does can't be shown, so it won't be sent: {}",
+            e
+        )
+    })
+}
+
 /// Signs `unsigned_tx` for `account`, unlocking the wallet with `unlock` for
-/// each signature. A single-sig transaction comes back ready to broadcast; a
-/// multisig one comes back as the file its signers pass around, with this
-/// wallet's signatures in it. Touches no UI state, so it can run on a worker.
+/// each signature. A single-sig transaction comes back with what it does, for
+/// the user to read before sending it; a multisig one comes back as the file
+/// its signers pass around, with this wallet's signatures in it. Touches no
+/// UI state, so it can run on a worker.
 #[allow(clippy::too_many_arguments)]
 fn sign_transaction(
     vault: &KeyVault,
@@ -66,7 +94,7 @@ fn sign_transaction(
         // ── Single-sig: sign and fill the witness ──
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-        let auth = unlock("sign and send the TX")?;
+        let auth = unlock("sign the TX")?;
         let signature = vault
             .ckb_sign(
                 auth,
@@ -75,9 +103,10 @@ fn sign_transaction(
                 message.as_bytes().to_vec(),
             )
             .map_err(|e| format!("Signing failed: {}", e))?;
-        let signed_tx = ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature)
+        let tx = ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature)
             .map_err(|e| format!("Failed to fill witness: {}", e))?;
-        return Ok(SignedTx::SingleSig(signed_tx));
+        let summary = single_sig_summary(&tx, input_cells, headers, account, is_mainnet)?;
+        return Ok(SignedTx::SingleSig { tx, summary });
     }
 
     // ── Multisig: the transaction goes into the file its signers pass
@@ -565,20 +594,23 @@ impl App {
         });
     }
 
-    /// Ask Trezor device to sign and broadcast it.
+    /// Asks the Trezor to sign the transaction; `poll_trezor_sign` acts on the
+    /// signed one.
     ///
     /// Unlike the software paths, the device recomputes the signing message
-    /// itself, so `input_cells` is unused here; instead the full previous
-    /// transactions are streamed to the device for its trustless capacity
-    /// check. The whole round-trip (fetch previous txs, on-device confirmation
-    /// and signing, broadcast) runs on a worker thread so the UI stays
-    /// responsive while the user confirms on the device. This handles single-sig
-    /// accounts only, since the firmware cannot co-sign a multisig group.
-    pub(crate) fn delegate_trezor_sign_and_send(
+    /// itself; the full previous transactions are streamed to it for its
+    /// trustless capacity check. `input_cells` and `headers` only decode what
+    /// the signed transaction does, for the user to read. The round-trip
+    /// (fetch previous txs, on-device confirmation and signing) runs on a
+    /// worker thread so the UI stays responsive while the user confirms on the
+    /// device. This handles single-sig accounts only, since the firmware
+    /// cannot co-sign a multisig group.
+    pub(crate) fn sign_with_trezor(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
-        _input_cells: Vec<ckb_mock_tx_types::MockInput>,
+        input_cells: Vec<ckb_mock_tx_types::MockInput>,
+        headers: Vec<HeaderView>,
         lock_args: String,
     ) {
         let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
@@ -608,13 +640,13 @@ impl App {
             variant
         );
 
-        // Poller set AwaitingSignature; the worker does fetch → sign → send and
-        // reports over the shared send channel, finalized by poll_transaction_submission.
-        let (tx_send, rx_send) = mpsc::channel();
-        self.transaction_submission_rx = Some(rx_send);
+        // Poller set AwaitingSignature; the worker does fetch → sign and
+        // reports the signed transaction to `poll_trezor_sign`.
+        let (tx_sign, rx_sign) = mpsc::channel();
+        self.trezor_sign_rx = Some(rx_sign);
 
         std::thread::spawn(move || {
-            let signed = (|| -> Result<TransactionView, String> {
+            let signed = (|| -> Result<SignedTx, String> {
                 let sign_group: Vec<u32> = (0..unsigned_tx.inputs().len() as u32).collect();
 
                 let signing_context =
@@ -638,24 +670,19 @@ impl App {
                     )
                     .map_err(|e| format!("Trezor signing failed: {}", e))?;
 
-                ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signed.witness_lock)
-                    .map_err(|e| format!("Failed to fill witness: {}", e))
+                let tx = ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signed.witness_lock)
+                    .map_err(|e| format!("Failed to fill witness: {}", e))?;
+                let summary =
+                    single_sig_summary(&tx, &input_cells, &headers, &account, is_mainnet)?;
+                Ok(SignedTx::SingleSig { tx, summary })
             })();
-            let result = match signed {
-                Ok(signed_tx) => {
-                    let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
-                    SubmissionResult::new(outcome, signed_tx)
-                }
-                Err(e) => SubmissionResult::Failed(e),
-            };
-            let _ = tx_send.send((kind, result));
+            let _ = tx_sign.send((kind, signed));
         });
     }
 
-    /// Signs and sends a transaction on a password or Touch ID wallet: asks
-    /// for the key as it signs, once per signature, then acts on the signed
-    /// transaction.
-    pub(crate) fn sign_and_broadcast(
+    /// Signs a transaction on a password or Touch ID wallet: asks for the key
+    /// as it signs, once per signature, then acts on the signed transaction.
+    pub(crate) fn sign_with_password_or_keychain(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
@@ -691,11 +718,11 @@ impl App {
         }
     }
 
-    /// Signs and sends a transaction on a FIDO2 wallet. The security key and
-    /// the signing run in the background, so the window stays live while the
-    /// key waits for a touch; `poll_fido2_sign` acts on the signed transaction.
-    /// Failures show in the transaction log, as Trezor signing's do.
-    pub(crate) fn sign_and_broadcast_with_fido2(
+    /// Signs a transaction on a FIDO2 wallet. The security key and the signing
+    /// run in the background, so the window stays live while the key waits for
+    /// a touch; `poll_fido2_sign` acts on the signed transaction. Failures show
+    /// in the transaction log, as Trezor signing's do.
+    pub(crate) fn sign_with_fido2(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
@@ -758,74 +785,176 @@ impl App {
         Ok((account, KeyVault::new(variant, self.wallet_id)))
     }
 
-    /// Acts on a signed transaction: broadcasts a single-sig one, or opens a
-    /// multisig one on the Multisig tab, as the file to pass to its other
-    /// signers.
+    /// Holds a signed transaction in the review dialog, on the screen it was
+    /// made on, until the user decides what to do with it. A multisig one
+    /// this wallet's keys completed is ready to send like any other; one
+    /// still missing signatures waits to be saved for the other signers.
     pub(crate) fn forward_signed_tx(&mut self, kind: TransactionKind, signed: SignedTx) {
-        match signed {
-            SignedTx::SingleSig(signed_tx) => {
-                tracing::info!("Transaction signed successfully, sending to network.");
-                self.tx_status = TransactionStatus::Sending;
-                let qp_client = self.qp_client.clone();
-                let (tx_send, rx_send) = mpsc::channel();
-                self.transaction_submission_rx = Some(rx_send);
-
-                std::thread::spawn(move || {
-                    let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
-                    let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
-                });
-            }
+        let (tx, summary) = match signed {
+            SignedTx::SingleSig { tx, summary } => (ReviewTx::Ready(Box::new(tx)), summary),
             SignedTx::Multisig(tx) => {
-                // Opened in the Multisig tab's panel, already signed with the
-                // keys of this wallet it needs, to save and send to the other
-                // signers. The form it came from is done with, as after a
-                // send, so the same payment isn't started again by accident.
-                self.tx_status = TransactionStatus::Idle;
-                match kind {
-                    TransactionKind::Transfer => {
-                        self.transfer_recipient.clear();
-                        self.transfer_amount.clear();
-                        self.transfer_all = false;
+                let summary = tx.request().summary().lines();
+                if !tx.is_complete() {
+                    (ReviewTx::NeedsSignatures(tx), summary)
+                } else {
+                    match tx.finish() {
+                        Ok(done) => (ReviewTx::Ready(Box::new(done)), summary),
+                        // Kept as a file to save, so the signatures just made
+                        // aren't lost with it.
+                        Err(e) => {
+                            let msg = format!(
+                                "Failed to finish the multisig transaction: {}. Save it as a \
+                                 file instead.",
+                                e
+                            );
+                            tracing::error!("{}", msg);
+                            self.status = Status::Error(msg);
+                            (ReviewTx::NeedsSignatures(tx), summary)
+                        }
                     }
-                    TransactionKind::DaoDeposit
-                    | TransactionKind::DaoPrepare
-                    | TransactionKind::DaoWithdraw => {
-                        self.dao_deposit_amount.clear();
-                        self.dao_deposit_all = false;
-                    }
-                    TransactionKind::Multisig => {}
                 }
-                if self.dao_view == DaoView::Deposit {
-                    self.dao_view = DaoView::Overview;
-                }
+            }
+        };
+        tracing::info!("Transaction signed, waiting for the user to decide what to do with it.");
+        self.tx_status = TransactionStatus::Signed {
+            kind,
+            tx,
+            summary,
+            since: std::time::Instant::now(),
+        };
+    }
 
-                let signed = signed_signers(&tx);
-                let complete = tx.is_complete();
-                let can_sign = tx.can_sign(self.wallet_id);
-                self.open_multisig_tx = Some(OpenMultisigTx {
-                    tx: *tx,
-                    path: None,
-                    unsaved: true,
-                    can_sign,
-                });
-                self.active_tab = Tab::Multisig;
-                let signed_as = if signed.is_empty() {
-                    "It needs none of this wallet's keys, so it's unsigned.".to_string()
-                } else {
-                    format!("Signed as {}.", labels(&signed))
-                };
-                // This wallet may hold every key it needs, and then nobody
-                // else has to sign.
-                let next = if complete {
-                    "It's complete: Finish & Send it, or save it to send later."
-                } else {
-                    "Save it, then send the file to the other signers."
-                };
+    /// Sends the signed transaction, once the user chooses to broadcast it.
+    pub(crate) fn broadcast_signed(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::Ready(signed_tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let (kind, signed_tx) = (*kind, signed_tx.as_ref().clone());
+        self.tx_status = TransactionStatus::Sending;
+
+        tracing::info!("Sending the signed transaction to the network.");
+        let qp_client = self.qp_client.clone();
+        let (tx_send, rx_send) = mpsc::channel();
+        self.transaction_submission_rx = Some(rx_send);
+
+        std::thread::spawn(move || {
+            let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
+            let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
+        });
+    }
+
+    /// Saves the signed transaction where the user chooses, without sending
+    /// it. A cancelled Save dialog or a failed save keeps it signed and
+    /// waiting, so the user can try again or broadcast it instead.
+    pub(crate) fn download_signed_for_broadcast(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::Ready(tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let kind = *kind;
+        let saved = UnsavedFile::from_signed_tx(kind, tx).and_then(|file| save_with_dialog(&file));
+        match saved {
+            Ok(Some(path)) => {
+                tracing::info!("Signed transaction saved to {}, not sent.", path.display());
+                self.finish_review(kind);
                 self.status = Status::Info(format!(
-                    "Multisig transaction created. {} {}",
-                    signed_as, next
+                    "Signed transaction saved to {}. It was not sent. Until it is, a new \
+                     transaction may spend the same coins, and only the first to reach the \
+                     network goes through.",
+                    path.display()
                 ));
             }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("{}", e);
+                self.status = Status::Error(e);
+            }
+        }
+    }
+
+    /// Saves a multisig transaction that still needs other signers as the
+    /// file they pass around, where the user chooses. A cancelled Save dialog
+    /// or a failed save keeps it waiting, so the user can try again.
+    /// 
+    /// not neccesaraly fully signed.
+    pub(crate) fn download_multisigned_step(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::NeedsSignatures(tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let kind = *kind;
+        let saved = UnsavedFile::from_multisig_tx(tx, DEFAULT_FILE_NAME)
+            .and_then(|file| save_with_dialog(&file));
+        match saved {
+            Ok(Some(path)) => {
+                tracing::info!("Multisig transaction saved to {}.", path.display());
+                self.finish_review(kind);
+                self.status = Status::Info(format!(
+                    "Saved to {}. Send it to the other signers; when their signatures come \
+                     back, open it on the Multisig tab.",
+                    path.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("{}", e);
+                self.status = Status::Error(e);
+            }
+        }
+    }
+
+    /// Drops the signed transaction without sending or saving it. The form
+    /// it came from stays filled in, to change and sign again.
+    pub(crate) fn discard_signed(&mut self) {
+        if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
+            tracing::info!("Signed transaction discarded, not sent.");
+            self.tx_status = TransactionStatus::Idle;
+            self.status = Status::Info("Transaction discarded. Nothing was sent.".to_string());
+        }
+    }
+
+    /// Closes the review once the transaction has left it, downloaded or
+    /// saved: done with, as after a send, so the same payment isn't made
+    /// again by accident.
+    fn finish_review(&mut self, kind: TransactionKind) {
+        self.tx_status = TransactionStatus::Idle;
+        self.clear_form(kind);
+        if self.dao_view == DaoView::Deposit {
+            self.dao_view = DaoView::Overview;
+        }
+    }
+
+    /// Clears the form a finished transaction came from: sent, or saved to
+    /// send later.
+    pub(crate) fn clear_form(&mut self, kind: TransactionKind) {
+        match kind {
+            TransactionKind::Transfer => {
+                self.transfer_recipient.clear();
+                self.transfer_amount.clear();
+                self.transfer_all = false;
+            }
+            TransactionKind::DaoDeposit
+            | TransactionKind::DaoPrepare
+            | TransactionKind::DaoWithdraw => {
+                self.dao_deposit_amount.clear();
+                self.dao_deposit_all = false;
+            }
+            // The Multisig panel is this transaction's form: done with once
+            // it's sent or downloaded. Its file on disk is kept.
+            TransactionKind::Multisig => self.open_multisig_tx = None,
         }
     }
 

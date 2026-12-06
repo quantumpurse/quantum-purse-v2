@@ -4,7 +4,7 @@
 //! request. What the transaction does, as signers read it, is in
 //! `types/tx_summary.rs`.
 
-use crate::types::{summarize_transaction, MsigRequestSummary, MultisigConfig, Signer};
+use crate::types::{summarize_transaction, MultisigConfig, Signer, TxSummary};
 use crate::utilities::compute_signing_message;
 use ckb_mock_tx_types::{MockInput, ReprMockInput};
 use ckb_sdk::constants::DAO_TYPE_HASH;
@@ -77,7 +77,7 @@ pub struct SigningRequest {
     headers: Vec<HeaderView>,
     /// What the transaction does, decoded from the transaction itself. Not
     /// part of the JSON: it is worked out again whenever a request is read.
-    summary: MsigRequestSummary,
+    summary: TxSummary,
 }
 
 // By hand: the input cells' type, `MockInput`, has no `Debug`.
@@ -380,7 +380,7 @@ impl SigningRequest {
     }
 
     /// What the transaction does, decoded from the transaction itself.
-    pub fn summary(&self) -> &MsigRequestSummary {
+    pub fn summary(&self) -> &TxSummary {
         &self.summary
     }
 }
@@ -700,7 +700,7 @@ mod tests {
             .clone();
             assert_eq!(
                 summary,
-                MsigRequestSummary {
+                TxSummary {
                     from: address(&lock_of(&config)),
                     to: vec![
                         CreatedCell {

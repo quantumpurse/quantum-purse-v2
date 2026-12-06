@@ -388,11 +388,27 @@ pub(crate) type Fido2AccountCreate = Result<qpv2_core::types::AuthKey, String>;
 
 /// A transaction signed with the wallet key, for `forward_signed_tx`.
 pub(crate) enum SignedTx {
-    /// A single-sig transaction, ready to broadcast.
-    SingleSig(ckb_types::core::TransactionView),
+    /// A single-sig transaction, ready to broadcast once the user says so.
+    SingleSig {
+        tx: ckb_types::core::TransactionView,
+        /// What it does, decoded from the transaction itself, for the user
+        /// to read before it goes anywhere.
+        summary: Vec<qpv2_core::types::SummaryLine>,
+    },
     /// A multisig transaction carrying this wallet's signatures, as the file
     /// the other signers sign next.
     Multisig(Box<qpv2_core::types::PartiallySignedTx>),
+}
+
+/// What the review dialog holds for the user to decide on. Both boxed, so a
+/// `TransactionStatus` stays small whichever it holds.
+#[derive(Debug, Clone)]
+pub(crate) enum ReviewTx {
+    /// Fully signed: broadcast it, or download it to send later.
+    Ready(Box<ckb_types::core::TransactionView>),
+    /// A multisig transaction other signers still have to sign: saved as the
+    /// file they pass around.
+    NeedsSignatures(Box<qpv2_core::types::PartiallySignedTx>),
 }
 
 /// An extention of PartiallySignedTx with more states
@@ -400,16 +416,16 @@ pub(crate) struct OpenMultisigTx {
     pub(crate) tx: qpv2_core::types::PartiallySignedTx,
     /// Storeing the path when user opens, just so later gui can overwrite
     /// the same file in updating the signature.
-    pub(crate) path: Option<std::path::PathBuf>,
+    pub(crate) path: std::path::PathBuf,
     /// When the data in memory differs from the file on disk.
     pub(crate) unsaved: bool,
     /// Caching of pub fn can_sign(&self, wallet_id: u32) -> Result<bool, String>
     pub(crate) can_sign: Result<bool, String>,
 }
 
-/// Result of signing a transaction with the security key in the background:
-/// the transaction's kind, and the signed transaction or why it isn't.
-pub(crate) type Fido2SignResult = (TransactionKind, Result<SignedTx, String>);
+/// Result of signing a transaction in the background, on a security key or a
+/// Trezor: the transaction's kind, and the signed transaction or why it isn't.
+pub(crate) type SignResult = (TransactionKind, Result<SignedTx, String>);
 
 /// Application state machine.
 #[derive(Debug, Clone, PartialEq)]
@@ -441,6 +457,20 @@ pub(crate) enum TransactionStatus {
     Building,
     /// Waiting for Touch ID to sign.
     AwaitingSignature,
+    /// Signed by this wallet and not sent. Every transaction stops here, in
+    /// the review dialog, so the user reads what it does and then broadcasts
+    /// it, downloads it or drops it, or, for a multisig one still missing
+    /// signatures, saves it for the other signers: a slip of the hand can't
+    /// send coins on its own.
+    Signed {
+        kind: TransactionKind,
+        tx: ReviewTx,
+        /// What it does, decoded from the transaction itself.
+        summary: Vec<qpv2_core::types::SummaryLine>,
+        /// When it was signed. BROADCAST waits a moment after this, so the
+        /// second click of a double-click can't send it.
+        since: std::time::Instant,
+    },
     /// Sending the signed transaction.
     Sending,
     /// The send got no usable answer, so the node may or may not have the

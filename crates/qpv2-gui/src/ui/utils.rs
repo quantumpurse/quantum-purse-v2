@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::types::{label_font, AppColors, Status, TransactionKind, TransactionStatus};
+use crate::types::{label_font, AppColors, ReviewTx, Status, TransactionKind, TransactionStatus};
 use crate::App;
 
 /// Middle-truncate a long identifier so table rows stay one line, keeping
@@ -210,6 +210,25 @@ impl App {
                     });
                 }
             }
+            TransactionStatus::Signed { tx, .. } => log_line(
+                ui,
+                "[SIGN ]",
+                c.accent,
+                match tx {
+                    ReviewTx::Ready(_) => "Signed, not sent. Broadcast or download it.",
+                    ReviewTx::NeedsSignatures(tx) if tx.signatures().is_empty() => {
+                        "Not signed: this wallet's keys aren't needed. Save the file for the \
+                         other signers."
+                    }
+                    ReviewTx::NeedsSignatures(_) => {
+                        "Signed, not sent: other signers still need to sign. Save the file for them."
+                    }
+                },
+                c.text,
+                // Waiting on the user, for as long as they like: not work in
+                // progress, so no animation to keep redrawing.
+                false,
+            ),
             TransactionStatus::Sending => log_line(
                 ui,
                 "[SEND ]",

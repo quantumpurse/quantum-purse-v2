@@ -43,10 +43,9 @@ pub(crate) const QR_LOCK_DEP_WARMUP_RETRY: Duration = Duration::from_secs(5);
 
 use types::{
     AppColors, BalanceChartCache, BalanceResult, DaoQueryResult, DaoView, Fido2AccountCreate,
-    Fido2SignResult, Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate,
-    QrLockDepWarmup, Screen, Series, Status, Tab, TransactionKind, TransactionSendResult,
-    TransactionStatus, TrezorAccountCreate, TrezorConnectUpdate, TxBuildResult, TxHistoryEvent,
-    TxRecord,
+    Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate, QrLockDepWarmup, Screen,
+    Series, SignResult, Status, Tab, TransactionKind, TransactionSendResult, TransactionStatus,
+    TrezorAccountCreate, TrezorConnectUpdate, TxBuildResult, TxHistoryEvent, TxRecord,
 };
 
 pub(crate) struct App {
@@ -221,13 +220,16 @@ pub(crate) struct App {
     // ACCOUNT. Some(_) while the device is being talked to; the button waits
     // and the accounts panel tells the user to look at the device.
     pub(crate) trezor_new_account_rx: Option<mpsc::Receiver<TrezorAccountCreate>>,
+    // In-flight Trezor signing of a transaction. Some(_) while the previous
+    // transactions stream to the device and it waits for the user's confirm.
+    pub(crate) trezor_sign_rx: Option<mpsc::Receiver<SignResult>>,
     // The security-key counterpart of `trezor_new_account_rx`: Some(_) while the
     // PIN dialog is open or the key waits for a touch or an on-device confirm.
     pub(crate) fido2_new_account_rx: Option<mpsc::Receiver<Fido2AccountCreate>>,
     // In-flight security-key jobs: each asks the key in the background, then
     // signs, co-signs or decrypts the seed phrase. Some(_) while the PIN dialog
     // is open or the key waits for a touch or an on-device confirm.
-    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<Fido2SignResult>>,
+    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<SignResult>>,
     pub(crate) fido2_sign_open_multisig_rx:
         Option<mpsc::Receiver<Result<qpv2_core::types::PartiallySignedTx, String>>>,
     pub(crate) fido2_export_rx: Option<mpsc::Receiver<Result<qpv2_core::SecureString, String>>>,
@@ -573,6 +575,7 @@ impl App {
             trezor_connect_rx: None,
             fido2_connect_rx: None,
             trezor_new_account_rx: None,
+            trezor_sign_rx: None,
             fido2_new_account_rx: None,
             fido2_sign_rx: None,
             fido2_sign_open_multisig_rx: None,
@@ -679,6 +682,7 @@ impl eframe::App for App {
         // answer is a secret, which must not wait in the channel.
         self.poll_trezor_new_account();
         self.poll_fido2_new_account();
+        self.poll_trezor_sign();
         self.poll_fido2_sign();
         self.poll_fido2_sign_open_multisig();
         self.poll_fido2_export();
@@ -735,6 +739,7 @@ impl eframe::App for App {
         self.show_wallet_modal(&ctx);
         self.show_new_multisig_modal(&ctx);
         self.show_dao_deposit_modal(&ctx);
+        self.show_tx_review(&ctx);
         self.show_seed_export_blocking_overlay(&ctx);
 
         // The seed phrase pinentry dialog is a separate process with its own copy of
@@ -791,6 +796,7 @@ impl eframe::App for App {
         } else if self.trezor_connect_rx.is_some()
             || self.fido2_connect_rx.is_some()
             || self.trezor_new_account_rx.is_some()
+            || self.trezor_sign_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
             || self.fido2_sign_open_multisig_rx.is_some()

@@ -210,10 +210,16 @@ impl App {
 
         // A send that got no answer is checked with a way to stop, which
         // lives on the DAO screen behind this modal, so close the modal to
-        // reveal it. (A multisig deposit closes it too: it opens on the
-        // Multisig tab, as the file its signers pass around.)
+        // reveal it.
         if matches!(self.tx_status, TransactionStatus::Uncertain { .. }) {
             self.dao_view = DaoView::Overview;
+            return;
+        }
+
+        // A signed deposit waits in the review dialog instead. This form
+        // stays open behind it, unseen, and shows again if the deposit is
+        // dropped, so it can be changed and signed again.
+        if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
             return;
         }
 

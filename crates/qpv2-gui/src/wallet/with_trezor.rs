@@ -201,10 +201,7 @@ impl App {
         self.trezor_connect_rx.is_some()
             || self.trezor_reconnect_rx.is_some()
             || self.trezor_new_account_rx.is_some()
-            // Signing shares its channel with the other auth methods, so it
-            // only implies device work on a device-backed wallet.
-            || (matches!(self.auth_method, Some(AuthMethod::Trezor { .. }))
-                && self.transaction_submission_rx.is_some())
+            || self.trezor_sign_rx.is_some()
     }
 
     /// Refresh the Trezor link status if the cadence is due.

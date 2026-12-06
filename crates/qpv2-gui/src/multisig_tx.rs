@@ -1,26 +1,27 @@
-//! The multisig transaction open on the Multisig tab: the file its signers
-//! pass around (`PartiallySignedTx`), in the standard pattern of BIP 174.
-//! Any signer opens it, signs it, merges in copies others signed, saves it,
-//! and once it has enough signatures, sends it. Files are the same as the
-//! CLI's (`qp multisig`), so signers can use either. The screen that drives
-//! this is in `ui/cosigner.rs`.
+//! The multisig transaction file open on the Multisig tab: the file its
+//! signers pass around (`PartiallySignedTx`), in the standard pattern of
+//! BIP 174. Any signer opens it, signs it, merges in copies others signed,
+//! saves it, and once it has enough signatures, finishes it into the review
+//! dialog to send. Files are the same as the CLI's (`qp multisig`), so
+//! signers can use either. The screen that drives this is in
+//! `ui/multisig_tx_review.rs`.
 
 use std::path::{Path, PathBuf};
 
 use qpv2_core::types::{AuthMethod, PartiallySignedTx};
 use qpv2_core::KeyVault;
 
-use crate::types::{OpenMultisigTx, Status, SubmissionResult, TransactionKind, TransactionStatus};
+use crate::types::{OpenMultisigTx, ReviewTx, Status, TransactionKind, TransactionStatus};
 use crate::utils::{save_with_dialog, write_file, UnsavedFile};
 use crate::wallet::{get_fido2_dek, spawn_fido2_job};
 use crate::App;
 
 /// The name the Save dialog suggests for a new multisig transaction: the
 /// CLI's default, so a file reads the same in both.
-const DEFAULT_FILE_NAME: &str = "multisig_tx.json";
+pub(crate) const DEFAULT_FILE_NAME: &str = "multisig_tx.json";
 
 /// The signers `tx` holds signatures from, by index (S1 is 0), in order.
-pub(crate) fn signed_signers(tx: &PartiallySignedTx) -> Vec<usize> {
+fn signed_signers(tx: &PartiallySignedTx) -> Vec<usize> {
     tx.request()
         .multisig_config()
         .signers()
@@ -31,7 +32,7 @@ pub(crate) fn signed_signers(tx: &PartiallySignedTx) -> Vec<usize> {
 }
 
 /// `indices` as S labels: `[0, 2]` reads "S1, S3".
-pub(crate) fn labels(indices: &[usize]) -> String {
+fn labels(indices: &[usize]) -> String {
     indices
         .iter()
         .map(|i| format!("S{}", i + 1))
@@ -48,9 +49,9 @@ fn pick_multisig_file() -> Option<PathBuf> {
 }
 
 impl App {
-    /// Whether a multisig transaction is open that isn't saved to its file:
-    /// one just created, or one whose last write back failed. Replacing it
-    /// would lose it.
+    /// Whether the open multisig transaction holds signatures its file
+    /// doesn't, because the last write back failed. Replacing it would lose
+    /// them.
     pub(crate) fn has_unsaved_multisig_tx(&self) -> bool {
         self.open_multisig_tx
             .as_ref()
@@ -112,7 +113,7 @@ impl App {
                 self.status = Status::Info(format!("Opened {}.", path.display()));
                 self.open_multisig_tx = Some(OpenMultisigTx {
                     tx,
-                    path: Some(path),
+                    path,
                     unsaved: false,
                     can_sign,
                 });
@@ -122,44 +123,37 @@ impl App {
     }
 
     /// Makes `tx` the open transaction, and writes it back into its file, as
-    /// signing and merging do in the CLI. A transaction with no file yet, or
-    /// whose write fails, is marked unsaved for the user to save. Returns
-    /// whether it's saved.
+    /// signing and merging do in the CLI. A transaction whose write fails is
+    /// marked unsaved, for the user to save with Save As.
     ///
     /// The file may have changed since it was opened: in a shared folder,
     /// another signer can sign it meanwhile. So it's read again first, and
     /// its signatures merged in, so writing never drops one. A file that now
     /// holds another transaction, or can't be read, isn't overwritten.
-    fn update_open_multisig_tx(&mut self, mut tx: PartiallySignedTx) -> Result<bool, String> {
+    fn update_open_multisig_tx(&mut self, mut tx: PartiallySignedTx) -> Result<(), String> {
         let path = match &self.open_multisig_tx {
             Some(open) => open.path.clone(),
-            None => return Ok(false),
+            None => return Err("No multisig transaction is open.".to_string()),
         };
-        let merged = match &path {
-            Some(path) if path.exists() => self.inspect_multisig_file(path).and_then(|on_disk| {
+        let merged = if path.exists() {
+            self.inspect_multisig_file(&path).and_then(|on_disk| {
                 tx.merge(&on_disk)
                     .map_err(|e| format!("{} changed since it was opened: {}", path.display(), e))
-            }),
-            _ => Ok(0),
+            })
+        } else {
+            Ok(0)
         };
         let can_sign = tx.can_sign(self.wallet_id);
         let Some(open) = self.open_multisig_tx.as_mut() else {
-            return Ok(false);
+            return Err("No multisig transaction is open.".to_string());
         };
         open.tx = tx;
         open.can_sign = can_sign;
-        let Some(path) = path else {
-            open.unsaved = true;
-            return Ok(false);
-        };
         let saved = merged
-            .and_then(|_| {
-                serde_json::to_vec_pretty(&open.tx)
-                    .map_err(|e| format!("Failed to write the transaction as JSON: {}.", e))
-            })
-            .and_then(|bytes| write_file(&path, &bytes));
+            .and_then(|_| UnsavedFile::from_multisig_tx(&open.tx, DEFAULT_FILE_NAME))
+            .and_then(|file| write_file(&path, &file.bytes));
         open.unsaved = saved.is_err();
-        saved.map(|()| true)
+        saved
     }
 
     /// Sign: signs the open transaction with the keys of this wallet it still
@@ -237,8 +231,7 @@ impl App {
             .collect();
         let signed = format!("Signed as {}.", labels(&added));
         self.status = match self.update_open_multisig_tx(tx) {
-            Ok(true) => Status::Info(format!("{} Saved to its file; send it on.", signed)),
-            Ok(false) => Status::Info(format!("{} Save it, then send it on.", signed)),
+            Ok(()) => Status::Info(format!("{} Saved to its file; send it on.", signed)),
             Err(e) => Status::Error(format!("{} But it isn't saved: {}", signed, e)),
         };
     }
@@ -270,8 +263,7 @@ impl App {
         };
         let taken = format!("Took {} signature(s) from {}.", added, path.display());
         self.status = match self.update_open_multisig_tx(tx) {
-            Ok(true) => Status::Info(format!("{} Saved to its file.", taken)),
-            Ok(false) => Status::Info(format!("{} Save it to keep them.", taken)),
+            Ok(()) => Status::Info(format!("{} Saved to its file.", taken)),
             Err(e) => Status::Error(format!("{} But it isn't saved: {}", taken, e)),
         };
     }
@@ -284,25 +276,18 @@ impl App {
         };
         let name = open
             .path
-            .as_ref()
-            .and_then(|path| path.file_name())
+            .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| DEFAULT_FILE_NAME.to_string());
-        let bytes = match serde_json::to_vec_pretty(&open.tx) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.status =
-                    Status::Error(format!("Failed to write the transaction as JSON: {}.", e));
-                return;
-            }
-        };
-        match save_with_dialog(&UnsavedFile { name, bytes }) {
+        let saved =
+            UnsavedFile::from_multisig_tx(&open.tx, &name).and_then(|file| save_with_dialog(&file));
+        match saved {
             Ok(Some(path)) => {
                 self.status = Status::Info(format!(
                     "Saved to {}. Send this file to the signers still needed.",
                     path.display()
                 ));
-                open.path = Some(path);
+                open.path = path;
                 open.unsaved = false;
             }
             Ok(None) => {}
@@ -316,8 +301,8 @@ impl App {
     }
 
     /// Finish and send: builds the signed transaction from the open one and
-    /// sends it. One without enough signatures is refused before anything
-    /// leaves the machine.
+    /// holds it in the review dialog, to broadcast or download, like every
+    /// other transaction. One without enough signatures is refused.
     pub(crate) fn handler_send_open_multisig_tx(&mut self) {
         let Some(open) = &self.open_multisig_tx else {
             return;
@@ -345,17 +330,16 @@ impl App {
                 return;
             }
         };
+        let summary = open.tx.request().summary().lines();
 
-        tracing::info!("Multisig transaction finished, sending to network.");
+        tracing::info!("Multisig transaction finished, waiting for the user to send or save it.");
         let kind = TransactionKind::Multisig;
         self.active_tx_kind = Some(kind);
-        self.tx_status = TransactionStatus::Sending;
-        let qp_client = self.qp_client.clone();
-        let (tx_send, rx_send) = std::sync::mpsc::channel();
-        self.transaction_submission_rx = Some(rx_send);
-        std::thread::spawn(move || {
-            let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
-            let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
-        });
+        self.tx_status = TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::Ready(Box::new(signed_tx)),
+            summary,
+            since: std::time::Instant::now(),
+        };
     }
 }

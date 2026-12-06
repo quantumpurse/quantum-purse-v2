@@ -16,7 +16,7 @@ use ckb_types::{
 /// for every transaction it signs, before the user sends it (see
 /// [`summarize_transaction`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MsigRequestSummary {
+pub struct TxSummary {
     /// The account the coins leave, as a full address.
     pub from: String,
     /// One line per output, in output order.
@@ -65,7 +65,7 @@ pub struct SummaryLine {
     pub value: String,
 }
 
-impl MsigRequestSummary {
+impl TxSummary {
     /// The lines a co-signer reads before signing: where the coins come
     /// from, each created cell in output order, then the interest and the
     /// fee. The CLI and the app both show these, so a co-signer reads the
@@ -147,7 +147,7 @@ pub fn summarize_transaction(
     headers: &[HeaderView],
     msig_lock: &Script,
     is_mainnet: bool,
-) -> Result<MsigRequestSummary, String> {
+) -> Result<TxSummary, String> {
     let mut to = Vec::new();
     let mut output_capacity: u64 = 0;
     for (output, data) in tx.outputs_with_data_iter() {
@@ -208,7 +208,7 @@ pub fn summarize_transaction(
         .and_then(|available| available.checked_sub(output_capacity))
         .ok_or_else(|| "The request's outputs hold more CKB than its inputs.".to_string())?;
 
-    Ok(MsigRequestSummary {
+    Ok(TxSummary {
         from: address_of(msig_lock, is_mainnet),
         to,
         fee,
@@ -254,10 +254,11 @@ fn withdrawal_interest(
         _ => return Err("The withdrawal's witness names a header it doesn't carry.".to_string()),
     };
 
-    // `is_plain_or_dao` has already made the data 8 bytes: the deposit's
-    // block number.
-    let mut deposit_block = [0u8; 8];
-    deposit_block.copy_from_slice(&withdrawal_request.data);
+    // The data is the deposit's block number, 8 bytes. A signing request
+    // has already checked that, but a single-sig transaction comes here
+    // unchecked, so a wrong length is refused rather than trusted.
+    let deposit_block = <[u8; 8]>::try_from(withdrawal_request.data.as_ref())
+        .map_err(|_| "The withdrawal request's data is not an 8-byte block number.".to_string())?;
     if deposit.number() != u64::from_le_bytes(deposit_block) {
         return Err("The deposit header isn't from the block the deposit was made in.".to_string());
     }
