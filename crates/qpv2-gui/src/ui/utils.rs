@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::types::{label_font, AppColors, Status, TransactionStatus};
+use crate::types::{label_font, AppColors, Status, TransactionKind, TransactionStatus};
 use crate::App;
 
 /// Middle-truncate a long identifier so table rows stay one line, keeping
@@ -144,14 +144,16 @@ impl App {
     }
 
     /// TransactionStatus progression rendered as terminal log lines.
-    /// `dao_screen` scopes the log to the calling screen's own flow —
-    /// the status slot is shared, and a DAO transaction's progress must
-    /// not read as a transfer's (or vice versa). A finished transaction's
+    /// `owns` scopes the log to the calling screen's own flows — the status
+    /// slot is shared, and a DAO transaction's progress must not read as a
+    /// transfer's, nor a multisig file's as either. A finished transaction's
     /// result shows in the status bar instead (`report_finished_tx_status`).
-    pub(crate) fn draw_tx_status_log(&mut self, ui: &mut egui::Ui, dao_screen: bool) {
-        let owns = self
-            .active_tx_kind
-            .is_some_and(|k| k.is_dao() == dao_screen);
+    pub(crate) fn draw_tx_status_log(
+        &mut self,
+        ui: &mut egui::Ui,
+        owns: fn(TransactionKind) -> bool,
+    ) {
+        let owns = self.active_tx_kind.is_some_and(owns);
         let finished = matches!(
             self.tx_status,
             TransactionStatus::Idle | TransactionStatus::Success(_) | TransactionStatus::Error(_)
@@ -207,26 +209,6 @@ impl App {
                         fido2_waiting_line(ui, c);
                     });
                 }
-            }
-            TransactionStatus::AwaitingCoSigners {
-                request,
-                signatures,
-                ..
-            } => {
-                // Enough is what Submit accepts, not a count: with the
-                // threshold met, a required signer can still be missing.
-                let state = if request.multisig_config().can_submit(signatures) {
-                    "Ready to submit"
-                } else {
-                    "Awaiting co-signers"
-                };
-                let message = format!(
-                    "{} — {} of {} signatures collected.",
-                    state,
-                    signatures.len(),
-                    request.multisig_config().threshold()
-                );
-                log_line(ui, "[SIGN ]", c.accent, &message, c.text, true)
             }
             TransactionStatus::Sending => log_line(
                 ui,

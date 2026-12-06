@@ -70,20 +70,7 @@ impl App {
                 );
 
                 self.draw_order_ticket(ui, is_busy);
-                self.draw_tx_status_log(ui, false);
-
-                // Multisig co-signer coordination — only mid-transaction,
-                // and only for transfers (DAO operations coordinate on
-                // the DAO screen).
-                if matches!(
-                    &self.tx_status,
-                    TransactionStatus::AwaitingCoSigners {
-                        kind: TransactionKind::Transfer,
-                        ..
-                    }
-                ) {
-                    self.show_cosigner_panel(ui);
-                }
+                self.draw_tx_status_log(ui, |kind| kind == TransactionKind::Transfer);
 
                 self.draw_address_book(ui, is_busy);
 
@@ -346,10 +333,10 @@ impl App {
             // wallet has a single tx slot); say whose transaction is
             // actually occupying it.
             let btn = if is_busy {
-                let label = if self.active_tx_kind.is_some_and(|k| k.is_dao()) {
-                    "BUSY — DAO TRANSACTION IN FLIGHT"
-                } else {
-                    "TRANSFER IN PROGRESS"
+                let label = match self.active_tx_kind {
+                    Some(kind) if kind.is_dao() => "BUSY — DAO TRANSACTION IN FLIGHT",
+                    Some(TransactionKind::Multisig) => "BUSY — MULTISIG TRANSACTION IN FLIGHT",
+                    _ => "TRANSFER IN PROGRESS",
                 };
                 ghost_button(&self.colors, label, size)
             } else {

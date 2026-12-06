@@ -3,8 +3,8 @@
 // Release builds on Windows run without a console; debug builds keep it for `cargo run` output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cosign;
 mod fetcher;
+mod multisig_tx;
 mod palette;
 mod poller;
 mod qr_adoption;
@@ -228,7 +228,8 @@ pub(crate) struct App {
     // signs, co-signs or decrypts the seed phrase. Some(_) while the PIN dialog
     // is open or the key waits for a touch or an on-device confirm.
     pub(crate) fido2_sign_rx: Option<mpsc::Receiver<Fido2SignResult>>,
-    pub(crate) fido2_cosign_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    pub(crate) fido2_sign_open_multisig_rx:
+        Option<mpsc::Receiver<Result<qpv2_core::types::PartiallySignedTx, String>>>,
     pub(crate) fido2_export_rx: Option<mpsc::Receiver<Result<qpv2_core::SecureString, String>>>,
     // How the seed-export thread tells the main UI thread it is done. Some while
     // that thread owns the pinentry dialog; the overlay locks the wallet meanwhile.
@@ -258,14 +259,13 @@ pub(crate) struct App {
     pub(crate) needs_initial_fetch: bool,
 
     // ── Multisig account creation modal ──
-    pub(crate) multisig_modal_open: bool,
+    pub(crate) new_multisig_modal_open: bool,
     pub(crate) multisig_threshold: u8,
     pub(crate) multisig_required_first_n: u8,
     pub(crate) multisig_signers: Vec<(String, qpv2_core::types::SpxVariant)>,
 
-    // ── Co-signer signing flow (receiving side) ──
-    pub(crate) cosign_request_json: String,
-    pub(crate) cosign_response_json: Option<String>,
+    // ── The multisig transaction open on the Multisig tab ──
+    pub(crate) open_multisig_tx: Option<types::OpenMultisigTx>,
 
     // Periodic polling timer for balances, tx history, and DAO cells.
     pub(crate) last_poll_time: std::time::Instant,
@@ -575,7 +575,7 @@ impl App {
             trezor_new_account_rx: None,
             fido2_new_account_rx: None,
             fido2_sign_rx: None,
-            fido2_cosign_rx: None,
+            fido2_sign_open_multisig_rx: None,
             fido2_export_rx: None,
             seed_export_dialog_done_rx: None,
             device_status: trezor_connect::DeviceStatus::Working,
@@ -587,12 +587,11 @@ impl App {
             device_popup_open: false,
             device_popup_rect: None,
             needs_initial_fetch,
-            multisig_modal_open: false,
+            new_multisig_modal_open: false,
             multisig_threshold: 1,
             multisig_required_first_n: 0,
             multisig_signers: vec![],
-            cosign_request_json: String::new(),
-            cosign_response_json: None,
+            open_multisig_tx: None,
             last_poll_time: std::time::Instant::now(),
             status_seen: Status::None,
             status_set_at: None,
@@ -681,7 +680,7 @@ impl eframe::App for App {
         self.poll_trezor_new_account();
         self.poll_fido2_new_account();
         self.poll_fido2_sign();
-        self.poll_fido2_cosign();
+        self.poll_fido2_sign_open_multisig();
         self.poll_fido2_export();
 
         // Device link: probed on its own cadence, polled everywhere. Both are
@@ -734,7 +733,7 @@ impl eframe::App for App {
         self.show_device_popup(&ctx);
         self.show_wallet_selector_popup(&ctx);
         self.show_wallet_modal(&ctx);
-        self.show_multisig_modal(&ctx);
+        self.show_new_multisig_modal(&ctx);
         self.show_dao_deposit_modal(&ctx);
         self.show_seed_export_blocking_overlay(&ctx);
 
@@ -794,7 +793,7 @@ impl eframe::App for App {
             || self.trezor_new_account_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_cosign_rx.is_some()
+            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
             || self.seed_export_dialog_done_rx.is_some()
         {

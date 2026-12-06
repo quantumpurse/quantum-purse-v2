@@ -1,11 +1,15 @@
 //! Transaction building, signing, and sending.
 
-use crate::types::{SignedTx, SubmissionResult, TransactionKind, TransactionStatus};
+use crate::multisig_tx::{labels, signed_signers};
+use crate::types::{
+    DaoView, OpenMultisigTx, SignedTx, Status, SubmissionResult, Tab, TransactionKind,
+    TransactionStatus,
+};
 use crate::wallet::{get_fido2_dek, spawn_fido2_job};
 use crate::App;
 use ckb_node::{NodeType, QpClient};
 use ckb_types::core::TransactionView;
-use qpv2_core::types::{AuthKey, MsigSignature, SphincsPlusAccount};
+use qpv2_core::types::{AuthKey, PartiallySignedTx, SphincsPlusAccount};
 use qpv2_core::KeyVault;
 use std::sync::mpsc;
 
@@ -39,8 +43,8 @@ fn check_qr_lock_dep_ready(qp_client: &QpClient) -> Result<(), String> {
 
 /// Signs `unsigned_tx` for `account`, unlocking the wallet with `unlock` for
 /// each signature. A single-sig transaction comes back ready to broadcast; a
-/// multisig one comes back with this wallet's signatures and the request to
-/// send its co-signers. Touches no UI state, so it can run on a worker.
+/// multisig one comes back as the file its signers pass around, with this
+/// wallet's signatures in it. Touches no UI state, so it can run on a worker.
 #[allow(clippy::too_many_arguments)]
 fn sign_transaction(
     vault: &KeyVault,
@@ -58,11 +62,10 @@ fn sign_transaction(
         vault.wallet_id
     );
 
-    let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
     if account.config.is_single_sig() {
         // ── Single-sig: sign and fill the witness ──
+        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, input_cells, 0)
+            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
         let auth = unlock("sign and send the TX")?;
         let signature = vault
             .ckb_sign(
@@ -77,35 +80,11 @@ fn sign_transaction(
         return Ok(SignedTx::SingleSig(signed_tx));
     }
 
-    // ── Multisig: sign with each of this wallet's keys in it, up to the
-    // threshold, one unlock per key so each signature is approved on its
-    // own, then build the co-signer request ──
-    let mut local_signers = KeyVault::find_local_signers(vault.wallet_id, &account.config)?;
-    local_signers.truncate(account.config.threshold() as usize);
-    let total = local_signers.len();
-    let mut signatures = Vec::with_capacity(total);
-    for (i, local_signer) in local_signers.into_iter().enumerate() {
-        // The unlock dialog names the key, so signing twice isn't a surprise.
-        let purpose = if total == 1 {
-            "sign and send the TX".to_string()
-        } else {
-            format!("sign and send the TX (key {} of {})", i + 1, total)
-        };
-        let auth = unlock(&purpose)?;
-        let (signature, _pubkey) = vault
-            .raw_sign(
-                auth,
-                None,
-                local_signer.lock_args,
-                message.as_bytes().to_vec(),
-            )
-            .map_err(|e| format!("Signing failed: {}", e))?;
-        signatures.push(MsigSignature {
-            signer_index: usize::from(local_signer.signer.index()),
-            signature,
-        });
-    }
-
+    // ── Multisig: the transaction goes into the file its signers pass
+    // around, checked before anything is signed, then signed with the keys
+    // of this wallet it needs. When it needs none of them, as when every
+    // place this wallet could fill is another signer's, it goes out unsigned
+    // for the others. ──
     let from_addr = crate::utils::lock_args_to_address(&account.lock_args, is_mainnet)
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("0x{}", account.lock_args));
@@ -125,15 +104,16 @@ fn sign_transaction(
     )
     .map_err(|e| format!("Failed to build signing request: {}", e))?;
 
+    let mut tx = PartiallySignedTx::new(request);
+    if tx.can_sign(vault.wallet_id)? {
+        tx.sign(vault, None, &mut unlock)?;
+    }
     tracing::info!(
         "Multisig: this wallet made {} of {} signatures.",
-        signatures.len(),
+        tx.signatures().len(),
         account.config.threshold()
     );
-    Ok(SignedTx::Multisig {
-        request: Box::new(request),
-        signatures,
-    })
+    Ok(SignedTx::Multisig(Box::new(tx)))
 }
 
 impl App {
@@ -141,7 +121,7 @@ impl App {
     /// on another chain than the wallet is set to. Building there would look
     /// for the account's cells on the wrong chain and fail with a balance
     /// error that hides the real cause. `None` when the networks agree.
-    fn node_network_mismatch(&self) -> Option<String> {
+    pub(crate) fn node_network_mismatch(&self) -> Option<String> {
         let detected = self.node_status.mismatched_network.as_ref()?;
         Some(format!(
             "Network mismatch: the wallet is set to {} but the node is on {}.",
@@ -778,8 +758,9 @@ impl App {
         Ok((account, KeyVault::new(variant, self.wallet_id)))
     }
 
-    /// Acts on a signed transaction: broadcasts a single-sig one, or waits
-    /// for the co-signers of a multisig one.
+    /// Acts on a signed transaction: broadcasts a single-sig one, or opens a
+    /// multisig one on the Multisig tab, as the file to pass to its other
+    /// signers.
     pub(crate) fn forward_signed_tx(&mut self, kind: TransactionKind, signed: SignedTx) {
         match signed {
             SignedTx::SingleSig(signed_tx) => {
@@ -794,77 +775,58 @@ impl App {
                     let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
                 });
             }
-            SignedTx::Multisig {
-                request,
-                signatures,
-            } => {
-                self.tx_status = TransactionStatus::AwaitingCoSigners {
-                    kind,
-                    request,
-                    signatures,
-                    signing_response_json: String::new(),
-                    step1_done: false,
+            SignedTx::Multisig(tx) => {
+                // Opened in the Multisig tab's panel, already signed with the
+                // keys of this wallet it needs, to save and send to the other
+                // signers. The form it came from is done with, as after a
+                // send, so the same payment isn't started again by accident.
+                self.tx_status = TransactionStatus::Idle;
+                match kind {
+                    TransactionKind::Transfer => {
+                        self.transfer_recipient.clear();
+                        self.transfer_amount.clear();
+                        self.transfer_all = false;
+                    }
+                    TransactionKind::DaoDeposit
+                    | TransactionKind::DaoPrepare
+                    | TransactionKind::DaoWithdraw => {
+                        self.dao_deposit_amount.clear();
+                        self.dao_deposit_all = false;
+                    }
+                    TransactionKind::Multisig => {}
+                }
+                if self.dao_view == DaoView::Deposit {
+                    self.dao_view = DaoView::Overview;
+                }
+
+                let signed = signed_signers(&tx);
+                let complete = tx.is_complete();
+                let can_sign = tx.can_sign(self.wallet_id);
+                self.open_multisig_tx = Some(OpenMultisigTx {
+                    tx: *tx,
+                    path: None,
+                    unsaved: true,
+                    can_sign,
+                });
+                self.active_tab = Tab::Multisig;
+                let signed_as = if signed.is_empty() {
+                    "It needs none of this wallet's keys, so it's unsigned.".to_string()
+                } else {
+                    format!("Signed as {}.", labels(&signed))
                 };
+                // This wallet may hold every key it needs, and then nobody
+                // else has to sign.
+                let next = if complete {
+                    "It's complete: Finish & Send it, or save it to send later."
+                } else {
+                    "Save it, then send the file to the other signers."
+                };
+                self.status = Status::Info(format!(
+                    "Multisig transaction created. {} {}",
+                    signed_as, next
+                ));
             }
         }
-    }
-
-    /// Assemble the collected multisig signatures and broadcast.
-    /// Called from the co-signer coordination UI when M signatures are collected.
-    pub(crate) fn submit_multisig_transaction(&mut self) {
-        let (kind, request, signatures) =
-            match std::mem::replace(&mut self.tx_status, TransactionStatus::Idle) {
-                TransactionStatus::AwaitingCoSigners {
-                    kind,
-                    request,
-                    signatures,
-                    ..
-                } => (kind, request, signatures),
-                other => {
-                    self.tx_status = other;
-                    return;
-                }
-            };
-
-        let witness_lock = match request
-            .multisig_config()
-            .assemble_multisig_witness(&signatures)
-        {
-            Ok(w) => w,
-            Err(e) => {
-                let msg = format!("Failed to assemble witness: {}", e);
-                tracing::error!("{}", msg);
-                self.tx_status = TransactionStatus::Error(msg);
-                return;
-            }
-        };
-
-        // The request's own transaction: the one that was checked and that
-        // every co-signer signed.
-        let signed_tx = match ckb_node::tx_builder::fill_witness(
-            request.unsigned_tx().clone(),
-            request.script_group_index(),
-            witness_lock,
-        ) {
-            Ok(tx) => tx,
-            Err(e) => {
-                let msg = format!("Failed to fill witness: {}", e);
-                tracing::error!("{}", msg);
-                self.tx_status = TransactionStatus::Error(msg);
-                return;
-            }
-        };
-
-        tracing::info!("Multisig transaction assembled, sending to network.");
-        self.tx_status = TransactionStatus::Sending;
-        let qp_client = self.qp_client.clone();
-        let (tx_send, rx_send) = mpsc::channel();
-        self.transaction_submission_rx = Some(rx_send);
-
-        std::thread::spawn(move || {
-            let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
-            let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
-        });
     }
 
     /// Looks up again a transaction whose send got no usable answer, once

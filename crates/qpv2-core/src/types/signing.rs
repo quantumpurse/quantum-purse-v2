@@ -1,8 +1,9 @@
 //! What travels between co-signers for one transaction: the signing request
-//! with its checks, the summary a co-signer reads before signing, and the
-//! response carrying their signatures.
+//! with its checks, and the summary a co-signer reads before signing. The
+//! file the signers pass around, with their signatures, is
+//! `PartiallySignedTx`, which wraps the request.
 
-use super::{MsigSignature, MultisigConfig, Signer};
+use super::{MultisigConfig, Signer};
 use crate::utilities::{address_of, compute_signing_message};
 use ckb_mock_tx_types::{MockInput, ReprMockInput};
 use ckb_sdk::constants::DAO_TYPE_HASH;
@@ -14,6 +15,11 @@ use ckb_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// The file format version a request is made with. A reader refuses a file
+/// with a higher one (see `PartiallySignedTx`), so a wallet never reads a
+/// file without the parts a newer wallet added to it.
+pub(crate) const REQUEST_VERSION: u8 = 1;
 
 /// The requester's own description of a transaction, which nothing checks.
 /// Co-signers see the summary built from the transaction instead.
@@ -54,7 +60,11 @@ pub struct SigningRequest {
     signing_message: H256,
     /// Full multisig configuration for the sending account.
     multisig_config: MultisigConfig,
-    /// Witness index in the transaction where the lock field goes.
+    /// Which witness the signatures go in: that of the first input of the
+    /// multisig's script group. Always 0 here: every input must be the
+    /// multisig's own cell (see `TryFrom`), so its group starts at input 0,
+    /// and reading refuses any other value. Kept in the file because older
+    /// wallets need it to read a request.
     script_group_index: usize,
     /// Whether this targets mainnet or testnet.
     is_mainnet: bool,
@@ -130,6 +140,18 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
                 MultisigConfig::new_multisig(given.required_first_n(), given.threshold(), signers)
             })
             .map_err(|e| format!("The request's multisig is invalid: {}", e))?;
+
+        // Every input is locked by the multisig (checked below), so its
+        // script group starts at input 0, and the lock reads its signatures
+        // from witness 0. Signatures put anywhere else would leave the lock
+        // unsigned, and the chain would refuse the transaction.
+        if repr.script_group_index != 0 {
+            return Err(format!(
+                "The request puts its signatures in witness {}, but this multisig reads them \
+                 from witness 0.",
+                repr.script_group_index
+            ));
+        }
 
         let unsigned_tx = ckb_types::packed::Transaction::from(repr.unsigned_tx).into_view();
         let input_cells: Vec<MockInput> =
@@ -584,7 +606,7 @@ impl SigningRequest {
             .collect();
 
         Self::try_from(ReprSigningRequest {
-            version: 1,
+            version: REQUEST_VERSION,
             unsigned_tx,
             input_cells: spent,
             signing_message: signing_message.to_string(),
@@ -616,7 +638,7 @@ impl SigningRequest {
         &self.multisig_config
     }
 
-    /// Witness index in the transaction where the lock field goes.
+    /// Which witness the signatures go in. Always 0: see the field.
     pub fn script_group_index(&self) -> usize {
         self.script_group_index
     }
@@ -634,93 +656,6 @@ impl SigningRequest {
     /// What the transaction does, decoded from the transaction itself.
     pub fn summary(&self) -> &MsigRequestSummary {
         &self.summary
-    }
-}
-
-/// A co-signer's response: every signature their wallet made for a request,
-/// one per key it holds in the multisig.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SigningResponse {
-    pub version: u8,
-    pub signed: Vec<MsigSignature>,
-    /// Echo of the signing message this was signed against, for cross-check.
-    pub signing_message: String,
-}
-
-impl SigningResponse {
-    /// Checks a co-signer's response against the request it answers and
-    /// against `collected`, the signatures gathered so far, before the caller
-    /// adds its signatures. The GUI and the CLI both use it. Each signature
-    /// is verified against its signer's key and the request's message, so a
-    /// bad one is refused here, by name, instead of by the chain after Submit.
-    pub fn validate(
-        &self,
-        request: &SigningRequest,
-        collected: &[MsigSignature],
-    ) -> Result<(), String> {
-        if self.version != request.version {
-            return Err(format!(
-                "Response version {} does not match the request's {}.",
-                self.version, request.version
-            ));
-        }
-        if self.signing_message != request.signing_message.to_string() {
-            return Err("Response signing message does not match.".to_string());
-        }
-
-        // A response carries one signature per key its wallet holds. Every
-        // one is checked before any is added.
-        if self.signed.is_empty() {
-            return Err("The response holds no signature.".to_string());
-        }
-        let n_signers = request.multisig_config.signers().len();
-        for (i, sig) in self.signed.iter().enumerate() {
-            if sig.signer_index >= n_signers {
-                return Err(format!(
-                    "Signer index {} is out of range: the multisig has {} signers.",
-                    sig.signer_index, n_signers
-                ));
-            }
-            if collected.iter().any(|s| s.signer_index == sig.signer_index) {
-                return Err(format!(
-                    "S{} already provided a signature.",
-                    sig.signer_index + 1
-                ));
-            }
-            if self.signed[..i]
-                .iter()
-                .any(|s| s.signer_index == sig.signer_index)
-            {
-                return Err(format!(
-                    "The response holds S{} twice.",
-                    sig.signer_index + 1
-                ));
-            }
-            // The signers are in index order, so its index is its place.
-            let signer = &request.multisig_config.signers()[sig.signer_index];
-            match crate::KeyVault::raw_verify(
-                signer.variant(),
-                signer.pubkey(),
-                request.signing_message.as_bytes(),
-                &sig.signature,
-            ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
-                        "S{}'s signature doesn't match its key.",
-                        sig.signer_index + 1
-                    ))
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "S{}'s signature is invalid: {}",
-                        sig.signer_index + 1,
-                        e
-                    ))
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -905,6 +840,17 @@ mod tests {
             json["unsigned_tx"] = serde_json::to_value(swapped).unwrap();
             let err = read(json).unwrap_err();
             assert!(err.contains("does not match its transaction"), "{err}");
+        }
+
+        /// A request that would put the signatures in any witness but the
+        /// first is refused: the lock reads them only from there, so the
+        /// chain would refuse the finished transaction.
+        #[test]
+        fn request_putting_signatures_outside_witness_0_is_refused() {
+            let mut json = request_json();
+            json["script_group_index"] = 1.into();
+            let err = read(json).unwrap_err();
+            assert!(err.contains("in witness 1"), "{err}");
         }
 
         /// The drain attack: one input from the multisig, one from the
@@ -1221,56 +1167,6 @@ mod tests {
                     label: "DAO deposit 199 CKB for".to_string(),
                     value: format!("{} (not this multisig)", address(&friend())),
                 }
-            );
-        }
-
-        /// A co-signer's signature is checked against their key and the
-        /// request's message when it arrives, so a bad one is refused there,
-        /// by name, and never reaches Submit.
-        #[test]
-        fn response_signatures_are_verified() {
-            use crate::types::SpxVariant;
-            use fips205::slh_dsa_sha2_128f;
-            use fips205::traits::{KeyGen, SerDes, Signer as _};
-
-            // S1 holds a real key; S2's is never used to sign.
-            let (public_key, private_key) =
-                slh_dsa_sha2_128f::KG::keygen_with_seeds(&[1; 16], &[2; 16], &[3; 16]);
-            let s1 = Signer::new(0, SpxVariant::Sha2128F, public_key.into_bytes().to_vec());
-            let s2 = Signer::new(1, SpxVariant::Sha2128F, vec![9; 32]);
-            let config =
-                MultisigConfig::new_multisig(0, 1, vec![s1.unwrap(), s2.unwrap()]).unwrap();
-            let request = spend(vec![cell(200, lock_of(&config))], &config).unwrap();
-            let signature = private_key
-                .try_sign(request.signing_message().as_bytes(), &[], true)
-                .unwrap()
-                .to_vec();
-            let response = |signer_index: usize, signature: Vec<u8>| SigningResponse {
-                version: request.version(),
-                signed: vec![MsigSignature {
-                    signer_index,
-                    signature,
-                }],
-                signing_message: request.signing_message().to_string(),
-            };
-
-            assert!(response(0, signature.clone())
-                .validate(&request, &[])
-                .is_ok());
-
-            let mut forged = signature.clone();
-            forged[0] ^= 1;
-            let err = response(0, forged).validate(&request, &[]).unwrap_err();
-            assert!(
-                err.contains("S1's signature doesn't match its key"),
-                "{err}"
-            );
-
-            // S1's signature labelled as S2's.
-            let err = response(1, signature).validate(&request, &[]).unwrap_err();
-            assert!(
-                err.contains("S2's signature doesn't match its key"),
-                "{err}"
             );
         }
     }

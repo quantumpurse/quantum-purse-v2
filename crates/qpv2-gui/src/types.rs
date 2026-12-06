@@ -27,20 +27,29 @@ pub(crate) type QrAdoptionUpdate = Result<Series, String>;
 pub(crate) type BalanceChartCache = ((usize, u64, u64), Series);
 
 /// Identifies which transaction flow owns a shared background operation,
-/// down to the specific DAO operation so mid-flight UI (e.g. the
-/// multisig co-signer panel) can say what is being signed.
+/// down to the specific DAO operation so mid-flight UI can say what is
+/// being signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransactionKind {
     Transfer,
     DaoDeposit,
     DaoPrepare,
     DaoWithdraw,
+    /// A multisig transaction file sent from the Multisig tab. It may come
+    /// from any signer, so it belongs to no form on the Transfer or DAO
+    /// screens, and sending it clears neither.
+    Multisig,
 }
 
 impl TransactionKind {
     /// True for any Nervos DAO operation.
     pub(crate) fn is_dao(self) -> bool {
-        !matches!(self, TransactionKind::Transfer)
+        matches!(
+            self,
+            TransactionKind::DaoDeposit
+                | TransactionKind::DaoPrepare
+                | TransactionKind::DaoWithdraw
+        )
     }
 
     /// Human-readable operation name for signing requests and logs.
@@ -50,6 +59,7 @@ impl TransactionKind {
             TransactionKind::DaoDeposit => "DAO DEPOSIT",
             TransactionKind::DaoPrepare => "DAO WITHDRAWAL REQUEST",
             TransactionKind::DaoWithdraw => "DAO WITHDRAW",
+            TransactionKind::Multisig => "MULTISIG TRANSACTION",
         }
     }
 }
@@ -380,15 +390,21 @@ pub(crate) type Fido2AccountCreate = Result<qpv2_core::types::AuthKey, String>;
 pub(crate) enum SignedTx {
     /// A single-sig transaction, ready to broadcast.
     SingleSig(ckb_types::core::TransactionView),
-    /// A multisig transaction carrying this wallet's signatures, waiting for
-    /// the co-signers'.
-    Multisig {
-        /// Boxed, as `TransactionStatus::AwaitingCoSigners` keeps it.
-        request: Box<qpv2_core::types::SigningRequest>,
-        /// This wallet's signatures, each at its key's position among the
-        /// signers.
-        signatures: Vec<qpv2_core::types::MsigSignature>,
-    },
+    /// A multisig transaction carrying this wallet's signatures, as the file
+    /// the other signers sign next.
+    Multisig(Box<qpv2_core::types::PartiallySignedTx>),
+}
+
+/// An extention of PartiallySignedTx with more states
+pub(crate) struct OpenMultisigTx {
+    pub(crate) tx: qpv2_core::types::PartiallySignedTx,
+    /// Storeing the path when user opens, just so later gui can overwrite
+    /// the same file in updating the signature.
+    pub(crate) path: Option<std::path::PathBuf>,
+    /// When the data in memory differs from the file on disk.
+    pub(crate) unsaved: bool,
+    /// Caching of pub fn can_sign(&self, wallet_id: u32) -> Result<bool, String>
+    pub(crate) can_sign: Result<bool, String>,
 }
 
 /// Result of signing a transaction with the security key in the background:
@@ -425,22 +441,6 @@ pub(crate) enum TransactionStatus {
     Building,
     /// Waiting for Touch ID to sign.
     AwaitingSignature,
-    /// Multisig: waiting for co-signer responses.
-    AwaitingCoSigners {
-        kind: TransactionKind,
-        // Boxed: `SigningRequest` is by far the largest field, and without
-        // the indirection it would bloat every `TransactionStatus` value
-        // (even `Idle`) to its size. See clippy::large_enum_variant.
-        request: Box<qpv2_core::types::SigningRequest>,
-        /// Signatures collected so far, each at its signer's position.
-        signatures: Vec<qpv2_core::types::MsigSignature>,
-        /// Clipboard/paste buffer for importing a co-signer response.
-        signing_response_json: String,
-        /// Step 01 done: the request has been copied. Recorded because a
-        /// clipboard write leaves no other trace — step 02 derives its
-        /// completion from `signatures`.
-        step1_done: bool,
-    },
     /// Sending the signed transaction.
     Sending,
     /// The send got no usable answer, so the node may or may not have the

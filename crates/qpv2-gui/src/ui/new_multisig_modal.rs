@@ -28,8 +28,8 @@ const ACTION_W: f32 = 22.0;
 const ACTION_GAP: f32 = 2.0;
 
 impl App {
-    pub(crate) fn show_multisig_modal(&mut self, ctx: &egui::Context) {
-        if !self.multisig_modal_open {
+    pub(crate) fn show_new_multisig_modal(&mut self, ctx: &egui::Context) {
+        if !self.new_multisig_modal_open {
             return;
         }
 
@@ -79,7 +79,7 @@ impl App {
                     .inner_margin(margin)
                     .show(ui, |ui| {
                         ui.set_width(MODAL_W);
-                        self.multisig_modal_contents(ui, list_cap)
+                        self.new_multisig_modal_contents(ui, list_cap)
                     })
                     .inner
             });
@@ -87,13 +87,13 @@ impl App {
         ctx.memory_mut(|m| m.data.insert_temp(rest_id, rest));
 
         if backdrop_clicked {
-            self.multisig_modal_open = false;
+            self.new_multisig_modal_open = false;
         }
     }
 
     /// Draws the dialog's contents, giving the signer list at most
     /// `list_cap` points of height. Returns the height the list took.
-    fn multisig_modal_contents(&mut self, ui: &mut egui::Ui, list_cap: f32) -> f32 {
+    fn new_multisig_modal_contents(&mut self, ui: &mut egui::Ui, list_cap: f32) -> f32 {
         let c_accent = self.colors.accent;
         let c_text = self.colors.text;
         let c_muted = self.colors.text_muted;
@@ -353,7 +353,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.multisig_modal_open = false;
+                    self.new_multisig_modal_open = false;
                     self.create_multisig_account();
                 }
                 ui.add_space(6.0);
@@ -361,7 +361,7 @@ impl App {
                     .add(ghost_button(&self.colors, "Cancel", egui::vec2(90.0, 30.0)))
                     .clicked()
                 {
-                    self.multisig_modal_open = false;
+                    self.new_multisig_modal_open = false;
                 }
             });
         });

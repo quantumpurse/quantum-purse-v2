@@ -298,7 +298,7 @@ impl App {
         self.fido2_new_account_rx = None;
         // And a pending security-key signature, co-signature or seed export.
         self.fido2_sign_rx = None;
-        self.fido2_cosign_rx = None;
+        self.fido2_sign_open_multisig_rx = None;
         self.fido2_export_rx = None;
         // Link status belongs to the wallet being left; a late probe result
         // would otherwise describe the old wallet's device.
@@ -322,9 +322,9 @@ impl App {
         self.dao_deposit_all = false;
         self.dao_deposit_from_account = 0;
         self.tx_status = TransactionStatus::Idle;
-        // A co-signer response belongs to the wallet that signed it.
-        self.cosign_request_json.clear();
-        self.cosign_response_json = None;
+        // An open multisig transaction belongs to the wallet it's open in.
+        // Its file, if saved, is kept as it is.
+        self.open_multisig_tx = None;
 
         self.dao_deposited_cells.clear();
         self.dao_prepared_cells.clear();

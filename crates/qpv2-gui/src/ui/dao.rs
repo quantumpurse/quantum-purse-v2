@@ -8,7 +8,9 @@ use super::utils::{
     ghost_button, panel_frame, pin_popup_above_modal, row_hover, section_header, truncate_middle,
     TREZOR_WAITING_TEXT,
 };
-use crate::types::{display_font, label_font, AppColors, DaoView, Status, TransactionStatus};
+use crate::types::{
+    display_font, label_font, AppColors, DaoView, Status, TransactionKind, TransactionStatus,
+};
 use crate::utils::{format_ckb, format_ckb_balance};
 use crate::App;
 
@@ -111,20 +113,11 @@ impl App {
                         );
                 });
 
-                // The in-flight transaction status, and — when a multisig
-                // DAO operation pauses for co-signatures — the same
-                // coordination panel the transfer screen uses. Without
-                // this the flow is alive but invisible from this tab.
-                // While the deposit dialog is open it reports its own
-                // progress, so the log would only repeat it behind it.
+                // The in-flight transaction status. While the deposit
+                // dialog is open it reports its own progress, so the log
+                // would only repeat it behind it.
                 if self.dao_view != DaoView::Deposit {
-                    self.draw_tx_status_log(ui, true);
-                }
-                if matches!(
-                    &self.tx_status,
-                    TransactionStatus::AwaitingCoSigners { kind, .. } if kind.is_dao()
-                ) {
-                    self.show_cosigner_panel(ui);
+                    self.draw_tx_status_log(ui, TransactionKind::is_dao);
                 }
 
                 ui.add_space(14.0);
@@ -215,13 +208,11 @@ impl App {
             return;
         }
 
-        // A multisig deposit pauses for co-signatures, and a send that got
-        // no answer is checked with a way to stop; both live on the DAO
-        // screen behind this modal, so close the modal to reveal them.
-        if matches!(
-            self.tx_status,
-            TransactionStatus::AwaitingCoSigners { .. } | TransactionStatus::Uncertain { .. }
-        ) {
+        // A send that got no answer is checked with a way to stop, which
+        // lives on the DAO screen behind this modal, so close the modal to
+        // reveal it. (A multisig deposit closes it too: it opens on the
+        // Multisig tab, as the file its signers pass around.)
+        if matches!(self.tx_status, TransactionStatus::Uncertain { .. }) {
             self.dao_view = DaoView::Overview;
             return;
         }

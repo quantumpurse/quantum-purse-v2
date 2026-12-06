@@ -539,7 +539,7 @@ pub struct LocalSigner {
     pub lock_args: String,
 }
 
-/// One signature in a [`super::SigningResponse`].
+/// One signer's signature, as a `PartiallySignedTx` holds it.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsigSignature {
     /// Index of the signer within the multisig config's signers array.

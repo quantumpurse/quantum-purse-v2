@@ -390,7 +390,7 @@ impl App {
         self.fido2_connect_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_cosign_rx.is_some()
+            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
     }
 

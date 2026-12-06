@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Shl, Shr};
 
+mod bip174;
 mod master_seed;
 mod multisig;
 mod signing;
 
 // The master seed stays inside this crate, so the apps can never hold one.
+pub use bip174::*;
 pub(crate) use master_seed::MasterSeed;
 pub use multisig::*;
 pub use signing::*;

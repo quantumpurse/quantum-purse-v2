@@ -118,8 +118,22 @@ impl KeyVault {
     /// multisig. Returns each such signer with the account's lock args, in
     /// index order: a wallet holding several of the keys gets one entry per
     /// key, to sign with each. The GUI and the CLI both use it to sign and to
-    /// co-sign.
+    /// co-sign. Refuses a wallet holding none of the keys.
     pub fn find_local_signers(
+        wallet_id: u32,
+        config: &MultisigConfig,
+    ) -> Result<Vec<LocalSigner>, String> {
+        let found = Self::local_signers(wallet_id, config)?;
+        if found.is_empty() {
+            return Err("No account in this wallet is a signer of this multisig.".to_string());
+        }
+        Ok(found)
+    }
+
+    /// The same as `find_local_signers`, but a wallet holding none of the
+    /// keys gives an empty list rather than an error: for asking whether
+    /// this wallet can sign, where "no" is an answer, not a failure.
+    pub fn local_signers(
         wallet_id: u32,
         config: &MultisigConfig,
     ) -> Result<Vec<LocalSigner>, String> {
@@ -140,9 +154,6 @@ impl KeyVault {
                     })
             })
             .collect();
-        if found.is_empty() {
-            return Err("No account in this wallet is a signer of this multisig.".to_string());
-        }
         Ok(found)
     }
 

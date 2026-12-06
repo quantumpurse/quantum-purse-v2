@@ -842,3 +842,362 @@ fn wallet_list_should_report_a_wallet_whose_data_cannot_be_read() {
         || shown.contains(&folder.display().to_string());
     assert!(reported, "wallet list showed:\n{shown}");
 }
+
+// ── Multisig transaction files ──────────────────────────────────────────
+
+/// A multisig of the first accounts of the wallets numbered `ids`, as S1,
+/// S2, … in that order, where the first `required` must always sign and
+/// `threshold` must sign in all.
+fn multisig_of(ids: &[u32], required: u8, threshold: u8) -> qpv2_core::types::MultisigConfig {
+    let signers = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            qpv2_core::types::Signer::new(i as u8, SpxVariant::Sha2128F, public_key_of(id)).unwrap()
+        })
+        .collect();
+    qpv2_core::types::MultisigConfig::new_multisig(required, threshold, signers).unwrap()
+}
+
+/// A transaction of the multisig `config`, on mainnet or testnet, sending 100
+/// CKB out of a 200 CKB cell it holds, with no signatures yet. Built by hand,
+/// as a sending command would build it from the node's cells.
+fn unsigned_multisig_tx(
+    config: &qpv2_core::types::MultisigConfig,
+    is_mainnet: bool,
+) -> qpv2_core::types::PartiallySignedTx {
+    use ckb_types::bytes::Bytes;
+    use ckb_types::core::TransactionBuilder;
+    use ckb_types::packed::{CellInput, CellOutput, OutPoint, WitnessArgs};
+    use ckb_types::prelude::*;
+
+    let spent = CellOutput::new_builder()
+        .capacity(200 * 100_000_000u64)
+        .lock(config.lock_script(is_mainnet))
+        .build();
+    let sent = CellOutput::new_builder()
+        .capacity(100 * 100_000_000u64)
+        .build();
+    let placeholder = WitnessArgs::new_builder()
+        .lock(Some(Bytes::from(vec![0u8; 16])).pack())
+        .build();
+    let tx = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new([1u8; 32].pack(), 0), 0))
+        .output(sent)
+        .output_data(Bytes::new().pack())
+        .witness(placeholder.as_bytes().pack())
+        .build();
+    let input_cells = vec![ckb_mock_tx_types::MockInput {
+        input: tx.inputs().get(0).unwrap(),
+        output: spent,
+        data: Bytes::new(),
+        header: None,
+    }];
+    let metadata = qpv2_core::types::SigningMetadata {
+        from_address: String::new(),
+        to_address: None,
+        amount_ckb: None,
+        tx_type: "Transfer".to_string(),
+    };
+    let request = qpv2_core::types::SigningRequest::new(
+        &tx,
+        &input_cells,
+        config,
+        0,
+        is_mainnet,
+        metadata,
+        &[],
+    )
+    .unwrap();
+    qpv2_core::types::PartiallySignedTx::new(request)
+}
+
+/// Writes `tx` to `file`, as one signer passes it to the next.
+fn write_multisig_tx(tx: &qpv2_core::types::PartiallySignedTx, file: &TestFile) {
+    fs::write(file.path(), serde_json::to_string_pretty(tx).unwrap()).unwrap();
+}
+
+/// The multisig transaction in `file`, read with every check a signer's
+/// wallet makes.
+fn read_multisig_tx(file: &TestFile) -> qpv2_core::types::PartiallySignedTx {
+    serde_json::from_str(&fs::read_to_string(file.path()).unwrap()).unwrap()
+}
+
+/// `file`'s JSON without its signatures: everything a signer reads and
+/// approves.
+fn without_signatures(file: &TestFile) -> serde_json::Value {
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(file.path()).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("signatures");
+    json
+}
+
+/// `multisig sign` should add this wallet's signatures to the file and
+/// change nothing else.
+///
+/// The file is what every signer reads, approves and passes on. A wallet that
+/// changed anything but its own signatures would hand the next signer another
+/// transaction than the one the earlier signers approved, or drop a signature
+/// someone already gave. Here S1 has signed already, and the wallet holding
+/// S2 signs next.
+#[test]
+fn multisig_sign_should_add_this_wallets_signatures_and_change_nothing_else() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let s3 = keychain_wallet("s3");
+    let config = multisig_of(&[s1, s2, s3], 0, 3);
+    let mut tx = unsigned_multisig_tx(&config, false);
+    let (s1_signature, _) = signature_by(s1, tx.request().signing_message().as_bytes());
+    tx.add_signature(qpv2_core::types::MsigSignature {
+        signer_index: 0,
+        signature: s1_signature.clone(),
+    })
+    .unwrap();
+    let file = TestFile::new("multisig-sign");
+    write_multisig_tx(&tx, &file);
+    let approved = without_signatures(&file);
+
+    qp(&["multisig", "sign", file.path(), "--wallet", "s2"], &[]).unwrap();
+
+    let signed = read_multisig_tx(&file);
+    assert_eq!(signed.signatures().len(), 2);
+    assert_eq!(signed.signatures()[0].signature, s1_signature);
+    assert!(signed.has_signed(1), "S2 has not signed");
+    assert!(!signed.has_signed(2), "S3 has signed");
+    assert_eq!(without_signatures(&file), approved);
+}
+
+/// `multisig sign` should refuse a file for the other network.
+///
+/// A signature moves the coins of the network the file names. A signer
+/// working on testnet, where coins have no value, must not be led to sign a
+/// mainnet transaction that spends real ones. Here the file is for mainnet
+/// and the command runs on testnet, its default.
+#[test]
+fn multisig_sign_should_refuse_a_file_for_the_other_network() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let config = multisig_of(&[s1, s2], 0, 2);
+    let file = TestFile::new("multisig-sign-network");
+    write_multisig_tx(&unsigned_multisig_tx(&config, true), &file);
+    let received = fs::read(file.path()).unwrap();
+
+    let signed = qp(&["multisig", "sign", file.path(), "--wallet", "s2"], &[]);
+
+    assert!(signed.is_err(), "a mainnet file was signed on testnet");
+    assert_eq!(fs::read(file.path()).unwrap(), received);
+}
+
+/// `tx` with the signature of the wallet numbered `id` added, as the signer
+/// at `signer_index`.
+fn signed_by(
+    tx: &qpv2_core::types::PartiallySignedTx,
+    signer_index: usize,
+    id: u32,
+) -> qpv2_core::types::PartiallySignedTx {
+    let (signature, _) = signature_by(id, tx.request().signing_message().as_bytes());
+    let mut signed = tx.clone();
+    signed
+        .add_signature(qpv2_core::types::MsigSignature {
+            signer_index,
+            signature,
+        })
+        .unwrap();
+    signed
+}
+
+/// `multisig merge` should combine copies signed by different wallets into
+/// one with all their signatures.
+///
+/// Signers who sign at the same time each sign their own copy, and someone
+/// gathers the copies. A merge that dropped one would send the transaction
+/// back to that signer, or leave it unsendable. Here each of three signers of
+/// a 3-of-3 has signed their own copy, and the copies are merged into the
+/// first; the other two are left as they were.
+#[test]
+fn multisig_merge_should_combine_copies_signed_by_different_wallets() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let s3 = keychain_wallet("s3");
+    let unsigned = unsigned_multisig_tx(&multisig_of(&[s1, s2, s3], 0, 3), false);
+    let copies = [
+        TestFile::new("multisig-merge-1"),
+        TestFile::new("multisig-merge-2"),
+        TestFile::new("multisig-merge-3"),
+    ];
+    for (i, (file, id)) in copies.iter().zip([s1, s2, s3]).enumerate() {
+        write_multisig_tx(&signed_by(&unsigned, i, id), file);
+    }
+    let approved = without_signatures(&copies[0]);
+    let others = [
+        fs::read(copies[1].path()).unwrap(),
+        fs::read(copies[2].path()).unwrap(),
+    ];
+
+    qp(
+        &[
+            "multisig",
+            "merge",
+            copies[0].path(),
+            copies[1].path(),
+            copies[2].path(),
+        ],
+        &[],
+    )
+    .unwrap();
+
+    let merged = read_multisig_tx(&copies[0]);
+    assert_eq!(merged.signatures().len(), 3);
+    assert!((0..3).all(|i| merged.has_signed(i)));
+    assert!(merged.is_complete());
+    assert_eq!(without_signatures(&copies[0]), approved);
+    assert_eq!(fs::read(copies[1].path()).unwrap(), others[0]);
+    assert_eq!(fs::read(copies[2].path()).unwrap(), others[1]);
+}
+
+/// `multisig submit` should refuse a file without enough signatures, before
+/// reaching the network.
+///
+/// A transaction short of signatures can't be sent, so the user should hear
+/// which signatures are missing, not a node's error after a round trip, and
+/// nothing should leave the machine. Here a 2-of-2 holds only S1's signature,
+/// and the node address given is one where nothing listens: a command that
+/// got as far as the network would fail on the connection instead.
+#[test]
+fn multisig_submit_should_refuse_a_file_without_enough_signatures() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let unsigned = unsigned_multisig_tx(&multisig_of(&[s1, s2], 0, 2), false);
+    let file = TestFile::new("multisig-submit-short");
+    write_multisig_tx(&signed_by(&unsigned, 0, s1), &file);
+
+    let submitted = qp(
+        &[
+            "multisig",
+            "submit",
+            file.path(),
+            "--rpc-url",
+            "http://127.0.0.1:1",
+        ],
+        &[],
+    );
+
+    let err = submitted.unwrap_err();
+    assert!(err.contains("signatures are needed"), "{err}");
+}
+
+/// Signing in turn and signing copies then merging should give files that
+/// submit the same transaction.
+///
+/// Signers choose either way, or a mix, by how they pass the file around. If
+/// the way changed what is sent, the same signers approving the same payment
+/// would send different payments depending on how they talked to each other.
+/// Signatures here are made with fresh randomness each time, so the two files
+/// hold different signature bytes; "the same transaction" is what the chain
+/// means by it: the same hash, which leaves the signatures out, and a witness
+/// the chain's lock accepts, read the way the lock reads it: each signer's
+/// signature beside that signer's own key, and checking out against it.
+#[test]
+fn signing_in_turn_or_in_parallel_should_submit_the_same_transaction() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let wallets = ["s1", "s2", "s3"];
+    let ids: Vec<u32> = wallets.iter().map(|name| keychain_wallet(name)).collect();
+    let unsigned = unsigned_multisig_tx(&multisig_of(&ids, 0, 3), false);
+
+    // In turn: one file, signed by each and passed on.
+    let in_turn = TestFile::new("multisig-in-turn");
+    write_multisig_tx(&unsigned, &in_turn);
+    for name in wallets {
+        qp(&["multisig", "sign", in_turn.path(), "--wallet", name], &[]).unwrap();
+    }
+
+    // In parallel: a copy each, then merged into the first.
+    let copies = [
+        TestFile::new("multisig-parallel-1"),
+        TestFile::new("multisig-parallel-2"),
+        TestFile::new("multisig-parallel-3"),
+    ];
+    for (file, name) in copies.iter().zip(wallets) {
+        write_multisig_tx(&unsigned, file);
+        qp(&["multisig", "sign", file.path(), "--wallet", name], &[]).unwrap();
+    }
+    let merge = [
+        "multisig",
+        "merge",
+        copies[0].path(),
+        copies[1].path(),
+        copies[2].path(),
+    ];
+    qp(&merge, &[]).unwrap();
+
+    let sent_in_turn = read_multisig_tx(&in_turn).finish().unwrap();
+    let sent_in_parallel = read_multisig_tx(&copies[0]).finish().unwrap();
+    assert_eq!(sent_in_turn.hash(), sent_in_parallel.hash());
+    // Every signer here uses the same parameter set, so every signature is
+    // as long as any one of them.
+    let signature_len = read_multisig_tx(&in_turn).signatures()[0].signature.len();
+    for sent in [&sent_in_turn, &sent_in_parallel] {
+        assert_eq!(
+            verified_signers_in_witness_order(sent, &unsigned, signature_len),
+            [0, 1, 2]
+        );
+    }
+}
+
+/// The signers whose signatures `sent`'s witness holds, read the way the
+/// chain's lock reads them: the multisig's header, then each signer in turn,
+/// with its flag, its key, and its signature when the flag's lowest bit says
+/// it has one, `signature_len` bytes long. Each signature must check out
+/// against the key beside it and `unsigned`'s message, and each key must be
+/// that signer's own.
+fn verified_signers_in_witness_order(
+    sent: &ckb_types::core::TransactionView,
+    unsigned: &qpv2_core::types::PartiallySignedTx,
+    signature_len: usize,
+) -> Vec<usize> {
+    use ckb_types::packed::WitnessArgs;
+    use ckb_types::prelude::*;
+
+    let config = unsigned.request().multisig_config();
+    let message = unsigned.request().signing_message().as_bytes();
+    let witness = sent.witnesses().get(0).unwrap().raw_data();
+    let lock = WitnessArgs::from_slice(&witness)
+        .unwrap()
+        .lock()
+        .to_opt()
+        .unwrap()
+        .raw_data();
+    assert_eq!(&lock[..4], config.header_bytes().as_slice());
+
+    let mut at = 4;
+    let mut signed = Vec::new();
+    for (i, signer) in config.signers().iter().enumerate() {
+        let flag = lock[at];
+        at += 1;
+        let key = &lock[at..at + signer.pubkey().len()];
+        assert_eq!(key, signer.pubkey(), "S{}'s place holds another key", i + 1);
+        at += key.len();
+        if flag & 1 == 1 {
+            let signature = &lock[at..at + signature_len];
+            at += signature.len();
+            let verified = KeyVault::raw_verify(signer.variant(), key, message, signature);
+            assert!(
+                verified.unwrap(),
+                "S{}'s signature doesn't check out",
+                i + 1
+            );
+            signed.push(i);
+        }
+    }
+    assert_eq!(at, lock.len(), "the lock holds more than its signers");
+    signed
+}

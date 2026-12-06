@@ -72,26 +72,27 @@ struct VariantArg {
     variant: SpxVariant,
 }
 
-/// The file a signing request goes to when no `--output` names one. The
+/// The file a multisig transaction goes to when no `--output` names one. The
 /// help text of `--output` below repeats the name, as a help text can't
 /// read a constant: change both together.
-const DEFAULT_REQUEST_FILE: &str = "signing_request.json";
+const DEFAULT_REQUEST_FILE: &str = "multisig_tx.json";
 
 /// The `--output` and `--force` arguments of the commands that send. They
 /// apply to a multisig account only: its transaction can't be sent by one
-/// signer, so it is written to a signing request file for all of them.
+/// signer, so it is written to a multisig transaction file that the signers
+/// pass around and sign.
 #[derive(clap::Args)]
 struct RequestFileArg {
-    /// File for the signing request a multisig account gets [default: signing_request.json]
+    /// File for the transaction of a multisig account [default: multisig_tx.json]
     #[arg(short, long)]
     output: Option<String>,
-    /// Replace the signing request file if it already exists
+    /// Replace the multisig transaction file if it already exists
     #[arg(long)]
     force: bool,
 }
 
 impl RequestFileArg {
-    /// The file `account`'s signing request goes to, or `None` for a
+    /// The file `account`'s multisig transaction goes to, or `None` for a
     /// single-sig account, whose transaction is sent instead.
     ///
     /// Checked before any work is done: a single-sig account refuses the
@@ -104,7 +105,7 @@ impl RequestFileArg {
         if account.config.is_single_sig() {
             if self.output.is_some() || self.force {
                 return Err(
-                    "--output and --force apply only to a multisig account, whose transaction is written to a signing request file. This account is single-sig, so its transaction is sent."
+                    "--output and --force apply only to a multisig account, whose transaction is written to a multisig transaction file. This account is single-sig, so its transaction is sent."
                         .to_string(),
                 );
             }
@@ -116,9 +117,8 @@ impl RequestFileArg {
     }
 }
 
-/// Refuses to write `path` when it exists, unless `force` is set. A signing
-/// request that signers already hold, or a response a signer already made,
-/// is work to redo once replaced.
+/// Refuses to write `path` when it exists, unless `force` is set. A multisig
+/// transaction file that signers already hold is work to redo once replaced.
 fn refuse_overwrite(path: &str, force: bool) -> Result<(), String> {
     if !force && std::path::Path::new(path).exists() {
         return Err(format!(
@@ -181,8 +181,9 @@ enum Commands {
     },
     /// Send CKB from an account
     ///
-    /// A single-sig account signs and sends. A multisig account gets a
-    /// signing request file for its signers instead: see `qp multisig`.
+    /// A single-sig account signs and sends. A multisig account gets an
+    /// unsigned multisig transaction file for its signers instead: see
+    /// `qp multisig`.
     Transfer {
         #[command(flatten)]
         wallet: WalletArg,
@@ -204,8 +205,9 @@ enum Commands {
     },
     /// NervosDAO operations (list/deposit/prepare/withdraw)
     ///
-    /// A single-sig account signs and sends. A multisig account gets a
-    /// signing request file for its signers instead: see `qp multisig`.
+    /// A single-sig account signs and sends. A multisig account gets an
+    /// unsigned multisig transaction file for its signers instead: see
+    /// `qp multisig`.
     Dao {
         #[command(flatten)]
         wallet: WalletArg,
@@ -214,11 +216,13 @@ enum Commands {
         #[command(subcommand)]
         command: DaoCommands,
     },
-    /// Co-sign and send a multisig account's transactions (sign/submit)
+    /// Sign and send a multisig account's transactions (show/sign/merge/submit)
     ///
-    /// `transfer` and the `dao` commands write a signing request file for a
-    /// multisig account. Each signer runs `sign` on it, and `submit` sends
-    /// the transaction once enough of them have.
+    /// `transfer` and the `dao` commands write a multisig transaction file
+    /// for a multisig account. Signers add their signatures to it with
+    /// `sign`, either passing one file from signer to signer, or each signing
+    /// their own copy and combining the copies with `merge`. Once it has
+    /// enough signatures, anyone holding it sends it with `submit`.
     #[command(visible_alias = "msig")]
     Multisig {
         #[command(flatten)]
@@ -432,28 +436,31 @@ enum DaoCommands {
 
 #[derive(Subcommand)]
 enum MsigCommands {
-    /// Co-sign a signing request file with this wallet's keys
+    /// Show what a multisig transaction does and who has signed it
+    Show {
+        /// The multisig transaction file
+        file: String,
+    },
+    /// Sign a multisig transaction with this wallet's keys, in the file
+    /// itself, then pass the file on
     Sign {
         #[command(flatten)]
         wallet: WalletArg,
-        /// The signing request file
-        request: String,
-        /// Output file for the signing response JSON. A wallet holding several
-        /// of the request's keys signs with each; all the signatures go in
-        /// this one file
-        #[arg(short, long, default_value = "signing_response.json")]
-        output: String,
-        /// Replace the signing response file if it already exists
-        #[arg(long)]
-        force: bool,
+        /// The multisig transaction file
+        file: String,
     },
-    /// Assemble co-signer responses and submit the signed transaction
+    /// Add the signatures of other copies of the same transaction to a file
+    Merge {
+        /// The file the signatures are added to
+        file: String,
+        /// The other copies, which are left as they are
+        #[arg(required = true)]
+        others: Vec<String>,
+    },
+    /// Send a multisig transaction that has enough signatures
     Submit {
-        /// The signing request file
-        request: String,
-        /// Path to one signing response JSON file. Repeat the flag for each response
-        #[arg(long)]
-        response: Vec<String>,
+        /// The multisig transaction file
+        file: String,
     },
 }
 
@@ -984,7 +991,7 @@ fn submit_transaction(
 }
 
 /// What every sending command needs: the wallet and account, the fee, the
-/// chain, and where a multisig account's signing request goes. Grouping
+/// chain, and where a multisig account's transaction file goes. Grouping
 /// them keeps each handler's own parameter list short.
 struct SendCtx<'a> {
     wallet_id: u32,
@@ -996,8 +1003,9 @@ struct SendCtx<'a> {
 }
 
 /// The multisig half of a sending command. One signer can't send a multisig
-/// account's transaction, so the built transaction is written to a signing
-/// request file for all of them, with what to do next. Nothing is sent.
+/// account's transaction, so the built transaction is written, unsigned, to
+/// a multisig transaction file for the signers, with what to do next.
+/// Nothing is sent.
 fn write_signing_request(
     qp_client: &ckb_node::QpClient,
     unsigned_tx: &ckb_types::core::TransactionView,
@@ -1031,22 +1039,206 @@ fn write_signing_request(
     )
     .map_err(|e| format!("Failed to build signing request: {}", e))?;
 
-    let json = serde_json::to_string_pretty(&request)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(path, &json).map_err(|e| format!("Failed to write {}: {}", path, e))?;
+    let message = request.signing_message().to_string();
+    save_multisig_tx(path, &qpv2_core::types::PartiallySignedTx::new(request))?;
 
     eprintln!(
         "This is a {}-of-{} multisig account, so nothing was sent.",
         account.config.threshold(),
         account.config.signers().len()
     );
-    eprintln!("Message: {}", request.signing_message());
+    eprintln!("Message: {}", message);
     eprintln!(
-        "Next: each signer runs `qp multisig sign {}`, then `qp multisig submit {} --response <file>...`",
+        "Next: each signer runs `qp multisig sign {}` and passes the file on, or signs a copy \
+         for `qp multisig merge`. Once it has enough signatures: `qp multisig submit {}`.",
         path, path
     );
-    print_result("Signing request written to", path);
+    print_result("Multisig transaction written to", path);
     Ok(())
+}
+
+/// Writes `tx` to `path` whole or not at all. It goes to a new file beside
+/// `path` first, renamed over it once complete: the file holds signatures
+/// other people gave, so a crash or a full disk midway must not leave it
+/// half-written. That new file must not exist yet, so nothing else is ever
+/// overwritten.
+fn save_multisig_tx(path: &str, tx: &qpv2_core::types::PartiallySignedTx) -> Result<(), String> {
+    use std::io::Write;
+
+    let json = serde_json::to_string_pretty(tx)
+        .map_err(|e| format!("Failed to write the transaction as JSON: {}.", e))?;
+    let tmp = format!("{path}.tmp");
+    let mut file = create_temp_file(path, &tmp)?;
+    let written = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    // Closed before the rename, which Windows refuses for an open file.
+    drop(file);
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}.", path, e));
+    }
+    Ok(())
+}
+
+/// Creates `tmp`, the file `path` is saved through. It must not exist yet.
+fn create_temp_file(path: &str, tmp: &str) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "Failed to write {}: {} already exists. Unless another command is saving {} \
+                     right now, it was left by a save that was interrupted, and can be deleted.",
+                    path, tmp, path
+                )
+            } else {
+                format!("Failed to write {}: could not create {}: {}.", path, tmp, e)
+            }
+        })
+}
+
+/// Checks that `path` can be saved, before work that would be lost if it
+/// couldn't, such as the signer unlocking their wallet to sign. It makes the
+/// file `path` is saved through, then removes it.
+fn ensure_savable(path: &str) -> Result<(), String> {
+    // The same name `save_multisig_tx` saves through.
+    let tmp = format!("{path}.tmp");
+    drop(create_temp_file(path, &tmp)?);
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Takes into `tx` the signatures the file at `path` gained since `tx` was
+/// read from it, so saving `tx` over it never drops one. In a shared folder,
+/// another signer can sign the same file while this one waits on an unlock.
+/// Refuses when the file now holds another transaction, leaving it as it is.
+fn refresh_signatures_from_file(
+    path: &str,
+    tx: &mut qpv2_core::types::PartiallySignedTx,
+) -> Result<(), String> {
+    let on_disk = read_multisig_tx(path)?;
+    tx.merge(&on_disk)
+        .map(|_| ())
+        .map_err(|e| format!("{} changed meanwhile, and wasn't overwritten: {}", path, e))
+}
+
+/// The multisig transaction in the file at `path`, with every check reading
+/// one makes: the transaction against its message, and every signature
+/// against its signer's key.
+fn read_multisig_tx(path: &str) -> Result<qpv2_core::types::PartiallySignedTx, String> {
+    let json = fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}.", path, e))?;
+    serde_json::from_str(&json).map_err(|e| format!("{} refused: {}", path, e))
+}
+
+/// Refuses `tx` unless it is for `network`: a signature or a send moves the
+/// coins of the network the file names, which must be the one the user means.
+fn check_multisig_network(
+    tx: &qpv2_core::types::PartiallySignedTx,
+    network: &str,
+) -> Result<(), String> {
+    let wanted = match network {
+        "mainnet" => true,
+        "testnet" => false,
+        _ => {
+            return Err(format!(
+                "Invalid network '{}'. Use 'mainnet' or 'testnet'.",
+                network
+            ))
+        }
+    };
+    if tx.request().is_mainnet() != wanted {
+        return Err(format!(
+            "This transaction is for {}, but --network is {}.",
+            network_name(tx.request().is_mainnet()),
+            network
+        ));
+    }
+    Ok(())
+}
+
+fn network_name(is_mainnet: bool) -> &'static str {
+    if is_mainnet {
+        "mainnet"
+    } else {
+        "testnet"
+    }
+}
+
+/// Prints who has signed `tx`, and what it still needs or what to do next.
+fn print_signing_status(tx: &qpv2_core::types::PartiallySignedTx, path: &str) {
+    let config = tx.request().multisig_config();
+    let signers = config.signers().len();
+    let required = usize::from(config.required_first_n());
+    let threshold = usize::from(config.threshold());
+
+    let label = |i: usize| format!("S{}", i + 1);
+    let signed: Vec<String> = (0..signers)
+        .filter(|&i| tx.has_signed(i))
+        .map(label)
+        .collect();
+    eprintln!(
+        "Signed: {} of {} needed{}.",
+        signed.len(),
+        threshold,
+        if signed.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", signed.join(", "))
+        }
+    );
+
+    if tx.is_complete() {
+        eprintln!("Complete. Next: `qp multisig submit {}`.", path);
+        return;
+    }
+    let mut missing: Vec<String> = (0..required)
+        .filter(|&i| !tx.has_signed(i))
+        .map(label)
+        .collect();
+    let others_signed = (required..signers).filter(|&i| tx.has_signed(i)).count();
+    let others_missing = threshold
+        .saturating_sub(required)
+        .saturating_sub(others_signed);
+    if others_missing > 0 {
+        // Only those who haven't signed: someone who has can't help again.
+        let not_yet_signed: Vec<String> = (required..signers)
+            .filter(|&i| !tx.has_signed(i))
+            .map(label)
+            .collect();
+        missing.push(format!(
+            "{} more of {}",
+            others_missing,
+            not_yet_signed.join(", ")
+        ));
+    }
+    eprintln!("Still needed: {}.", missing.join(", and "));
+}
+
+/// Prints what `tx` does, as decoded from the transaction itself, and its
+/// signing rules.
+fn print_multisig_summary(tx: &qpv2_core::types::PartiallySignedTx) {
+    let request = tx.request();
+    let config = request.multisig_config();
+    eprintln!("Network: {}", network_name(request.is_mainnet()));
+    // Built from the transaction itself rather than taken from the
+    // requester's description.
+    for line in request.summary().lines() {
+        eprintln!("{}: {}", line.label, line.value);
+    }
+    eprintln!(
+        "Threshold: {}-of-{}",
+        config.threshold(),
+        config.signers().len()
+    );
+    if config.required_first_n() > 0 {
+        let required: Vec<String> = (1..=usize::from(config.required_first_n()))
+            .map(|i| format!("S{}", i))
+            .collect();
+        eprintln!("Must always sign: {}", required.join(", "));
+    }
 }
 
 fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
@@ -1408,143 +1600,80 @@ fn add_new_trezor_account(
     Ok(account)
 }
 
-fn handle_msig_sign(
-    wallet_id: u32,
-    request_path: &str,
-    output: &str,
-    network: &str,
-) -> Result<(), String> {
-    let is_mainnet = match network {
-        "mainnet" => true,
-        "testnet" => false,
-        _ => {
-            return Err(format!(
-                "Invalid network '{}'. Use 'mainnet' or 'testnet'.",
-                network
-            ))
-        }
-    };
-
-    let json = fs::read_to_string(request_path)
-        .map_err(|e| format!("Failed to read request file: {}", e))?;
-    let request: qpv2_core::types::SigningRequest =
-        serde_json::from_str(&json).map_err(|e| format!("Signing request refused: {}", e))?;
-
-    // The co-signer must know which network's coins the signature moves.
-    if request.is_mainnet() != is_mainnet {
-        return Err(format!(
-            "Signing request refused: it is for {}, but --network is {}.",
-            if request.is_mainnet() {
-                "mainnet"
-            } else {
-                "testnet"
-            },
-            network
-        ));
-    }
-
-    // What the transaction does, built from the transaction itself rather
-    // than taken from the requester's description.
-    for line in request.summary().lines() {
-        eprintln!("{}: {}", line.label, line.value);
-    }
-    eprintln!(
-        "Threshold: {}-of-{}",
-        request.multisig_config().threshold(),
-        request.multisig_config().signers().len()
-    );
-
-    let variant = KeyVault::get_spx_variant(wallet_id)?;
-    let local_signers = KeyVault::find_local_signers(wallet_id, request.multisig_config())?;
-
-    let message_bytes = request.signing_message().as_bytes().to_vec();
-    let vault = KeyVault::new(variant, wallet_id);
-
-    // One unlock per key this wallet holds in the request, so every
-    // signature is approved on its own; all of them go in one response.
-    let total = local_signers.len();
-    let mut signed = Vec::with_capacity(total);
-    for (i, local_signer) in local_signers.into_iter().enumerate() {
-        let signer_index = usize::from(local_signer.signer.index());
-        let key = if total == 1 {
-            String::new()
-        } else {
-            format!(" (key {} of {})", i + 1, total)
-        };
-        eprintln!("Matched local account as S{}{}.", signer_index + 1, key);
-
-        let auth = resolve_auth_key(wallet_id, &format!("co-sign a multisig transaction{}", key))?;
-        let (signature, _pubkey) =
-            vault.raw_sign(auth, None, local_signer.lock_args, message_bytes.clone())?;
-        signed.push(qpv2_core::types::MsigSignature {
-            signer_index,
-            signature,
-        });
-    }
-
-    let response = qpv2_core::types::SigningResponse {
-        version: request.version(),
-        signed,
-        signing_message: request.signing_message().to_string(),
-    };
-
-    let response_json = serde_json::to_string_pretty(&response)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &response_json).map_err(|e| format!("Failed to write {}: {}", output, e))?;
-
-    eprintln!("Signing response written to: {}", output);
+/// `multisig show`: what the transaction does and who has signed it. Reads
+/// the file only.
+fn handle_msig_show(path: &str) -> Result<(), String> {
+    let tx = read_multisig_tx(path)?;
+    print_multisig_summary(&tx);
+    print_signing_status(&tx, path);
     Ok(())
 }
 
-fn handle_msig_submit(
-    request_path: &str,
-    response_paths: &[String],
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
-    let req_json = fs::read_to_string(request_path)
-        .map_err(|e| format!("Failed to read request file: {}", e))?;
-    let request: qpv2_core::types::SigningRequest = serde_json::from_str(&req_json)
-        .map_err(|e| format!("Invalid signing request JSON: {}", e))?;
+/// `multisig sign`: signs with this wallet's keys that the transaction still
+/// needs, and saves the file in place, for the signer to pass on.
+fn handle_msig_sign(wallet_id: u32, path: &str, network: &str) -> Result<(), String> {
+    let mut tx = read_multisig_tx(path)?;
+    // The signer must know which network's coins the signature moves.
+    check_multisig_network(&tx, network)?;
+    print_multisig_summary(&tx);
 
-    if (network == "mainnet") != request.is_mainnet() {
-        return Err("Network mismatch: request was built for a different network.".to_string());
+    let before: Vec<usize> = (0..tx.request().multisig_config().signers().len())
+        .filter(|&i| tx.has_signed(i))
+        .collect();
+    // Before the unlock, so a signer isn't asked to sign for a file that
+    // then can't be saved.
+    ensure_savable(path)?;
+    let variant = KeyVault::get_spx_variant(wallet_id)?;
+    let vault = KeyVault::new(variant, wallet_id);
+    tx.sign(&vault, None, |purpose| resolve_auth_key(wallet_id, purpose))?;
+    refresh_signatures_from_file(path, &mut tx)?;
+    save_multisig_tx(path, &tx)?;
+
+    let added: Vec<String> = (0..tx.request().multisig_config().signers().len())
+        .filter(|&i| tx.has_signed(i) && !before.contains(&i))
+        .map(|i| format!("S{}", i + 1))
+        .collect();
+    eprintln!("Signed as {}.", added.join(", "));
+    print_signing_status(&tx, path);
+    print_result("Multisig transaction saved to", path);
+    Ok(())
+}
+
+/// `multisig merge`: adds the signatures of `others`, copies of the same
+/// transaction, to the file at `path`. The file is written only once every
+/// copy has merged, so a copy that's refused leaves it as it was; the copies
+/// themselves are never written.
+fn handle_msig_merge(path: &str, others: &[String]) -> Result<(), String> {
+    let mut tx = read_multisig_tx(path)?;
+    let mut taken = Vec::with_capacity(others.len());
+    for other in others {
+        let copy = read_multisig_tx(other)?;
+        let added = tx
+            .merge(&copy)
+            .map_err(|e| format!("{} not merged: {}", other, e))?;
+        taken.push((other, added));
     }
-
-    let mut signatures: Vec<qpv2_core::types::MsigSignature> = Vec::new();
-
-    for path in response_paths {
-        let resp_json = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read response file '{}': {}", path, e))?;
-        let response: qpv2_core::types::SigningResponse = serde_json::from_str(&resp_json)
-            .map_err(|e| format!("Invalid signing response JSON in '{}': {}", path, e))?;
-
-        response
-            .validate(&request, &signatures)
-            .map_err(|e| format!("Response from '{}' refused: {}", path, e))?;
-
-        // A response carries one signature per key its wallet holds.
-        signatures.extend(response.signed);
+    refresh_signatures_from_file(path, &mut tx)?;
+    save_multisig_tx(path, &tx)?;
+    // Only once saved: before that, nothing was taken.
+    for (other, added) in taken {
+        eprintln!("Took {} signature(s) from {}.", added, other);
     }
+    print_signing_status(&tx, path);
+    print_result("Multisig transaction saved to", path);
+    Ok(())
+}
 
-    // The core picks the M the witness uses, required signers first.
-    eprintln!(
-        "Assembling witness from {} collected signatures...",
-        signatures.len()
-    );
-    let witness_lock = request
-        .multisig_config()
-        .assemble_multisig_witness(&signatures)
-        .map_err(|e| format!("Failed to assemble witness: {}", e))?;
-
-    let unsigned_tx = request.unsigned_tx().clone();
-
-    let signed_tx =
-        ckb_node::tx_builder::fill_witness(unsigned_tx, request.script_group_index(), witness_lock)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?;
+/// `multisig submit`: builds the signed transaction and sends it. A file
+/// without enough signatures is refused before anything leaves the machine.
+fn handle_msig_submit(path: &str, network: &str, rpc_url: &Option<String>) -> Result<(), String> {
+    let tx = read_multisig_tx(path)?;
+    check_multisig_network(&tx, network)?;
+    let signed_tx = tx
+        .finish()
+        .map_err(|e| format!("Can't submit yet: {}", e))?;
 
     let qp_client = make_qp_client(network, rpc_url)?;
-
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
@@ -1559,7 +1688,7 @@ fn handle_msig_submit(
 /// can be written before or after a sub-command, and across those two places
 /// clap takes the later one silently. A command that names two networks or
 /// two wallets should stop, not pick one. Arguments meant to be repeated,
-/// such as `--signer` and `--response`, are not checked.
+/// such as `--signer`, are not checked.
 fn refuse_repeated_arguments(args: &[String]) -> Result<(), clap::Error> {
     use clap::CommandFactory;
     for name in ["--wallet", "--network", "--rpc-url"] {
@@ -2164,23 +2293,15 @@ fn run_command(cli: Cli) -> Result<(), String> {
             network: NetworkArg { network, rpc_url },
             command,
         } => match command {
-            MsigCommands::Sign {
-                wallet,
-                request,
-                output,
-                force,
-            } => {
+            // Showing, merging and submitting use no wallet, so they take
+            // none: anyone holding the file can do them.
+            MsigCommands::Show { file } => handle_msig_show(&file)?,
+            MsigCommands::Sign { wallet, file } => {
                 let (wallet_id, _) = find_wallet(&wallet.name)?;
-                // Before the unlock, so a signer isn't asked to sign for a
-                // response that then can't be written.
-                refuse_overwrite(&output, force)?;
-                handle_msig_sign(wallet_id, &request, &output, &network)?;
+                handle_msig_sign(wallet_id, &file, &network)?;
             }
-            // Submitting only combines the signers' responses and sends:
-            // it uses no wallet, so it takes none.
-            MsigCommands::Submit { request, response } => {
-                handle_msig_submit(&request, &response, &network, &rpc_url)?;
-            }
+            MsigCommands::Merge { file, others } => handle_msig_merge(&file, &others)?,
+            MsigCommands::Submit { file } => handle_msig_submit(&file, &network, &rpc_url)?,
         },
     }
 

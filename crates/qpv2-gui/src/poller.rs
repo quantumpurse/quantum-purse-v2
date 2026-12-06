@@ -25,6 +25,19 @@ impl App {
         match rx.try_recv() {
             Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args))) => {
                 self.transaction_build_rx = None;
+                // Stops a new multisig transaction from silently replacing one that's open and unsaved
+                let is_multisig = self
+                    .accounts
+                    .iter()
+                    .any(|a| a.lock_args == lock_args && !a.config.is_single_sig());
+                if is_multisig && self.has_unsaved_multisig_tx() {
+                    self.tx_status = TransactionStatus::Error(
+                        "The multisig transaction open on the Multisig tab isn't saved. \
+                         Save it or discard it, then try again."
+                            .to_string(),
+                    );
+                    return;
+                }
                 self.tx_status = TransactionStatus::AwaitingSignature;
 
                 match &self.auth_method {
@@ -97,6 +110,8 @@ impl App {
                         self.dao_deposit_amount.clear();
                         self.dao_deposit_all = false;
                     }
+                    // Sent: the file has done its job. If saved, it's kept.
+                    TransactionKind::Multisig => self.open_multisig_tx = None,
                 }
             }
             Ok((_, SubmissionResult::Failed(e))) => {
@@ -782,27 +797,27 @@ impl App {
         }
     }
 
-    /// Pick up the co-signer response produced by `co_sign_with_fido2` and
-    /// show it.
-    pub(crate) fn poll_fido2_cosign(&mut self) {
-        let rx = match &self.fido2_cosign_rx {
+    /// Pick up the open multisig transaction signed by `handler_sign_open_multisig_tx`
+    /// on the security key, and keep it.
+    pub(crate) fn poll_fido2_sign_open_multisig(&mut self) {
+        let rx = match &self.fido2_sign_open_multisig_rx {
             Some(rx) => rx,
             None => return,
         };
 
         match rx.try_recv() {
-            Ok(Ok(response)) => {
-                self.fido2_cosign_rx = None;
-                self.show_cosign_response(response);
+            Ok(Ok(tx)) => {
+                self.fido2_sign_open_multisig_rx = None;
+                self.finish_signing_open_multisig_tx(tx);
             }
             Ok(Err(e)) => {
-                self.fido2_cosign_rx = None;
+                self.fido2_sign_open_multisig_rx = None;
                 tracing::error!("{}", e);
                 self.status = Status::Error(e);
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.fido2_cosign_rx = None;
+                self.fido2_sign_open_multisig_rx = None;
                 let msg = "FIDO2 co-signing thread terminated unexpectedly.".to_string();
                 tracing::error!("{}", msg);
                 self.status = Status::Error(msg);

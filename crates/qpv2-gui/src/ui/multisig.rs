@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use super::accounts::{header_cell, table_rule};
-use super::multisig_modal::NEW_SIGNER_VARIANT;
+use super::new_multisig_modal::NEW_SIGNER_VARIANT;
 use super::utils::truncate_middle;
 use super::utils::{
     accent_button, address_qr_thumb, badge, ckb_split, panel_frame, row_hover, section_header,
@@ -148,7 +148,7 @@ impl App {
                                 (String::new(), NEW_SIGNER_VARIANT),
                                 (String::new(), NEW_SIGNER_VARIANT),
                             ];
-                            self.multisig_modal_open = true;
+                            self.new_multisig_modal_open = true;
                         }
                     });
                     ui.add_space(10.0);
@@ -166,8 +166,9 @@ impl App {
                     }
                 });
 
-                // Co-signer signing flow: paste / verify / sign panels.
-                self.show_sign_request_ui(ui, &mut sec);
+                // The multisig transaction file the signers pass around:
+                // open, sign, merge, save, send.
+                self.show_multisig_tx_review(ui, &mut sec);
 
                 ui.add_space(20.0);
             });

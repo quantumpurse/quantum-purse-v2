@@ -33,3 +33,6 @@ qpv2-core = { path = "../qpv2-core", features = ["test-store"] }
 # The tests get the mock keychain, and can't reach the system's: with this
 # feature on, a keychain call without a mock panics.
 keychain = { path = "../keychain", features = ["test-keychain"] }
+# The multisig tests build a transaction file without a node, giving the
+# cells it spends by hand. Same version as the core's.
+ckb-mock-tx-types = "1.0.0"

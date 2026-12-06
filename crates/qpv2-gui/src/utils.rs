@@ -93,6 +93,62 @@ pub(crate) fn format_ckb_balance(shannons: u64) -> String {
     }
 }
 
+/// A file the user should keep, such as a signed transaction, held until
+/// they choose where it goes. The app never picks the location itself.
+pub(crate) struct UnsavedFile {
+    /// Suggested file name for the Save dialog.
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Asks the user where to save `file` with the system's Save dialog, then
+/// writes it there. `Ok(None)` means the user cancelled. Blocks while the
+/// dialog is open, so call it from the UI thread on a user action.
+pub(crate) fn save_with_dialog(file: &UnsavedFile) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file() else {
+        return Ok(None);
+    };
+    write_file(&path, &file.bytes)?;
+    Ok(Some(path))
+}
+
+/// Writes `bytes` to `path` whole or not at all. They go to a new file beside
+/// it first, which is renamed over `path` once complete, so a failed write
+/// never leaves a half-written file at `path`, nor spoils a file the user
+/// chose to replace. That new file must not exist yet, so nothing else is
+/// ever overwritten.
+pub(crate) fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file name.", path.display()))?
+        .to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            format!(
+                "Failed to write {}: could not create {}: {}.",
+                path.display(),
+                tmp.display(),
+                e
+            )
+        })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Closed before the rename, which Windows refuses for an open file.
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}.", path.display(), e));
+    }
+    Ok(())
+}
+
 /// Current Unix time in whole seconds (0 if the clock is pre-epoch).
 pub(crate) fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -117,5 +173,73 @@ pub(crate) fn format_relative_time(timestamp_secs: u64) -> String {
         format!("{}h ago", diff / 3600)
     } else {
         format!("{}d ago", diff / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new, empty folder under the system's temporary folder, so a test
+    /// never writes near the user's files.
+    fn scratch_dir(test: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qpv2-gui-{}-{}-{}",
+            test,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A saved file holds exactly the bytes given, at the path chosen.
+    #[test]
+    fn saved_file_holds_exactly_the_bytes_given() {
+        let dir = scratch_dir("save-new");
+        let path = dir.join("signed.json");
+
+        write_file(&path, b"{\"version\":\"0x0\"}").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\":\"0x0\"}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Saving over a file the user chose to replace replaces it whole.
+    #[test]
+    fn saving_over_a_file_replaces_it_whole() {
+        let dir = scratch_dir("save-over");
+        let path = dir.join("signed.json");
+        std::fs::write(&path, b"an older and much longer file").unwrap();
+
+        write_file(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save that fails leaves the file it would have replaced as it was,
+    /// and touches nothing else. Here it fails because the name it writes to
+    /// first is taken.
+    #[test]
+    fn failed_save_leaves_existing_files_as_they_were() {
+        let dir = scratch_dir("save-fail");
+        let path = dir.join("signed.json");
+        std::fs::write(&path, b"kept").unwrap();
+        let taken = dir.join("signed.json.tmp");
+        std::fs::write(&taken, b"someone else's").unwrap();
+
+        assert!(write_file(&path, b"new").is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
