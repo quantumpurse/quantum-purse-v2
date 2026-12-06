@@ -1,15 +1,16 @@
-//! What travels between co-signers for one transaction: the signing request
-//! with its checks, and the summary a co-signer reads before signing. The
-//! file the signers pass around, with their signatures, is
-//! `PartiallySignedTx`, which wraps the request.
+//! The unsigned half of a multisig transaction file: the signing request
+//! with its checks. The file the signers pass around, with their
+//! signatures, is `PartiallySignedTx` (in `mod.rs`), which wraps the
+//! request. What the transaction does, as signers read it, is in
+//! `types/tx_summary.rs`.
 
-use super::{MultisigConfig, Signer};
-use crate::utilities::{address_of, compute_signing_message};
+use crate::types::{summarize_transaction, MsigRequestSummary, MultisigConfig, Signer};
+use crate::utilities::compute_signing_message;
 use ckb_mock_tx_types::{MockInput, ReprMockInput};
 use ckb_sdk::constants::DAO_TYPE_HASH;
 use ckb_types::{
-    core::{Capacity, HeaderView, ScriptHashType, TransactionView},
-    packed::{Byte32, CellOutput, Script, WitnessArgs},
+    core::{HeaderView, ScriptHashType, TransactionView},
+    packed::{Byte32, CellOutput, Script},
     prelude::*,
     H256,
 };
@@ -242,7 +243,7 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
             );
         }
 
-        let summary = summarize(
+        let summary = summarize_transaction(
             &unsigned_tx,
             &input_cells,
             &headers,
@@ -263,281 +264,6 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
             summary,
         })
     }
-}
-
-/// What a signing request's transaction does, decoded from the transaction
-/// itself, for the co-signer to read before signing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MsigRequestSummary {
-    /// The multisig the coins leave, as a full address.
-    pub from: String,
-    /// One line per output, in output order.
-    pub to: Vec<CreatedCell>,
-    /// What goes in minus what comes out, in shannons. A withdrawal request
-    /// being completed counts with its interest, as the chain counts it.
-    pub fee: u64,
-    /// What completing a DAO withdrawal earns on top of the deposit, in
-    /// shannons; 0 for any other transaction.
-    pub interest: u64,
-}
-
-/// One output of a signing request's transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedCell {
-    pub kind: CellKind,
-    /// Who receives the cell: whoever can spend it next.
-    pub recipient: Recipient,
-    pub shannons: u64,
-}
-
-/// The kinds of cell a signing request may create.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CellKind {
-    /// No type script and no data: plain CKB.
-    Plain,
-    /// A new Nervos DAO deposit.
-    DaoDeposit,
-    /// A Nervos DAO deposit moved on to its withdrawal request.
-    DaoWithdrawalRequest,
-}
-
-/// Who receives a created cell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Recipient {
-    /// Receiver of the change.
-    Sender,
-    /// Anyone else, as a full address.
-    Other(String),
-}
-
-/// One line of a summary, as a co-signer reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SummaryLine {
-    pub label: String,
-    pub value: String,
-}
-
-impl MsigRequestSummary {
-    /// The lines a co-signer reads before signing: where the coins come
-    /// from, each created cell in output order, then the interest and the
-    /// fee. The CLI and the app both show these, so a co-signer reads the
-    /// same words in either.
-    pub fn lines(&self) -> Vec<SummaryLine> {
-        // A DAO cell names its owner either way: a deposit for someone else
-        // is easy to mistake for one's own.
-        let owner = |recipient: &Recipient| match recipient {
-            Recipient::Sender => "this multisig".to_string(),
-            Recipient::Other(address) => format!("{} (not this multisig)", address),
-        };
-
-        let mut lines = vec![SummaryLine {
-            label: "From".to_string(),
-            value: self.from.clone(),
-        }];
-        for cell in &self.to {
-            let amount = ckb_amount(cell.shannons);
-            let (label, value) = match (cell.kind, &cell.recipient) {
-                (CellKind::Plain, Recipient::Sender) => {
-                    (format!("Change {} to", amount), owner(&cell.recipient))
-                }
-                (CellKind::Plain, Recipient::Other(address)) => {
-                    (format!("Send {} to", amount), address.clone())
-                }
-                (CellKind::DaoDeposit, recipient) => {
-                    (format!("DAO deposit {} for", amount), owner(recipient))
-                }
-                (CellKind::DaoWithdrawalRequest, recipient) => (
-                    format!("DAO withdrawal request {} for", amount),
-                    owner(recipient),
-                ),
-            };
-            lines.push(SummaryLine { label, value });
-        }
-        if self.interest > 0 {
-            lines.push(SummaryLine {
-                label: "Interest".to_string(),
-                value: ckb_amount(self.interest),
-            });
-        }
-        lines.push(SummaryLine {
-            label: "Fee".to_string(),
-            value: ckb_amount(self.fee),
-        });
-        lines
-    }
-}
-
-/// An amount in CKB, exact to the shannon, so a co-signer never sees a fee
-/// rounded away: 1 shannon reads "0.00000001 CKB".
-fn ckb_amount(shannons: u64) -> String {
-    const SHANNONS_PER_CKB: u64 = 100_000_000;
-    let whole = shannons / SHANNONS_PER_CKB;
-    let fraction = shannons % SHANNONS_PER_CKB;
-    if fraction == 0 {
-        format!("{} CKB", whole)
-    } else {
-        let digits = format!("{:08}", fraction);
-        format!("{}.{} CKB", whole, digits.trim_end_matches('0'))
-    }
-}
-
-/// Decodes what `tx` does. `lock` is the request's multisig lock, which
-/// every input already carries.
-fn summarize(
-    tx: &TransactionView,
-    input_cells: &[MockInput],
-    headers: &[HeaderView],
-    msig_lock: &Script,
-    is_mainnet: bool,
-) -> Result<MsigRequestSummary, String> {
-    let mut to = Vec::new();
-    let mut output_capacity: u64 = 0;
-    for (output, data) in tx.outputs_with_data_iter() {
-        let shannons: u64 = output.capacity().unpack();
-        output_capacity = output_capacity
-            .checked_add(shannons)
-            .ok_or_else(|| "The request's outputs add up to more CKB than exists.".to_string())?;
-        // Only plain and DAO cells.
-        let kind = if output.type_().to_opt().is_none() {
-            CellKind::Plain
-        } else if data.iter().all(|byte| *byte == 0) {
-            CellKind::DaoDeposit
-        } else {
-            CellKind::DaoWithdrawalRequest
-        };
-        let recipient = if output.lock() == *msig_lock {
-            Recipient::Sender
-        } else {
-            Recipient::Other(address_of(&output.lock(), is_mainnet))
-        };
-        to.push(CreatedCell {
-            kind,
-            recipient,
-            shannons,
-        });
-    }
-
-    let mut input_capacity: u64 = 0;
-    let mut withdrawal_requests = Vec::new();
-    for (i, mock_input) in input_cells.iter().enumerate() {
-        let shannons: u64 = mock_input.output.capacity().unpack();
-        input_capacity = input_capacity
-            .checked_add(shannons)
-            .ok_or_else(|| "The request's inputs add up to more CKB than exists.".to_string())?;
-        // before this function is executed, try_from() implemetnation has already filtered only
-        // plain cell and DAO cell. So if the input is not a plain cell, it must be a DAO cell.
-        let is_dao = mock_input.output.type_().to_opt().is_some();
-        if is_dao && mock_input.data.iter().any(|byte| *byte != 0) {
-            withdrawal_requests.push(i);
-        }
-    }
-
-    // A withdrawal request being completed is worth its deposit plus the
-    // interest, which the chain adds to what the transaction may pay out.
-    let interest = match withdrawal_requests.as_slice() {
-        [] => 0,
-        [i] => withdrawal_interest(tx, *i, &input_cells[*i], headers)?,
-        _ => {
-            return Err(
-                "This wallet only supports completing one DAO withdrawal request per \
-                 transaction."
-                    .to_string(),
-            )
-        }
-    };
-    let fee = input_capacity
-        .checked_add(interest)
-        .and_then(|available| available.checked_sub(output_capacity))
-        .ok_or_else(|| "The request's outputs hold more CKB than its inputs.".to_string())?;
-
-    Ok(MsigRequestSummary {
-        from: address_of(msig_lock, is_mainnet),
-        to,
-        fee,
-        interest,
-    })
-}
-
-/// The interest a withdrawal request earns when the transaction completes
-/// it, worked out as CKB does (`DaoCalculator::calculate_maximum_withdraw`).
-///
-/// `headers` must be exactly two: the deposit's block, which the input's
-/// witness names, and the withdrawal request's block, the other one. With
-/// more, nothing tells which is the withdrawal request's. The arithmetic is
-/// checked: a header only has to match its hash, so its numbers may be made
-/// up.
-fn withdrawal_interest(
-    tx: &TransactionView,
-    input: usize,
-    withdrawal_request: &MockInput,
-    headers: &[HeaderView],
-) -> Result<u64, String> {
-    if headers.len() != 2 {
-        return Err(
-            "This wallet only supports completing a DAO withdrawal when the signing \
-             request carries exactly two headers: the deposit's and the withdrawal \
-             request's."
-                .to_string(),
-        );
-    }
-
-    // The witness names the deposit header by its position.
-    let deposit_index = tx
-        .witnesses()
-        .get(input)
-        .and_then(|witness| WitnessArgs::from_slice(&witness.raw_data()).ok())
-        .and_then(|witness| witness.input_type().to_opt())
-        .and_then(|index| <[u8; 8]>::try_from(index.raw_data().as_ref()).ok())
-        .map(u64::from_le_bytes)
-        .ok_or_else(|| "The withdrawal's witness doesn't name its deposit header.".to_string())?;
-    let (deposit, request) = match deposit_index {
-        0 => (&headers[0], &headers[1]),
-        1 => (&headers[1], &headers[0]),
-        _ => return Err("The withdrawal's witness names a header it doesn't carry.".to_string()),
-    };
-
-    // `is_plain_or_dao` has already made the data 8 bytes: the deposit's
-    // block number.
-    let mut deposit_block = [0u8; 8];
-    deposit_block.copy_from_slice(&withdrawal_request.data);
-    if deposit.number() != u64::from_le_bytes(deposit_block) {
-        return Err("The deposit header isn't from the block the deposit was made in.".to_string());
-    }
-    if deposit.number() >= request.number() {
-        return Err("The withdrawal request's header is not after the deposit's.".to_string());
-    }
-
-    let deposit_rate = accumulated_rate(deposit);
-    let request_rate = accumulated_rate(request);
-    if deposit_rate == 0 {
-        return Err("The deposit header has no accumulated rate.".to_string());
-    }
-
-    let invalid = || "The withdrawal request's capacity is invalid.".to_string();
-    let capacity: u64 = withdrawal_request.output.capacity().unpack();
-    let data_capacity = Capacity::bytes(withdrawal_request.data.len()).map_err(|_| invalid())?;
-    let occupied = withdrawal_request
-        .output
-        .occupied_capacity(data_capacity)
-        .map_err(|_| invalid())?
-        .as_u64();
-    let counted = capacity.checked_sub(occupied).ok_or_else(invalid)?;
-    let earned = u128::from(counted) * u128::from(request_rate) / u128::from(deposit_rate);
-    let maximum = u64::try_from(earned)
-        .ok()
-        .and_then(|earned| earned.checked_add(occupied))
-        .ok_or_else(invalid)?;
-    maximum.checked_sub(capacity).ok_or_else(|| {
-        "The withdrawal request's header has a lower rate than the deposit's.".to_string()
-    })
-}
-
-/// A header's accumulated rate: bytes 8 to 16 of its 32-byte DAO field.
-fn accumulated_rate(header: &HeaderView) -> u64 {
-    let dao: [u8; 32] = header.dao().unpack();
-    let mut rate = [0u8; 8];
-    rate.copy_from_slice(&dao[8..16]);
-    u64::from_le_bytes(rate)
 }
 
 /// Whether a cell is plain (no type script, no data) or a Nervos DAO cell
@@ -662,8 +388,9 @@ impl SigningRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::multisig::tests::key;
-    use crate::types::SingleSigConvention;
+    use crate::types::account::tests::key;
+    use crate::types::{CellKind, CreatedCell, Recipient, SingleSigConvention, SummaryLine};
+    use crate::utilities::address_of;
 
     mod signing_request {
         use super::*;

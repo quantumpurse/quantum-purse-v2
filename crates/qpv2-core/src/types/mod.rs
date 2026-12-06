@@ -1,22 +1,23 @@
-//! The wallet's data types. The wallet-level ones live here; the master
-//! seed, multisig and signing ones live in the files below and are
-//! re-exported, so everything is still reached as `types::Name`.
+//! The wallet's data types. The wallet-level ones live here; the account,
+//! master seed, multisig file (with its signing request) and transaction
+//! summary ones live in the modules below and are re-exported, so
+//! everything is still reached as `types::Name`.
 
 use crate::containers::{SecureString, SecureVec};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Shl, Shr};
 
+mod account;
 mod bip174;
 mod master_seed;
-mod multisig;
-mod signing;
+mod tx_summary;
 
-// The master seed stays inside this crate, so the apps can never hold one.
+pub use account::*;
 pub use bip174::*;
+// The master seed stays inside this crate, so the apps can never hold one.
 pub(crate) use master_seed::MasterSeed;
-pub use multisig::*;
-pub use signing::*;
+pub use tx_summary::*;
 
 /// Scrypt param structure.
 pub struct ScryptParam {

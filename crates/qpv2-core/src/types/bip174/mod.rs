@@ -13,9 +13,14 @@
 //!
 //! Whoever holds a copy with enough signatures finishes it into the
 //! transaction to broadcast: the creator, the last signer, or anyone else.
+//!
+//! The file's unsigned half, the signing request, is in `request.rs`.
 
-use super::signing::REQUEST_VERSION;
-use super::{AuthKey, LocalSigner, MsigSignature, SigningRequest};
+mod request;
+
+pub use request::*;
+
+use super::{AuthKey, LocalSigner, MsigSignature};
 use crate::KeyVault;
 use ckb_types::{bytes::Bytes, core::TransactionView, packed::WitnessArgs, prelude::*};
 use serde::{Deserialize, Serialize};
