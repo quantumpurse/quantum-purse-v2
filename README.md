@@ -6,13 +6,15 @@ QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](http
 
 ### Crates
 
-- **`qpv2-core`** — SPHINCS+ key management and signing.
+- **`qp-crypto`** (`crates/crypto`) — key management: seed phrase, passphrase, SPHINCS+ key derivation, signing and verifying, and encryption at rest. Kept apart so other wallets can derive the same keys from the same seed phrase.
+- **`qp-account`** (`crates/account`) — accounts of the quantum-resistant lock script: single-sig and multisig lock configs, lock args, the lock script, its witness, and the message it signs (`CKB_TX_MESSAGE_ALL`). Built on `qp-crypto`.
+- **`qpv2-core`** — the wallet: stores and unlocks wallets, creates accounts, signs, and handles the multisig file. Built on `qp-crypto` and `qp-account`.
 - **`qpv2-cli`** — is QPV2 but with Command Line Interface. It builds the `qp` command.
 - **`qpv2-gui`** — is QPV2 but is a GUI (egui).
-- **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TMP2.0 on Windows and Linus).
+- **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TPM 2.0 on Windows and Linux).
 - **`ckb-node`** — CKB node abstraction and wallet-domain helpers.
 - **`trezor-connect`** — Trezor Safe hardware connector.
-- **`ckb-fips205-utils`** — copied from the [quantum-resistant-lock-script project](https://github.com/nervosnetwork/quantum-resistant-lock-script) and primarily used for `CKB_TX_MESSAGE_ALL`.
+- **`ckb-fips205-utils`** — copied from the [quantum-resistant-lock-script project](https://github.com/nervosnetwork/quantum-resistant-lock-script). Used by `qp-account` for the lock-args hash, key and signature sizes, and `CKB_TX_MESSAGE_ALL`.
 
 ### Build & Run
 
