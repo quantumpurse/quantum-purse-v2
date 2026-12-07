@@ -3,8 +3,15 @@
 
 use crate::types::ScryptParam;
 
-pub const SALT_LENGTH: usize = 16; // 128-bit salt
-pub const IV_LENGTH: usize = 12; // 96-bit IV for AES-GCM
+/// Bytes of random salt in each encrypted payload (128 bits).
+pub const SALT_LENGTH: usize = 16;
+/// Bytes of the AES-GCM nonce in each encrypted payload (96 bits).
+pub const IV_LENGTH: usize = 12;
+/// Bytes in an AES-256 key (256 bits): the key that encrypts the seed at
+/// rest, whether stretched from a password or derived from a security key.
+pub const AES_256_KEY_LENGTH: usize = 32;
+/// Start of the HKDF info string for account keys; the account number
+/// follows it, e.g. `ckb/quantum-purse/sphincs-plus/0` for account 0.
 pub const KDF_PATH_PREFIX: &str = "ckb/quantum-purse/sphincs-plus/";
 
 /// Given NIST new security post-quantum standards categorized as:
@@ -33,7 +40,7 @@ pub const ENC_SCRYPT: ScryptParam = ScryptParam {
     log_n: 17,
     r: 8,
     p: 1,
-    len: 32,
+    len: AES_256_KEY_LENGTH,
 };
 
 /// HKDF info string for deriving AES-256 key from passkey PRF output.

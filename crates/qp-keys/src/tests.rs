@@ -211,3 +211,45 @@ fn test_import_accepts_distinct_sub_phrases_reordered() {
     let phrase = shake128f_phrase_from_parts([2, 0, 1]);
     assert!(seed_phrase_to_entropy(crate::types::SpxVariant::Shake128F, &phrase).is_ok());
 }
+
+/// Encrypting or decrypting with a key that isn't 32 bytes should be refused
+/// with an error, not crash the caller.
+#[test]
+fn test_key_of_wrong_size_is_refused() {
+    let payload = encrypt_with_key(&[1u8; 32], b"seed").unwrap();
+    for len in [0, 31, 33] {
+        let key = vec![1u8; len];
+        assert!(encrypt_with_key(&key, b"seed").is_err());
+        assert!(decrypt_with_key(&key, payload.clone()).is_err());
+    }
+}
+
+/// Decrypting a stored payload whose nonce isn't 12 bytes should be refused
+/// with an error, not crash: the file may be corrupted or tampered with.
+#[test]
+fn test_payload_with_nonce_of_wrong_size_is_refused() {
+    let key = [1u8; 32];
+    let mut by_key = encrypt_with_key(&key, b"seed").unwrap();
+    by_key.iv = hex::encode([0u8; 11]);
+    assert!(decrypt_with_key(&key, by_key).is_err());
+
+    let by_password = CipherPayload {
+        salt: hex::encode([0u8; SALT_LENGTH]),
+        iv: hex::encode([0u8; 11]),
+        cipher_text: hex::encode([0u8; 32]),
+    };
+    assert!(decrypt_with_password(b"password", by_password).is_err());
+}
+
+/// Deriving keys from a seed that isn't exactly the parameter set's size
+/// should be refused. A shorter seed can't make a key, and a longer one most
+/// likely belongs to another parameter set, whose keys this would silently
+/// get wrong. The exact size still works.
+#[test]
+fn test_seed_of_wrong_size_is_refused() {
+    let variant = SpxVariant::Sha2128F;
+    let size = variant.required_entropy_size_total();
+    assert!(derive_spx_keys(variant, &vec![1u8; size - 1], 0).is_err());
+    assert!(derive_spx_keys(variant, &vec![1u8; size + 1], 0).is_err());
+    assert!(derive_spx_keys(variant, &vec![1u8; size], 0).is_ok());
+}

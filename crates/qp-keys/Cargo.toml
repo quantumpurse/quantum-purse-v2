@@ -4,6 +4,10 @@ version = "1.0.0"
 edition = "2021"
 description = "The cryptography of Quantum Purse: seed phrase codec, key derivation helpers and encryption"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/quantumpurse/quantum-purse-v2"
+keywords = ["sphincs-plus", "slh-dsa", "post-quantum", "bip39", "wallet"]
+categories = ["cryptography"]
 
 [dependencies]
 # `default-rng`: signing draws its randomness from the system (`try_sign`).

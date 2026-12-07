@@ -6,24 +6,26 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Shl, Shr};
 
-/// Scrypt param structure.
+/// Settings for scrypt.
 pub struct ScryptParam {
+    /// The cost: N = 2^log_n.
     pub log_n: u8,
+    /// The block size.
     pub r: u32,
+    /// The parallelism.
     pub p: u32,
+    /// The output length in bytes.
     pub len: usize,
 }
 
-/// Represents an encrypted payload containing salt, IV, and ciphertext, all hex-encoded.
-///
-/// **Fields**:
-/// - `salt: String` - Hex-encoded salt used for key derivation with Scrypt.
-/// - `iv: String` - Hex-encoded initialization vector (nonce) for AES-GCM encryption.
-/// - `cipher_text: String` - Hex-encoded encrypted data produced by AES-GCM.
+/// An encrypted seed as stored: salt, nonce and ciphertext, all in hex.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CipherPayload {
+    /// The salt scrypt used to stretch a password into a key.
     pub salt: String,
+    /// The AES-GCM nonce.
     pub iv: String,
+    /// The encrypted data, from AES-256-GCM.
     pub cipher_text: String,
 }
 
@@ -37,25 +39,43 @@ pub enum AuthKey {
     CryptoKey(SecureVec),
 }
 
-/// ID of all 12 SPHINCS+ variants following https://github.com/cryptape/quantum-resistant-lock-script/pull/14
+/// The 12 SPHINCS+ (SLH-DSA, FIPS 205) parameter sets. Their numbers, 48 to
+/// 59, are the parameter IDs of CKB's quantum-resistant lock script
+/// (<https://github.com/cryptape/quantum-resistant-lock-script/pull/14>).
+///
+/// "f" sets sign faster with larger signatures; "s" sets make smaller
+/// signatures more slowly.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpxVariant {
+    /// SLH-DSA-SHA2-128f.
     Sha2128F = 48,
+    /// SLH-DSA-SHA2-128s.
     Sha2128S,
+    /// SLH-DSA-SHA2-192f.
     Sha2192F,
+    /// SLH-DSA-SHA2-192s.
     Sha2192S,
+    /// SLH-DSA-SHA2-256f.
     Sha2256F,
+    /// SLH-DSA-SHA2-256s.
     Sha2256S,
+    /// SLH-DSA-SHAKE-128f.
     Shake128F,
+    /// SLH-DSA-SHAKE-128s.
     Shake128S,
+    /// SLH-DSA-SHAKE-192f.
     Shake192F,
+    /// SLH-DSA-SHAKE-192s.
     Shake192S,
+    /// SLH-DSA-SHAKE-256f.
     Shake256F,
+    /// SLH-DSA-SHAKE-256s.
     Shake256S,
 }
 
 impl SpxVariant {
-    // Each seed in the SPHINCS+ input seed trio {sk_seed, sk_prf, pk_seed} needs this amount of entropy in byte
+    /// Bytes in each of the three seeds a key is made from (`sk_seed`,
+    /// `sk_prf`, `pk_seed`): 16, 24 or 32.
     pub fn required_entropy_size_component(&self) -> usize {
         match self {
             Self::Sha2128F | Self::Sha2128S | Self::Shake128F | Self::Shake128S => 16,
@@ -64,13 +84,12 @@ impl SpxVariant {
         }
     }
 
-    // The whole SPHINCS+ seed backup seed/ the trio {sk_seed, sk_prf, pk_seed} needs this much of entropy in byte
+    /// Bytes in the whole seed: the three seeds together.
     pub fn required_entropy_size_total(&self) -> usize {
         self.required_entropy_size_component() * 3
     }
 
-    // Mapping each SPHINCS+ variant to the corresponding bip39 type (differentiated by word count)
-    // Each word count option below contain the corresponding entropy defined in `required_entropy_size_component`
+    /// Words in the BIP39 phrase for each of the three seeds: 12, 18 or 24.
     pub fn required_bip39_size_in_word_component(&self) -> usize {
         match self {
             Self::Sha2128F | Self::Sha2128S | Self::Shake128F | Self::Shake128S => 12,
@@ -79,7 +98,7 @@ impl SpxVariant {
         }
     }
 
-    // The whole SPHINCS+ seed backup seed/ the trio {sk_seed, sk_prf, pk_seed} will need this much of words in BIP39 standard
+    /// Words in the whole seed phrase: 36, 54 or 72.
     pub fn required_bip39_size_in_word_total(&self) -> usize {
         self.required_bip39_size_in_word_component() * 3
     }

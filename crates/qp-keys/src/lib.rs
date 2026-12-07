@@ -1,8 +1,6 @@
-//! The cryptography of Quantum Purse, kept apart from storage, dialogs and
-//! network code so any wallet, on a desktop or a phone, can share it: the
-//! seed phrase codec, key derivation helpers, random bytes, the seed's
-//! encryption at rest, the passphrase step, and SPHINCS+ key derivation,
-//! signing and verifying.
+// The crate's front page is its README, so docs.rs and crates.io show the same
+// text, and the README's examples run as tests.
+#![doc = include_str!("../README.md")]
 
 pub mod constants;
 mod containers;
@@ -20,7 +18,7 @@ use aes_gcm::{
     AeadInPlace, Aes256Gcm, Key, Nonce,
 };
 use bip39::{Language, Mnemonic};
-use constants::{ENC_SCRYPT, IV_LENGTH, SALT_LENGTH, VAULT_ENC_KEY_HKDF_INFO};
+use constants::{AES_256_KEY_LENGTH, ENC_SCRYPT, IV_LENGTH, SALT_LENGTH, VAULT_ENC_KEY_HKDF_INFO};
 use hex::{decode, encode};
 use hkdf::Hkdf;
 use scrypt::{scrypt, Params};
@@ -148,10 +146,23 @@ pub fn derive_hkdf_key(ikm: &[u8], info: &[u8], output_len: usize) -> Result<Sec
     Ok(okm)
 }
 
+/// `key` as an AES-256 key, refused unless it's exactly 32 bytes. The
+/// library's own conversion panics on any other length.
+fn aes_key(key: &[u8]) -> Result<&Key<Aes256Gcm>, String> {
+    if key.len() != AES_256_KEY_LENGTH {
+        return Err(format!(
+            "An encryption key must be {} bytes, got {}.",
+            AES_256_KEY_LENGTH,
+            key.len()
+        ));
+    }
+    Ok(Key::<Aes256Gcm>::from_slice(key))
+}
+
 /// Encrypts data using AES-256-GCM with a pre-derived key.
 ///
 /// **Parameters**:
-/// - `key: &[u8]` - The 32-byte AES-256 encryption crypto key.
+/// - `key: &[u8]` - The 32-byte AES-256 encryption crypto key; any other length is refused.
 /// - `input: &[u8]` - The plaintext data to encrypt.
 ///
 /// **Returns**:
@@ -161,7 +172,7 @@ pub fn derive_hkdf_key(ikm: &[u8], info: &[u8], output_len: usize) -> Result<Sec
 pub fn encrypt_with_key(key: &[u8], input: &[u8]) -> Result<CipherPayload, String> {
     let iv_bytes = get_random_bytes(IV_LENGTH).map_err(|e| e.to_string())?;
 
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(key);
+    let aes_key = aes_key(key)?;
     let cipher = Aes256Gcm::new(aes_key);
     let nonce = Nonce::from_slice(&iv_bytes);
     let cipher_text = cipher
@@ -178,7 +189,7 @@ pub fn encrypt_with_key(key: &[u8], input: &[u8]) -> Result<CipherPayload, Strin
 /// Decrypts data using AES-256-GCM with a pre-derived key.
 ///
 /// **Parameters**:
-/// - `key: &[u8]` - The 32-byte AES-256 decryption key.
+/// - `key: &[u8]` - The 32-byte AES-256 decryption key; any other length is refused.
 /// - `payload: CipherPayload` - The encrypted data payload containing IV and ciphertext.
 ///
 /// **Returns**:
@@ -189,8 +200,15 @@ pub fn decrypt_with_key(key: &[u8], payload: CipherPayload) -> Result<SecureVec,
     let iv = decode(payload.iv).map_err(|e| format!("IV decode error: {:?}", e))?;
     let cipher_text =
         decode(payload.cipher_text).map_err(|e| format!("Ciphertext decode error: {:?}", e))?;
+    if iv.len() != IV_LENGTH {
+        return Err(format!(
+            "The stored nonce is {} bytes; it should be {}.",
+            iv.len(),
+            IV_LENGTH
+        ));
+    }
 
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(key);
+    let aes_key = aes_key(key)?;
     let cipher = Aes256Gcm::new(aes_key);
     let nonce = Nonce::from_slice(&iv);
 
@@ -219,7 +237,7 @@ pub fn encrypt_with_password(password: &[u8], input: &[u8]) -> Result<CipherPayl
     iv.copy_from_slice(&random_bytes[SALT_LENGTH..]);
 
     let hashed_password = derive_scrypt_key(password, &salt, &ENC_SCRYPT)?;
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(&hashed_password);
+    let aes_key = aes_key(&hashed_password)?;
     let cipher = Aes256Gcm::new(aes_key);
     let nonce = Nonce::from_slice(&iv);
     let cipher_text = cipher
@@ -248,9 +266,16 @@ pub fn decrypt_with_password(password: &[u8], payload: CipherPayload) -> Result<
     let iv = decode(payload.iv).map_err(|e| format!("IV decode error: {:?}", e))?;
     let cipher_text =
         decode(payload.cipher_text).map_err(|e| format!("Ciphertext decode error: {:?}", e))?;
+    if iv.len() != IV_LENGTH {
+        return Err(format!(
+            "The stored nonce is {} bytes; it should be {}.",
+            iv.len(),
+            IV_LENGTH
+        ));
+    }
 
     let hashed_password = derive_scrypt_key(password, &salt, &ENC_SCRYPT)?;
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(&hashed_password);
+    let aes_key = aes_key(&hashed_password)?;
     let cipher = Aes256Gcm::new(aes_key);
     let nonce = Nonce::from_slice(&iv);
 
@@ -269,7 +294,7 @@ pub fn decrypt_with_password(password: &[u8], payload: CipherPayload) -> Result<
 /// **Returns**:
 /// - `Result<SecureVec, String>` - The derived 32-byte AES key on success, or an error on failure.
 pub fn derive_vault_enc_key(prf_output: &[u8]) -> Result<SecureVec, String> {
-    derive_hkdf_key(prf_output, VAULT_ENC_KEY_HKDF_INFO, 32)
+    derive_hkdf_key(prf_output, VAULT_ENC_KEY_HKDF_INFO, AES_256_KEY_LENGTH)
 }
 
 /// Encrypts data using the appropriate method based on the authentication key.

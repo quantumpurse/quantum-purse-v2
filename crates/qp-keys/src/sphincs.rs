@@ -326,7 +326,8 @@ pub fn sign(
 }
 
 /// To derive SPHINCS+ key pair. One master seed can derive multiple child index-based SPHINCS+ key pairs on demand.
-/// The master seed MUST carry at least N*3 bytes of entropy or this panics.
+/// The seed must be exactly the parameter set's size
+/// ([`SpxVariant::required_entropy_size_total`]); any other length is refused.
 ///
 /// **Parameters**:
 /// - `variant: SpxVariant` - The wallet's SPHINCS+ parameter set.
@@ -340,6 +341,17 @@ pub fn derive_spx_keys(
     seed: &[u8],
     index: u32,
 ) -> Result<(SecureVec, SecureVec), String> {
+    // A shorter seed can't make a key, and a longer one most likely belongs to
+    // another parameter set, whose keys would come out silently wrong.
+    let expected = variant.required_entropy_size_total();
+    if seed.len() != expected {
+        return Err(format!(
+            "A {} seed is {} bytes, got {}.",
+            variant,
+            expected,
+            seed.len()
+        ));
+    }
     match variant {
         SpxVariant::Sha2128S => {
             spx_keygen!(slh_dsa_sha2_128s::KG, slh_dsa_sha2_128s::N, seed, index)
