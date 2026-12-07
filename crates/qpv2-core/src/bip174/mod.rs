@@ -20,7 +20,7 @@ mod request;
 
 pub use request::*;
 
-use super::{AuthKey, LocalSigner, MsigSignature};
+use crate::types::{AuthKey, LocalSigner, MsigSignature};
 use crate::KeyVault;
 use ckb_types::{bytes::Bytes, core::TransactionView, packed::WitnessArgs, prelude::*};
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,7 @@
-//! The wallet's data types. The wallet-level ones live here; the account,
-//! master seed, multisig file (with its signing request) and transaction
-//! summary ones live in the modules below and are re-exported, so
+//! The wallet's data types. The wallet-level ones live here; the multisig
+//! file (with its signing request), the master seed and the transaction
+//! summary live in their own modules beside this one, and the account and
+//! key types in `qr-lock-kit` and `qp-keys`. All are re-exported here, so
 //! everything is still reached as `types::Name`.
 
 use serde::{Deserialize, Serialize};
@@ -9,19 +10,15 @@ use serde::{Deserialize, Serialize};
 // still reached as `types::Name`.
 pub use qp_keys::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
 
-mod bip174;
-mod master_seed;
-mod tx_summary;
-
 // Accounts and lock configs live in `qr-lock-kit`; re-exported so they are
 // still reached as `types::Name`.
-pub use bip174::*;
+pub use crate::bip174::*;
 pub use qr_lock_kit::{
     LocalSigner, MsigSignature, MultisigConfig, Signer, SingleSigConvention, SphincsPlusAccount,
 };
 // The master seed stays inside this crate, so the apps can never hold one.
-pub(crate) use master_seed::MasterSeed;
-pub use tx_summary::*;
+pub(crate) use crate::master_seed::MasterSeed;
+pub use crate::tx_summary::*;
 
 /// Authentication method used to protect the vault.
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]

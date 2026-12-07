@@ -5,11 +5,14 @@
 //! and the SPHINCS+ signature scheme for post-quantum transaction signing. The master seed is encrypted and stored
 //! locally in files, with access authenticated via password (Scrypt) or pre-derived key (e.g. passkey PRF + HKDF).
 
+mod bip174;
 pub mod constants;
 pub mod db;
+mod master_seed;
 pub mod pinentry;
 #[cfg(test)]
 mod tests;
+mod tx_summary;
 pub mod types;
 pub mod utilities;
 

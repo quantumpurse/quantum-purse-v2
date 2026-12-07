@@ -2,7 +2,7 @@
 //! with its checks. The file the signers pass around, with their
 //! signatures, is `PartiallySignedTx` (in `mod.rs`), which wraps the
 //! request. What the transaction does, as signers read it, is in
-//! `types/tx_summary.rs`.
+//! `tx_summary.rs`.
 
 use crate::types::{summarize_transaction, MultisigConfig, Signer, TxSummary};
 use crate::utilities::compute_signing_message;
