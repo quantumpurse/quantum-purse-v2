@@ -105,13 +105,6 @@ fn signer_at(index: u8, account: &SphincsPlusAccount) -> Signer {
     Signer::new(index, own.variant(), own.pubkey().to_vec()).unwrap()
 }
 
-/// The lock script's id for `variant`.
-fn param_id(variant: SpxVariant) -> ckb_fips205_utils::ParamId {
-    (variant as u8)
-        .try_into()
-        .expect("SpxVariant and ParamId share discriminants")
-}
-
 /// The public key `wallet` signs with for the account at `lock_args`, as
 /// signing returns it.
 fn signing_key(wallet: &KeyVault, key: &SecureVec, lock_args: &str) -> Vec<u8> {
@@ -122,13 +115,27 @@ fn signing_key(wallet: &KeyVault, key: &SecureVec, lock_args: &str) -> Vec<u8> {
 }
 
 /// The address data the lock script makes for a single-sig account: its
-/// five-byte config hashed with its public key, as hex.
+/// five-byte config hashed with its public key, as hex. The hash is the
+/// lock's rule, written out here on its own: 32-byte blake2b with the label
+/// `ckb-sphincs+-sct`. It doesn't reuse the wallet's code, so a wrong label
+/// there would make the two disagree.
 fn lock_script_args(config: [u8; 5], public_key: &[u8]) -> String {
-    let mut hasher = ckb_fips205_utils::Hasher::script_args_hasher();
+    let mut hasher = ckb_hash::Blake2bBuilder::new(32)
+        .personal(b"ckb-sphincs+-sct")
+        .build();
     hasher.update(&config);
     hasher.update(public_key);
-    hex::encode(hasher.hash())
+    let mut hash = [0u8; 32];
+    hasher.finalize(&mut hash);
+    hex::encode(hash)
 }
+
+/// The flag byte the lock script puts before a Sha2-128f public key: the
+/// parameter set's number, 48, shifted left, with the lowest bit set when a
+/// signature follows. Written out from the lock's rules, not from the
+/// wallet's code.
+const SHA2_128F_FLAG: u8 = 48 << 1;
+const SHA2_128F_FLAG_SIGNED: u8 = (48 << 1) | 1;
 
 /// Every file under `dir`, at any depth.
 fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -954,9 +961,9 @@ fn wallet_imported_with_the_v1_format_should_remember_it() {
 /// lock script makes for the v1 config.
 ///
 /// The v1 config is `80 00 01 01`: the standard `80 01 01 01` with no signer
-/// required first. The expected address is hashed with the lock script's
-/// own library, from the key the wallet signs with. A wrong address would
-/// hide the funds on the user's v1 addresses.
+/// required first. The expected address is hashed by the test itself, from
+/// the lock script's rules and the key the wallet signs with. A wrong address
+/// would hide the funds on the user's v1 addresses.
 #[test]
 fn v1_account_address_should_be_the_lock_scripts_address_for_the_v1_config() {
     let _store = TestStore::new();
@@ -971,9 +978,8 @@ fn v1_account_address_should_be_the_lock_scripts_address_for_the_v1_config() {
     );
     let account = new_accounts(&v1, &v1_key, None, 1).remove(0);
     let public_key = signing_key(&v1, &v1_key, &account);
-    let flag = ckb_fips205_utils::construct_flag(param_id(SpxVariant::Sha2128F), false);
 
-    let expected = lock_script_args([0x80, 0x00, 0x01, 0x01, flag], &public_key);
+    let expected = lock_script_args([0x80, 0x00, 0x01, 0x01, SHA2_128F_FLAG], &public_key);
 
     assert_eq!(account.trim_start_matches("0x"), expected);
 }
@@ -1048,19 +1054,18 @@ fn wallet_made_without_a_passphrase_should_refuse_a_new_account_when_given_one()
 /// An account's address should be the one the lock script makes from the
 /// key the wallet signs with.
 ///
-/// The expected address is hashed with the lock script's own library, the
-/// way the Trezor firmware builds it too: the config `80 01 01 01` and the
-/// parameter set's flag, then the public key. A different address would
-/// hold funds this wallet's signatures can never unlock.
+/// The expected address is hashed by the test itself from the lock script's
+/// rules, the way the Trezor firmware builds it too: the config `80 01 01 01`
+/// and the parameter set's flag, then the public key. A different address
+/// would hold funds this wallet's signatures can never unlock.
 #[test]
 fn account_address_should_be_the_lock_scripts_address_for_its_signing_key() {
     let _store = TestStore::new();
     let (wallet, _, key) = key_wallet("Savings");
     let account = new_accounts(&wallet, &key, None, 1).remove(0);
     let public_key = signing_key(&wallet, &key, &account);
-    let prefix = ckb_fips205_utils::single_sign_script_args_prefix(param_id(SpxVariant::Sha2128F));
 
-    let expected = lock_script_args(prefix, &public_key);
+    let expected = lock_script_args([0x80, 0x01, 0x01, 0x01, SHA2_128F_FLAG], &public_key);
 
     assert_eq!(account.trim_start_matches("0x"), expected);
 }
@@ -1069,32 +1074,30 @@ fn account_address_should_be_the_lock_scripts_address_for_its_signing_key() {
 /// account's config with the signed flag, its public key, then a signature
 /// that verifies over the transaction's message.
 ///
-/// The layout and the check come from the lock script's own library; the
-/// Trezor firmware builds the same layout independently. A rejected
-/// signature would leave the funds unable to move.
+/// The layout is written out from the lock script's rules, and the
+/// signature is checked with the SPHINCS+ library directly, as the lock
+/// script does; the Trezor firmware builds the same layout independently. A
+/// rejected signature would leave the funds unable to move.
 #[test]
 fn transfer_signature_should_be_accepted_by_the_lock_script() {
     let _store = TestStore::new();
     let (wallet, _, key) = key_wallet("Savings");
     let account = new_accounts(&wallet, &key, None, 1).remove(0);
     let public_key = signing_key(&wallet, &key, &account);
-    let id = param_id(SpxVariant::Sha2128F);
-    let (pk_len, sig_len) = ckb_fips205_utils::verifying::lengths(id);
+    use fips205::slh_dsa_sha2_128f::{PublicKey, PK_LEN, SIG_LEN};
+    use fips205::traits::{SerDes, Verifier};
     let message = vec![7u8; 32];
 
     let lock = wallet
         .ckb_sign(auth(&key), None, account, message.clone())
         .unwrap();
 
-    assert_eq!(lock.len(), 5 + pk_len + sig_len);
-    assert_eq!(lock[..5], ckb_fips205_utils::single_sign_witness_prefix(id));
-    assert_eq!(lock[5..5 + pk_len], public_key[..]);
-    assert!(ckb_fips205_utils::verifying::verify(
-        id,
-        &public_key,
-        &lock[5 + pk_len..],
-        &message
-    ));
+    assert_eq!(lock.len(), 5 + PK_LEN + SIG_LEN);
+    assert_eq!(lock[..5], [0x80, 0x01, 0x01, 0x01, SHA2_128F_FLAG_SIGNED]);
+    assert_eq!(lock[5..5 + PK_LEN], public_key[..]);
+    let public_key = PublicKey::try_from_bytes(&public_key.try_into().unwrap()).unwrap();
+    let signature: &[u8; SIG_LEN] = lock[5 + PK_LEN..].try_into().unwrap();
+    assert!(public_key.verify(&message, signature, &[]));
 }
 
 /// A wallet's seed should never be stored in readable form.

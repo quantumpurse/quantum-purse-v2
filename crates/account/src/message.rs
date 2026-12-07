@@ -1,12 +1,10 @@
 //! The message the quantum-resistant lock signs: CKB_TX_MESSAGE_ALL over the
 //! transaction and the cells it spends.
 
-use ckb_fips205_utils::{
-    ckb_tx_message_all_from_mock_tx::{
-        generate_ckb_tx_message_all, generate_ckb_tx_message_all_from_mock_tx, ScriptOrIndex,
-    },
-    Hasher,
+use crate::ckb_tx_message_all::{
+    generate_ckb_tx_message_all, generate_ckb_tx_message_all_from_mock_tx, ScriptOrIndex,
 };
+use crate::utils::Hasher;
 use ckb_mock_tx_types::{MockInput, MockTransaction, ReprMockTransaction};
 use ckb_types::{core::TransactionView, prelude::*, H256};
 
@@ -92,4 +90,68 @@ pub fn compute_signing_message(
     .map_err(|e| format!("Failed to compute tx message: {:?}", e))?;
 
     Ok(H256(hasher.hash()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ckb_mock_tx_types::MockInfo;
+    use ckb_types::{
+        bytes::Bytes,
+        core::{ScriptHashType, TransactionBuilder},
+        packed::{CellInput, CellOutput, OutPoint, Script, WitnessArgs},
+    };
+
+    /// Pins the message the lock signs: CKB_TX_MESSAGE_ALL over a transfer
+    /// with a second witness, computed both from the transaction and from
+    /// the same transaction written as a mock transaction. A change to either
+    /// moves every signature onto a message the lock won't accept.
+    #[test]
+    fn signing_message_is_pinned() {
+        let lock = Script::new_builder()
+            .code_hash([2u8; 32].pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![3u8; 32]).pack())
+            .build();
+        let input = CellInput::new(OutPoint::new([1u8; 32].pack(), 0), 0);
+        let spent = CellOutput::new_builder()
+            .capacity(200u64 * 100_000_000)
+            .lock(lock)
+            .build();
+        let witness = WitnessArgs::new_builder()
+            .lock(Some(Bytes::from(vec![0u8; 8])).pack())
+            .build();
+        let tx = TransactionBuilder::default()
+            .input(input.clone())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(100u64 * 100_000_000)
+                    .build(),
+            )
+            .output_data(Bytes::new().pack())
+            .witness(witness.as_bytes().pack())
+            .witness(Bytes::from(vec![9u8, 9]).pack())
+            .build();
+        let cell = MockInput {
+            input,
+            output: spent,
+            data: Bytes::new(),
+            header: None,
+        };
+
+        let from_tx = compute_signing_message(&tx, std::slice::from_ref(&cell), 0).unwrap();
+        let mock_tx = MockTransaction {
+            mock_info: MockInfo {
+                inputs: vec![cell],
+                ..Default::default()
+            },
+            tx: tx.data(),
+        };
+        let json = serde_json::to_vec(&ReprMockTransaction::from(mock_tx)).unwrap();
+        let from_mock_tx = get_ckb_tx_message_all(json).unwrap();
+
+        let expected = "00200975ae1edb7b72f2f1297acb6c645a723dc94cd2bd58ff03417ad6d2b519";
+        assert_eq!(from_tx.to_string(), expected);
+        assert_eq!(hex::encode(from_mock_tx), expected);
+    }
 }

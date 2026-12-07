@@ -1,3 +1,9 @@
+//! CKB_TX_MESSAGE_ALL, the message the lock signs, computed off chain from a
+//! transaction and the cells it spends. Copied unchanged from the
+//! `ckb-fips205-utils` crate of the quantum-resistant-lock-script project
+//! (https://github.com/nervosnetwork/quantum-resistant-lock-script), so it can
+//! be compared with upstream line by line.
+
 use ckb_gen_types::{
     bytes::Bytes,
     packed::{CellOutput, Script, Transaction, WitnessArgsReader},

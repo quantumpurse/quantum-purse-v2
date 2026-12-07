@@ -136,6 +136,24 @@ macro_rules! raw_spx_verify {
 }
 
 impl SpxVariant {
+    /// The size in bytes of a public key of this parameter set.
+    pub fn public_key_len(&self) -> usize {
+        match self {
+            SpxVariant::Sha2128S => slh_dsa_sha2_128s::PK_LEN,
+            SpxVariant::Sha2128F => slh_dsa_sha2_128f::PK_LEN,
+            SpxVariant::Sha2192S => slh_dsa_sha2_192s::PK_LEN,
+            SpxVariant::Sha2192F => slh_dsa_sha2_192f::PK_LEN,
+            SpxVariant::Sha2256S => slh_dsa_sha2_256s::PK_LEN,
+            SpxVariant::Sha2256F => slh_dsa_sha2_256f::PK_LEN,
+            SpxVariant::Shake128S => slh_dsa_shake_128s::PK_LEN,
+            SpxVariant::Shake128F => slh_dsa_shake_128f::PK_LEN,
+            SpxVariant::Shake192S => slh_dsa_shake_192s::PK_LEN,
+            SpxVariant::Shake192F => slh_dsa_shake_192f::PK_LEN,
+            SpxVariant::Shake256S => slh_dsa_shake_256s::PK_LEN,
+            SpxVariant::Shake256F => slh_dsa_shake_256f::PK_LEN,
+        }
+    }
+
     /// The size in bytes of one signature made with this parameter set.
     pub fn signature_len(&self) -> usize {
         match self {

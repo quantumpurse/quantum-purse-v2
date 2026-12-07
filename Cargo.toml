@@ -1,7 +1,6 @@
 [workspace]
 members = [
 	"crates/account",
-	"crates/ckb-fips205-utils",
 	"crates/crypto",
 	"crates/keychain",
 	"crates/qpv2-cli",

@@ -29,10 +29,10 @@ pinentry = "0.8.0"
 secrecy = "0.10"
 
 [dev-dependencies]
-# The tests check the core's lock args, witness bytes and signatures against
-# the lock script library's own functions, an independent check; the code
-# itself reaches the lock through `qp-account`.
-ckb-fips205-utils = { path = "../ckb-fips205-utils" }
+# The tests hash lock args with the lock's own blake2b rule, written out
+# independently of the wallet's code, which reaches the lock through
+# `qp-account`.
+ckb-hash = { version = "1.0.1", default-features = false, features = ["ckb-contract"] }
 # The tests build seed phrases word by word; the code itself reads them
 # through `qp-crypto`.
 bip39 = { version = "2.2.2", features = ["zeroize"] }

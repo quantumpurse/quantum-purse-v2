@@ -2,8 +2,13 @@
 //! the account saved for each, and the lock and witness built from them. A
 //! single-sig account is the 1-of-1 case of a multisig.
 
+// Copied unchanged from upstream. It can also find a script group by its
+// script; this crate always names it by position, so that part goes unused.
+#[allow(dead_code)]
+mod ckb_tx_message_all;
 pub mod constants;
 mod message;
+mod utils;
 
 pub use message::{compute_signing_message, get_ckb_tx_message_all};
 
@@ -11,6 +16,7 @@ use crate::constants::{
     CKB_MAINNET_CODE_HASH, CKB_MAINNET_HASH_TYPE, CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE,
     MULTISIG_RESERVED_FIELD_VALUE,
 };
+use crate::utils::construct_flag;
 use ckb_types::{bytes::Bytes, packed::Script, prelude::*, H256};
 use qp_crypto::SpxVariant;
 use serde::{Deserialize, Serialize};
@@ -57,10 +63,7 @@ impl Signer {
     /// would be built from it, and no signature could ever unlock what is
     /// sent there.
     pub fn new(index: u8, variant: SpxVariant, pubkey: Vec<u8>) -> Result<Self, String> {
-        let param_id: ckb_fips205_utils::ParamId = (variant as u8)
-            .try_into()
-            .expect("SpxVariant and ParamId share discriminants");
-        let (expected, _) = ckb_fips205_utils::verifying::lengths(param_id);
+        let expected = variant.public_key_len();
         if pubkey.len() != expected {
             return Err(format!(
                 "A {} public key is {} bytes, got {}.",
@@ -340,10 +343,10 @@ impl MultisigConfig {
         let mut size = 4;
         let mut sig_lens = Vec::with_capacity(self.signers.len());
         for signer in &self.signers {
-            let param_id: ckb_fips205_utils::ParamId = (signer.variant as u8)
-                .try_into()
-                .expect("SpxVariant and ParamId share discriminants");
-            let (pk_len, sig_len) = ckb_fips205_utils::verifying::lengths(param_id);
+            let (pk_len, sig_len) = (
+                signer.variant.public_key_len(),
+                signer.variant.signature_len(),
+            );
             size += 1 + pk_len;
             sig_lens.push(sig_len);
         }
@@ -356,7 +359,7 @@ impl MultisigConfig {
     /// Hashes: `[S R M N] + [param_flag₁ pk₁] + [param_flag₂ pk₂] + ...`
     /// where each param_flag has its lowest bit cleared (no-signature variant).
     pub fn lock_script_args(&self) -> H256 {
-        use ckb_fips205_utils::Hasher;
+        use crate::utils::Hasher;
         let mut hasher = Hasher::script_args_hasher();
         hasher.update(&self.header_bytes());
         for signer in &self.signers {
@@ -466,12 +469,8 @@ impl MultisigConfig {
 
         for signer in self.signers() {
             let i = usize::from(signer.index());
-            let param_id: ckb_fips205_utils::ParamId = (signer.variant() as u8)
-                .try_into()
-                .expect("SpxVariant and ParamId share discriminants");
-
             if let Some(sig) = picked.iter().find(|s| s.signer_index == i) {
-                let (_, expected_sig_len) = ckb_fips205_utils::verifying::lengths(param_id);
+                let expected_sig_len = signer.variant().signature_len();
                 if sig.signature.len() != expected_sig_len {
                     return Err(format!(
                         "S{} signature length mismatch: expected {}, got {}.",
@@ -480,11 +479,11 @@ impl MultisigConfig {
                         sig.signature.len()
                     ));
                 }
-                lock.push(ckb_fips205_utils::construct_flag(param_id, true));
+                lock.push(construct_flag(signer.variant(), true));
                 lock.extend_from_slice(signer.pubkey());
                 lock.extend_from_slice(&sig.signature);
             } else {
-                lock.push(ckb_fips205_utils::construct_flag(param_id, false));
+                lock.push(construct_flag(signer.variant(), false));
                 lock.extend_from_slice(signer.pubkey());
             }
         }

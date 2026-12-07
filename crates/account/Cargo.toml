@@ -2,15 +2,16 @@
 name = "qp-account"
 version = "1.0.0"
 edition = "2021"
-description = "Accounts of Quantum Purse's quantum-resistant lock script: lock configs, lock args, the lock script and its witness, built on qp-crypto."
+description = "QR Lock account constructions and ckb_tx_message_all signing message"
 license = "MIT"
 
 [dependencies]
 qp-crypto = { path = "../crypto" }
-# The lock's own blake2b (`Hasher`), its per-parameter-set key and signature
-# sizes (`verifying`, a default feature), and the builder of the message it
-# signs (`signing`).
-ckb-fips205-utils = { path = "../ckb-fips205-utils", features = ["signing"] }
+# blake2b for the lock's own hashes (`utils.rs`), and molecule for the
+# copied message builder; both with the same settings as the lock script
+# project's `ckb-fips205-utils`, which they were copied from.
+ckb-hash = { version = "1.0.1", default-features = false, features = ["ckb-contract"] }
+molecule = { version = "0.8", default-features = false }
 ckb-gen-types = { version = "1.0.2", default-features = false }
 ckb-mock-tx-types = "1.0.0"
 hex = { version = "0.4.3", features = ["serde"] }
