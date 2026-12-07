@@ -249,10 +249,19 @@ impl TrezorSession {
     ) -> Result<SphincsPlusAccount, TrezorSignerError> {
         let addr = self.get_address(account_index, variant, is_mainnet, true)?;
         let config = MultisigConfig::new_singlesig(variant, addr.pubkey, TREZOR_CONVENTION);
-        Ok(SphincsPlusAccount {
-            index: account_index,
-            lock_args: hex::encode(&addr.lock_args),
-            config,
-        })
+        let account = SphincsPlusAccount::new(account_index, config);
+        // The account's lock args come from its public key; the device sends
+        // its own. A mismatch means the two disagree on the account, so it
+        // isn't stored.
+        let device_lock_args = hex::encode(&addr.lock_args);
+        if account.lock_args() != device_lock_args {
+            return Err(TrezorSignerError::Protocol(format!(
+                "The device gave lock args {} for account {}, but its public key hashes to {}.",
+                device_lock_args,
+                account_index,
+                account.lock_args()
+            )));
+        }
+        Ok(account)
     }
 }

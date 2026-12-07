@@ -94,14 +94,15 @@ fn new_accounts(
             wallet
                 .gen_singlesig_account(auth(key), passphrase)
                 .unwrap()
-                .lock_args
+                .lock_args()
+                .to_string()
         })
         .collect()
 }
 
 /// `account`'s key as the signer at `index` of a multisig.
 fn signer_at(index: u8, account: &SphincsPlusAccount) -> Signer {
-    let own = &account.config.signers()[0];
+    let own = &account.config().signers()[0];
     Signer::new(index, own.variant(), own.pubkey().to_vec()).unwrap()
 }
 
@@ -223,7 +224,8 @@ fn wallet_should_give_the_original_accounts_when_imported_from_its_seed_phrase()
             original
                 .gen_singlesig_account(AuthKey::CryptoKey(original_key.clone()), None)
                 .unwrap()
-                .lock_args
+                .lock_args()
+                .to_string()
         })
         .collect();
     let seed_phrase = original
@@ -246,7 +248,8 @@ fn wallet_should_give_the_original_accounts_when_imported_from_its_seed_phrase()
         .map(|_| {
             copy.gen_singlesig_account(AuthKey::CryptoKey(copy_key.clone()), None)
                 .unwrap()
-                .lock_args
+                .lock_args()
+                .to_string()
         })
         .collect();
 
@@ -336,7 +339,7 @@ fn wallet_should_refuse_to_sign_when_given_another_key() {
         .ckb_sign(
             AuthKey::CryptoKey(key),
             None,
-            account.lock_args.clone(),
+            account.lock_args().to_string(),
             message.clone(),
         )
         .unwrap();
@@ -346,7 +349,7 @@ fn wallet_should_refuse_to_sign_when_given_another_key() {
         .ckb_sign(
             AuthKey::CryptoKey(other_key),
             None,
-            account.lock_args,
+            account.lock_args().to_string(),
             message
         )
         .is_err());
@@ -455,7 +458,7 @@ fn signature_should_verify_only_with_the_account_that_made_it() {
         .raw_sign(
             AuthKey::CryptoKey(key),
             None,
-            signer.lock_args.clone(),
+            signer.lock_args().to_string(),
             message.clone(),
         )
         .unwrap();
@@ -464,7 +467,7 @@ fn signature_should_verify_only_with_the_account_that_made_it() {
         matches!(
             KeyVault::raw_verify(
                 SpxVariant::Sha2128F,
-                account.config.signers()[0].pubkey(),
+                account.config().signers()[0].pubkey(),
                 &message,
                 &signature,
             ),
@@ -531,7 +534,8 @@ fn passphrase_wallet_account_should_not_be_reachable_from_its_seed_phrase_alone(
     let protected_account = protected
         .gen_singlesig_account(AuthKey::CryptoKey(key.clone()), Some("orange river 42"))
         .unwrap()
-        .lock_args;
+        .lock_args()
+        .to_string();
     let seed_phrase = protected
         .export_seed_phrase(AuthKey::CryptoKey(key))
         .unwrap();
@@ -552,8 +556,8 @@ fn passphrase_wallet_account_should_not_be_reachable_from_its_seed_phrase_alone(
     let finder_account = finder
         .gen_singlesig_account(AuthKey::CryptoKey(finder_key), None)
         .unwrap()
-        .lock_args;
-
+        .lock_args()
+        .to_string();
     assert_ne!(finder_account, protected_account);
 }
 
@@ -1157,7 +1161,7 @@ fn accounts_should_be_numbered_from_0_in_the_order_they_are_created() {
             wallet
                 .gen_singlesig_account(auth(&key), None)
                 .unwrap()
-                .index
+                .index()
         })
         .collect();
 
@@ -1236,7 +1240,10 @@ fn account_lookup_should_find_an_account_by_its_address() {
 
     let found = KeyVault::get_account(id, &addresses[1]).unwrap().unwrap();
 
-    assert_eq!((found.index, found.lock_args), (1, addresses[1].clone()));
+    assert_eq!(
+        (found.index(), found.lock_args()),
+        (1, addresses[1].as_str())
+    );
 }
 
 /// Looking up another wallet's address should find nothing.
@@ -1268,12 +1275,12 @@ fn multisig_account_should_be_created_when_a_signer_is_the_wallets_own_key() {
     let stored: Vec<String> = KeyVault::get_multisig_accounts(id)
         .unwrap()
         .into_iter()
-        .map(|account| account.lock_args)
+        .map(|account| account.lock_args().to_string())
         .collect();
-    assert_eq!(stored, vec![multisig.lock_args.clone()]);
+    assert_eq!(stored, vec![multisig.lock_args().to_string()]);
     assert!(KeyVault::get_all_lock_args(id)
         .unwrap()
-        .contains(&multisig.lock_args));
+        .contains(&multisig.lock_args().to_string()));
 }
 
 /// A multisig account creation should be refused when none of its signers is the
@@ -1418,7 +1425,7 @@ fn local_signers_should_be_the_wallets_own_keys_at_their_places() {
     assert_eq!(local.len(), 1);
     assert_eq!(
         (local[0].signer.index(), local[0].lock_args.as_str()),
-        (1, own.lock_args.as_str())
+        (1, own.lock_args())
     );
 }
 
@@ -1459,7 +1466,10 @@ fn hardware_wallet_should_store_a_new_account_that_is_next_in_number() {
 
     assert_eq!(
         KeyVault::get_singlesig_lock_args(id).unwrap(),
-        vec![accounts[0].lock_args.clone(), accounts[1].lock_args.clone()]
+        vec![
+            accounts[0].lock_args().to_string(),
+            accounts[1].lock_args().to_string()
+        ]
     );
 }
 
@@ -1484,7 +1494,7 @@ fn hardware_wallet_should_refuse_a_new_account_that_is_not_next_in_number() {
     assert!(KeyVault::add_hw_watch_only_account(id, accounts[2].clone()).is_err());
     assert_eq!(
         KeyVault::get_singlesig_lock_args(id).unwrap(),
-        vec![accounts[0].lock_args.clone()]
+        vec![accounts[0].lock_args().to_string()]
     );
 }
 
@@ -1501,10 +1511,10 @@ fn wallet_opened_again_should_keep_its_accounts_and_continue_their_numbering() {
     let reopened = KeyVault::new(SpxVariant::Sha2128F, id);
     let next = reopened.gen_singlesig_account(auth(&key), None).unwrap();
 
-    assert_eq!(next.index, 2);
+    assert_eq!(next.index(), 2);
     let stored = KeyVault::get_singlesig_lock_args(id).unwrap();
     assert_eq!(stored[..2], earlier[..]);
-    assert_eq!(stored[2], next.lock_args);
+    assert_eq!(stored[2], next.lock_args());
 }
 
 /// A wallet should remember the parameter set it was created with.

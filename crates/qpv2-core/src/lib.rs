@@ -94,7 +94,7 @@ impl KeyVault {
         let accounts = db::get_singlesig_accounts(wallet_id).map_err(|e| e.to_string())?;
         let lock_args_array: Vec<String> = accounts
             .into_iter()
-            .map(|account| account.lock_args)
+            .map(|account| account.lock_args().to_string())
             .collect();
         Ok(lock_args_array)
     }
@@ -140,12 +140,12 @@ impl KeyVault {
                 accounts
                     .iter()
                     .find(|a| {
-                        let own = &a.config.signers()[0];
+                        let own = &a.config().signers()[0];
                         own.pubkey() == signer.pubkey() && own.variant() == signer.variant()
                     })
                     .map(|a| LocalSigner {
                         signer: signer.clone(),
-                        lock_args: a.lock_args.clone(),
+                        lock_args: a.lock_args().to_string(),
                     })
             })
             .collect();
@@ -163,7 +163,7 @@ impl KeyVault {
     pub fn get_all_lock_args(wallet_id: u32) -> Result<Vec<String>, String> {
         Ok(Self::get_all_accounts(wallet_id)?
             .into_iter()
-            .map(|a| a.lock_args)
+            .map(|a| a.lock_args().to_string())
             .collect())
     }
 
@@ -307,13 +307,7 @@ impl KeyVault {
             pub_key.as_ref().to_vec(),
             single_sig_convention,
         );
-        let lock_script_args = config.lock_script_args();
-
-        let account = SphincsPlusAccount {
-            index,
-            lock_args: lock_script_args.to_string(),
-            config,
-        };
+        let account = SphincsPlusAccount::new(index, config);
 
         db::add_singlesig_account(self.wallet_id, account.clone()).map_err(|e| e.to_string())?;
 
@@ -360,13 +354,7 @@ impl KeyVault {
         let config = MultisigConfig::new_multisig(required_first_n, threshold, signers)?;
         // Refuses a multisig this wallet holds no key for.
         Self::find_local_signers(wallet_id, &config)?;
-        let lock_script_args = config.lock_script_args();
-
-        let account = SphincsPlusAccount {
-            index: 0,
-            lock_args: lock_script_args.to_string(),
-            config,
-        };
+        let account = SphincsPlusAccount::new(0, config);
 
         db::add_multisig_account(wallet_id, account.clone()).map_err(|e| e.to_string())?;
 
@@ -513,8 +501,8 @@ impl KeyVault {
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = seed.derive_spx_keys(account.index)?;
-        let config = &account.config;
+        let (_, pri_key) = seed.derive_spx_keys(account.index())?;
+        let config = &account.config();
 
         // Signing lives in `qp-crypto`; the wallet supplies the key and the lock header.
         qp_crypto::ckb_sign(self.variant, &pri_key, &message, config.header_bytes())
@@ -551,7 +539,7 @@ impl KeyVault {
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = seed.derive_spx_keys(account.index)?;
+        let (_, pri_key) = seed.derive_spx_keys(account.index())?;
 
         // Signing lives in `qp-crypto`; the wallet supplies the key.
         qp_crypto::sign(self.variant, &pri_key, &message)
@@ -648,14 +636,8 @@ impl KeyVault {
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
             );
-            let lock_script_args = config.lock_script_args();
-
-            let account = SphincsPlusAccount {
-                index: 0,
-                lock_args: lock_script_args.to_string(),
-                config,
-            };
-            lock_args_array.push(lock_script_args.to_string());
+            let account = SphincsPlusAccount::new(0, config);
+            lock_args_array.push(account.lock_args().to_string());
 
             db::add_singlesig_account(self.wallet_id, account).map_err(|e| e.to_string())?;
         }
@@ -773,11 +755,12 @@ impl KeyVault {
         account: SphincsPlusAccount,
     ) -> Result<(), String> {
         let next = Self::get_singlesig_lock_args(wallet_id)?.len() as u32;
-        if next != account.index {
+        if next != account.index() {
             return Err(format!(
                 "The wallet's accounts changed while the device was confirming account {} \
                  (the next account is now {}). Try again.",
-                account.index, next
+                account.index(),
+                next
             ));
         }
         db::add_singlesig_account(wallet_id, account).map_err(|e| e.to_string())

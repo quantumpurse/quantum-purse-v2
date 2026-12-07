@@ -108,8 +108,8 @@ impl MasterSeed {
         let Some(first) = accounts.first() else {
             return Ok(());
         };
-        let (pub_key, _) = self.derive_spx_keys(first.index)?;
-        if pub_key.as_ref() != first.config.signers()[0].pubkey() {
+        let (pub_key, _) = self.derive_spx_keys(first.index())?;
+        if pub_key.as_ref() != first.config().signers()[0].pubkey() {
             let msg = "Wrong passphrase. It produced an account this wallet doesn't have.";
             tracing::error!("{} (wallet_id={})", msg, vault.wallet_id);
             return Err(msg.to_string());

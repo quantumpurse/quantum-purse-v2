@@ -171,9 +171,10 @@ impl App {
             return;
         }
 
-        self.balances.insert(account.lock_args.clone(), Some(0));
+        self.balances
+            .insert(account.lock_args().to_string(), Some(0));
         self.spendable_balances
-            .insert(account.lock_args.clone(), Some(0));
+            .insert(account.lock_args().to_string(), Some(0));
         // A wallet's first account may hold history: `qp wallet create --trezor`
         // makes the wallet empty, and this makes its first account.
         let start = if self.accounts.is_empty() {
@@ -181,10 +182,7 @@ impl App {
         } else {
             StartingBlock::Tip
         };
-        self.register_lock_scripts_with_light_client(
-            std::slice::from_ref(&account.lock_args),
-            start,
-        );
+        self.register_lock_scripts_with_light_client(&[account.lock_args().to_string()], start);
         self.accounts.push(account);
         self.refresh_wallet_cache();
         self.status = Status::Info("New Trezor account imported!".to_string());

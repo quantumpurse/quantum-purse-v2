@@ -629,11 +629,11 @@ impl App {
                     for record in &records {
                         let owner_idx = accounts
                             .iter()
-                            .position(|a| a.lock_args == record.owner_lock_args);
+                            .position(|a| a.lock_args() == record.owner_lock_args);
                         let counterparty_idx = record
                             .internal_counterparty_lock_args
                             .as_ref()
-                            .and_then(|args| accounts.iter().position(|a| a.lock_args == *args));
+                            .and_then(|args| accounts.iter().position(|a| a.lock_args() == *args));
                         any_pending |= record.is_pending;
 
                         let (rect, response) =

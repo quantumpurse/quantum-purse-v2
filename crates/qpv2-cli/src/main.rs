@@ -102,7 +102,7 @@ impl RequestFileArg {
         &self,
         account: &qpv2_core::types::SphincsPlusAccount,
     ) -> Result<Option<&str>, String> {
-        if account.config.is_single_sig() {
+        if account.config().is_single_sig() {
             if self.output.is_some() || self.force {
                 return Err(
                     "--output and --force apply only to a multisig account, whose transaction is written to a multisig transaction file. This account is single-sig, so its transaction is sent."
@@ -528,7 +528,7 @@ fn create_first_account(vault: &KeyVault, auth: AuthKey) -> Result<(), String> {
         )
     })?;
     eprintln!("✓ First account created");
-    print_result("Account", &account.lock_args);
+    print_result("Account", account.lock_args());
     Ok(())
 }
 
@@ -897,7 +897,7 @@ fn handle_dao_list(
 
     let mut found_any = false;
     for account in &accounts {
-        let address = lock_args_to_address(&account.lock_args, is_mainnet)?;
+        let address = lock_args_to_address(account.lock_args(), is_mainnet)?;
         let (deposited, prepared) = ckb_node::queries::categorize_dao_cells(&qp_client, &address)
             .map_err(|e| format!("Failed to query DAO cells: {}", e))?;
 
@@ -906,7 +906,7 @@ fn handle_dao_list(
         }
         found_any = true;
 
-        println!("Account: {}", account.lock_args);
+        println!("Account: {}", account.lock_args());
         if !deposited.is_empty() {
             println!("  Deposited:");
             for cell in &deposited {
@@ -1031,7 +1031,7 @@ fn write_signing_request(
     let request = qpv2_core::types::SigningRequest::new(
         unsigned_tx,
         &input_cells,
-        &account.config,
+        account.config(),
         0,
         qp_client.is_mainnet(),
         metadata,
@@ -1044,8 +1044,8 @@ fn write_signing_request(
 
     eprintln!(
         "This is a {}-of-{} multisig account, so nothing was sent.",
-        account.config.threshold(),
-        account.config.signers().len()
+        account.config().threshold(),
+        account.config().signers().len()
     );
     eprintln!("Message: {}", message);
     eprintln!(
@@ -1260,7 +1260,7 @@ fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
         return Err("Amount must be greater than zero.".to_string());
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
 
@@ -1324,7 +1324,7 @@ fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), St
         .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
@@ -1389,7 +1389,7 @@ fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), S
         .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
     let request_path = request_file.path_for(&account)?;
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
@@ -1461,7 +1461,7 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
         return Err("Amount must be greater than zero.".to_string());
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let is_mainnet = qp_client.is_mainnet();
 
@@ -1539,7 +1539,7 @@ fn sign_with_trezor(
     let context = ckb_node::tx_builder::fetch_hardware_signing_context(qp_client, &unsigned_tx)
         .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
 
-    let variant = account.config.signers()[0].variant();
+    let variant = account.config().signers()[0].variant();
     let sign_group: Vec<u32> = (0..unsigned_tx.inputs().len() as u32).collect();
 
     device_cue("Confirm the transaction on your Trezor...");
@@ -1547,11 +1547,11 @@ fn sign_with_trezor(
         .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
     let signed = device
         .sign_tx_with_context(
-            account.index,
+            account.index(),
             variant,
             qp_client.is_mainnet(),
             &unsigned_tx,
-            account.config.max_witness_lock_size(),
+            account.config().max_witness_lock_size(),
             &context.prev_txs,
             &context.prev_tx_block_hashes,
             &context.headers,
@@ -2028,7 +2028,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                         vault.gen_singlesig_account(auth, None)?
                     };
                     eprintln!("✓ New account created");
-                    print_result("Account", &account.lock_args);
+                    print_result("Account", account.lock_args());
                 }
 
                 AccountCommands::NewMultisig {
@@ -2064,10 +2064,10 @@ fn run_command(cli: Cli) -> Result<(), String> {
                     )?;
                     eprintln!(
                         "✓ Multisig account created ({}-of-{})",
-                        account.config.threshold(),
-                        account.config.signers().len()
+                        account.config().threshold(),
+                        account.config().signers().len()
                     );
-                    print_result("Account", &account.lock_args);
+                    print_result("Account", account.lock_args());
                 }
 
                 AccountCommands::List => {
@@ -2084,8 +2084,8 @@ fn run_command(cli: Cli) -> Result<(), String> {
                             println!("  Index  Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in single.iter().enumerate() {
-                                let signer = &account.config.signers()[0];
-                                println!("  [{}]    {}", idx, account.lock_args);
+                                let signer = &account.config().signers()[0];
+                                println!("  [{}]    {}", idx, account.lock_args());
                                 println!(
                                     "         Pubkey:  {}:{}",
                                     signer.variant(),
@@ -2100,13 +2100,13 @@ fn run_command(cli: Cli) -> Result<(), String> {
                             println!("  Index  Type       Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in multisig.iter().enumerate() {
-                                let n = account.config.signers().len();
+                                let n = account.config().signers().len();
                                 println!(
                                     "  [{}]    {}-of-{:<4}  {}",
                                     idx,
-                                    account.config.threshold(),
+                                    account.config().threshold(),
                                     n,
-                                    account.lock_args
+                                    account.lock_args()
                                 );
                             }
                         }

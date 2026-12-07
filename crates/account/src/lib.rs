@@ -493,15 +493,54 @@ impl MultisigConfig {
 }
 
 /// Represents a SPHINCS+ account within the quantum-resistant lock script.
+///
+/// The fields are private so that an account's lock args are always the hash
+/// of its config: balances are read by the lock args while signing builds the
+/// lock from the config, so if they disagreed the wallet would show funds it
+/// can't spend. An account from outside this crate comes from
+/// [`SphincsPlusAccount::new`], which computes the lock args, or from JSON,
+/// which is checked the same way.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(try_from = "ReprSphincsPlusAccount")]
 pub struct SphincsPlusAccount {
     /// Derivation index — used to derive this wallet's SPHINCS+ key pair from the master seed.
-    pub index: u32,
+    index: u32,
     /// Hex-encoded lock script arguments (32-byte blake2b hash of multisig config).
-    pub lock_args: String,
+    lock_args: String,
     /// Lock script multisig configuration.
-    pub config: MultisigConfig,
+    config: MultisigConfig,
+}
+
+impl SphincsPlusAccount {
+    /// The account at `index` for `config`, with its lock args computed from
+    /// the config.
+    pub fn new(index: u32, config: MultisigConfig) -> Self {
+        let lock_args = config.lock_script_args().to_string();
+        SphincsPlusAccount {
+            index,
+            lock_args,
+            config,
+        }
+    }
+
+    /// Changes the account's index. Storage numbers accounts as it saves
+    /// them; the index isn't part of the lock args, so they still match.
+    pub fn set_index(&mut self, index: u32) {
+        self.index = index;
+    }
+
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Hex-encoded lock script arguments, the hash of [`Self::config`].
+    pub fn lock_args(&self) -> &str {
+        &self.lock_args
+    }
+
+    pub fn config(&self) -> &MultisigConfig {
+        &self.config
+    }
 }
 
 /// A `SphincsPlusAccount` as written in JSON. Reading one goes through the

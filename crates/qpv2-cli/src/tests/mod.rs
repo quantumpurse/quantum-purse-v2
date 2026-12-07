@@ -110,7 +110,7 @@ fn accounts_of(id: u32) -> Vec<String> {
 /// The public key of the first account of the wallet with number `id`.
 fn public_key_of(id: u32) -> Vec<u8> {
     let accounts = KeyVault::get_all_accounts(id).unwrap();
-    accounts[0].config.signers()[0].pubkey().to_vec()
+    accounts[0].config().signers()[0].pubkey().to_vec()
 }
 
 /// A signature of `message` by the first account of the wallet with number
@@ -118,7 +118,12 @@ fn public_key_of(id: u32) -> Vec<u8> {
 fn signature_by(id: u32, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let account = KeyVault::get_all_accounts(id).unwrap().remove(0);
     KeyVault::new(SpxVariant::Sha2128F, id)
-        .raw_sign(key_of(id), None, account.lock_args, message.to_vec())
+        .raw_sign(
+            key_of(id),
+            None,
+            account.lock_args().to_string(),
+            message.to_vec(),
+        )
         .unwrap()
 }
 
@@ -683,7 +688,7 @@ fn multisig_account_should_get_the_rules_given_on_the_command_line() {
 
     let accounts = KeyVault::get_multisig_accounts(mine).unwrap();
     assert_eq!(accounts.len(), 1);
-    let config = &accounts[0].config;
+    let config = &accounts[0].config();
     assert_eq!(config.threshold(), 2);
     assert_eq!(config.required_first_n(), 1);
     let order: Vec<Vec<u8>> = config

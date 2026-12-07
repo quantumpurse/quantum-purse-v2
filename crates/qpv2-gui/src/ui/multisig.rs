@@ -67,17 +67,17 @@ impl App {
                     .accounts
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.config.signers().len() > 1)
+                    .filter(|(_, a)| a.config().signers().len() > 1)
                     .map(|(i, a)| {
                         let address = match crate::utils::lock_args_to_address(
-                            &a.lock_args,
+                            a.lock_args(),
                             self.qp_client.is_mainnet(),
                         ) {
                             Ok(addr) => addr.to_string(),
-                            Err(_) => format!("0x{}", a.lock_args),
+                            Err(_) => format!("0x{}", a.lock_args()),
                         };
                         let signers = a
-                            .config
+                            .config()
                             .signers()
                             .iter()
                             .map(|s| {
@@ -85,8 +85,8 @@ impl App {
                                 // A signer is "local" when one of this wallet's
                                 // single-sig accounts carries the same pubkey.
                                 let is_local = self.accounts.iter().any(|x| {
-                                    x.config.is_single_sig()
-                                        && x.config.signers()[0].pubkey() == s.pubkey()
+                                    x.config().is_single_sig()
+                                        && x.config().signers()[0].pubkey() == s.pubkey()
                                 });
                                 SignerLine {
                                     // Counted from 1 on screen.
@@ -104,11 +104,11 @@ impl App {
                             index: i,
                             config: format!(
                                 "{}/{}",
-                                a.config.threshold(),
-                                a.config.signers().len()
+                                a.config().threshold(),
+                                a.config().signers().len()
                             ),
                             address,
-                            balance: self.spendable_balances.get(&a.lock_args).copied(),
+                            balance: self.spendable_balances.get(a.lock_args()).copied(),
                             signers,
                         }
                     })

@@ -94,7 +94,7 @@ impl App {
                     "No accounts available".to_string()
                 } else {
                     let idx = self.transfer_from_account.min(self.accounts.len() - 1);
-                    let lock_args = &self.accounts[idx].lock_args;
+                    let lock_args = self.accounts[idx].lock_args();
                     let bal = self
                         .spendable_balances
                         .get(lock_args)
@@ -104,7 +104,7 @@ impl App {
                         Some(b) => format_ckb_balance(b),
                         None => "--".to_string(),
                     };
-                    let ms = if self.accounts[idx].config.signers().len() > 1 {
+                    let ms = if self.accounts[idx].config().signers().len() > 1 {
                         " multisig"
                     } else {
                         ""
@@ -129,10 +129,10 @@ impl App {
                         for (i, account) in self.accounts.iter().enumerate() {
                             let bal = self
                                 .spendable_balances
-                                .get(&account.lock_args)
+                                .get(account.lock_args())
                                 .and_then(|b| b.as_ref())
                                 .copied();
-                            let ms = if account.config.signers().len() > 1 {
+                            let ms = if account.config().signers().len() > 1 {
                                 " multisig"
                             } else {
                                 ""
@@ -236,7 +236,7 @@ impl App {
                         let idx = self.transfer_from_account.min(self.accounts.len() - 1);
                         if let Some(sh) = self
                             .spendable_balances
-                            .get(&self.accounts[idx].lock_args)
+                            .get(self.accounts[idx].lock_args())
                             .copied()
                             .flatten()
                         {

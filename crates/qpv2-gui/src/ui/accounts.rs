@@ -91,21 +91,21 @@ impl App {
                     .accounts
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.config.signers().len() == 1)
+                    .filter(|(_, a)| a.config().signers().len() == 1)
                     .map(|(i, a)| {
                         let address = match crate::utils::lock_args_to_address(
-                            &a.lock_args,
+                            a.lock_args(),
                             self.qp_client.is_mainnet(),
                         ) {
                             Ok(addr) => addr.to_string(),
-                            Err(_) => format!("0x{}", a.lock_args),
+                            Err(_) => format!("0x{}", a.lock_args()),
                         };
                         AccountRow {
                             index: i,
                             address,
-                            balance: self.spendable_balances.get(&a.lock_args).copied(),
-                            variant: format!("{}", a.config.signers()[0].variant()),
-                            pubkey_hex: hex::encode(a.config.signers()[0].pubkey()),
+                            balance: self.spendable_balances.get(a.lock_args()).copied(),
+                            variant: format!("{}", a.config().signers()[0].variant()),
+                            pubkey_hex: hex::encode(a.config().signers()[0].pubkey()),
                         }
                     })
                     .collect();

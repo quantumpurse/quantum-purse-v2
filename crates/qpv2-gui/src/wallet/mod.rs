@@ -174,8 +174,11 @@ impl App {
             Ok(accounts) => {
                 self.accounts = accounts;
                 self.auth_method = Some(auth_method);
-                let lock_args: Vec<String> =
-                    self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+                let lock_args: Vec<String> = self
+                    .accounts
+                    .iter()
+                    .map(|a| a.lock_args().to_string())
+                    .collect();
                 self.screen = Screen::Unlocked;
                 self.status = Status::Info(success_msg.to_string());
                 self.register_lock_scripts_with_light_client(&lock_args, start);
@@ -217,7 +220,11 @@ impl App {
         let public_rpc_url =
             ckb_node::NodeConfig::default_rpc_url_for(ckb_node::NodeType::PublicRpc, network)
                 .to_string();
-        let lock_args: Vec<String> = self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.earliest_funding_block_rx = Some(rx);
@@ -242,7 +249,11 @@ impl App {
         {
             return;
         }
-        let lock_args: Vec<String> = self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
         if let Err(e) =
             ckb_node::lc::register_all_lock_scripts(&self.qp_client, &lock_args, start_block)
         {
@@ -710,11 +721,12 @@ impl App {
                 tracing::info!(
                     "Account created (wallet_id={}, lock_args={}...)",
                     self.wallet_id,
-                    &account.lock_args[..8.min(account.lock_args.len())]
+                    &account.lock_args()[..8.min(account.lock_args().len())]
                 );
-                self.balances.insert(account.lock_args.clone(), Some(0));
+                self.balances
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.spendable_balances
-                    .insert(account.lock_args.clone(), Some(0));
+                    .insert(account.lock_args().to_string(), Some(0));
                 // A wallet's first account may hold history: an import whose
                 // first account failed opens empty, and this makes it.
                 let start = if self.accounts.is_empty() {
@@ -723,7 +735,7 @@ impl App {
                     StartingBlock::Tip
                 };
                 self.register_lock_scripts_with_light_client(
-                    std::slice::from_ref(&account.lock_args),
+                    &[account.lock_args().to_string()],
                     start,
                 );
                 self.accounts.push(account);
@@ -866,13 +878,14 @@ impl App {
                 tracing::info!(
                     "Multisig account created (wallet_id={}, lock_args={}...)",
                     self.wallet_id,
-                    &account.lock_args[..8.min(account.lock_args.len())]
+                    &account.lock_args()[..8.min(account.lock_args().len())]
                 );
-                self.balances.insert(account.lock_args.clone(), Some(0));
+                self.balances
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.spendable_balances
-                    .insert(account.lock_args.clone(), Some(0));
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.register_lock_scripts_with_light_client(
-                    std::slice::from_ref(&account.lock_args),
+                    &[account.lock_args().to_string()],
                     StartingBlock::Tip,
                 );
                 self.accounts.push(account);

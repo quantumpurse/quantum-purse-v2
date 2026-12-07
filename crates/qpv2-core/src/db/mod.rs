@@ -134,14 +134,14 @@ pub fn add_singlesig_account(
     mut account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_singlesig(wallet_id)?;
-    if accounts.contains_key(&account.lock_args) {
+    if accounts.contains_key(account.lock_args()) {
         return Err(KeyVaultDBError::DatabaseError(
             "Account already exists.".to_string(),
         ));
     }
     let count = accounts.len();
-    account.index = count as u32;
-    accounts.insert(account.lock_args.clone(), account);
+    account.set_index(count as u32);
+    accounts.insert(account.lock_args().to_string(), account);
     let path = get_singlesig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;
     let mut file = File::create(path)?;
@@ -176,7 +176,7 @@ pub fn clear_singlesig_accounts(wallet_id: u32) -> Result<(), KeyVaultDBError> {
 pub fn get_singlesig_accounts(wallet_id: u32) -> Result<Vec<SphincsPlusAccount>, KeyVaultDBError> {
     let accounts = load_singlesig(wallet_id)?;
     let mut account_list: Vec<SphincsPlusAccount> = accounts.into_values().collect();
-    account_list.sort_by_key(|a| a.index);
+    account_list.sort_by_key(|a| a.index());
     Ok(account_list)
 }
 
@@ -205,14 +205,14 @@ pub fn add_multisig_account(
     mut account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_multisig(wallet_id)?;
-    if accounts.contains_key(&account.lock_args) {
+    if accounts.contains_key(account.lock_args()) {
         return Err(KeyVaultDBError::DatabaseError(
             "Multisig account already exists.".to_string(),
         ));
     }
     let count = accounts.len();
-    account.index = count as u32;
-    accounts.insert(account.lock_args.clone(), account);
+    account.set_index(count as u32);
+    accounts.insert(account.lock_args().to_string(), account);
     let path = get_multisig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;
     let mut file = File::create(path)?;
@@ -231,7 +231,7 @@ pub fn get_multisig_account(
 pub fn get_multisig_accounts(wallet_id: u32) -> Result<Vec<SphincsPlusAccount>, KeyVaultDBError> {
     let accounts = load_multisig(wallet_id)?;
     let mut account_list: Vec<SphincsPlusAccount> = accounts.into_values().collect();
-    account_list.sort_by_key(|a| a.index);
+    account_list.sort_by_key(|a| a.index());
     Ok(account_list)
 }
 

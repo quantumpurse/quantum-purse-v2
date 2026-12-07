@@ -56,7 +56,7 @@ fn single_sig_summary(
         tx,
         input_cells,
         headers,
-        &account.config.lock_script(is_mainnet),
+        &account.config().lock_script(is_mainnet),
         is_mainnet,
     )
     .map(|summary| summary.lines_for("this account"))
@@ -90,7 +90,7 @@ fn sign_transaction(
         vault.wallet_id
     );
 
-    if account.config.is_single_sig() {
+    if account.config().is_single_sig() {
         // ── Single-sig: sign and fill the witness ──
         let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, input_cells, 0)
             .map_err(|e| format!("Failed to compute tx message: {}", e))?;
@@ -99,7 +99,7 @@ fn sign_transaction(
             .ckb_sign(
                 auth,
                 None,
-                account.lock_args.clone(),
+                account.lock_args().to_string(),
                 message.as_bytes().to_vec(),
             )
             .map_err(|e| format!("Signing failed: {}", e))?;
@@ -114,13 +114,13 @@ fn sign_transaction(
     // of this wallet it needs. When it needs none of them, as when every
     // place this wallet could fill is another signer's, it goes out unsigned
     // for the others. ──
-    let from_addr = crate::utils::lock_args_to_address(&account.lock_args, is_mainnet)
+    let from_addr = crate::utils::lock_args_to_address(account.lock_args(), is_mainnet)
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("0x{}", account.lock_args));
+        .unwrap_or_else(|_| format!("0x{}", account.lock_args()));
     let request = qpv2_core::types::SigningRequest::new(
         &unsigned_tx,
         input_cells,
-        &account.config,
+        account.config(),
         0,
         is_mainnet,
         qpv2_core::types::SigningMetadata {
@@ -140,7 +140,7 @@ fn sign_transaction(
     tracing::info!(
         "Multisig: this wallet made {} of {} signatures.",
         tx.signatures().len(),
-        account.config.threshold()
+        account.config().threshold()
     );
     Ok(SignedTx::Multisig(Box::new(tx)))
 }
@@ -181,7 +181,7 @@ impl App {
 
         // validate from account
         let from_idx = self.transfer_from_account.min(self.accounts.len() - 1);
-        let lock_args = self.accounts[from_idx].lock_args.clone();
+        let lock_args = self.accounts[from_idx].lock_args().to_string();
 
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
@@ -248,7 +248,7 @@ impl App {
         };
 
         let account = &self.accounts[from_idx];
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         let send_all = self.transfer_all;
 
@@ -351,7 +351,7 @@ impl App {
         }
 
         let from_idx = self.dao_deposit_from_account.min(self.accounts.len() - 1);
-        let lock_args = self.accounts[from_idx].lock_args.clone();
+        let lock_args = self.accounts[from_idx].lock_args().to_string();
 
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
@@ -374,7 +374,7 @@ impl App {
         };
 
         let account = &self.accounts[from_idx];
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         let deposit_all = self.dao_deposit_all;
 
@@ -474,14 +474,14 @@ impl App {
 
         let fee_rate: u64 = self.dao_deposit_fee_rate.trim().parse().unwrap_or(1000);
 
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a,
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
                 return;
             }
         };
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         tracing::info!("DAO prepare started: wallet_id={}", self.wallet_id);
         self.tx_status = TransactionStatus::Building;
@@ -550,14 +550,14 @@ impl App {
 
         let fee_rate: u64 = self.dao_deposit_fee_rate.trim().parse().unwrap_or(1000);
 
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a,
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
                 return;
             }
         };
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         tracing::info!("DAO withdraw started: wallet_id={}", self.wallet_id);
         self.tx_status = TransactionStatus::Building;
@@ -613,7 +613,7 @@ impl App {
         headers: Vec<HeaderView>,
         lock_args: String,
     ) {
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a.clone(),
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
@@ -621,16 +621,16 @@ impl App {
             }
         };
 
-        if !account.config.is_single_sig() {
+        if !account.config().is_single_sig() {
             self.tx_status = TransactionStatus::Error(
                 "Signing a multisig transaction on a Trezor is not supported yet.".to_string(),
             );
             return;
         }
 
-        let variant = account.config.signers()[0].variant();
-        let account_index = account.index;
-        let signing_lock_size = account.config.max_witness_lock_size();
+        let variant = account.config().signers()[0].variant();
+        let account_index = account.index();
+        let signing_lock_size = account.config().max_witness_lock_size();
         let is_mainnet = self.qp_client.is_mainnet();
         let qp_client = self.qp_client.clone();
 
@@ -777,7 +777,7 @@ impl App {
         let account = self
             .accounts
             .iter()
-            .find(|a| a.lock_args == lock_args)
+            .find(|a| a.lock_args() == lock_args)
             .cloned()
             .ok_or_else(|| "Account not found.".to_string())?;
         let variant = KeyVault::get_spx_variant(self.wallet_id)
