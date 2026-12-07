@@ -138,14 +138,7 @@ fn refuse_overwrite(path: &str, force: bool) -> Result<(), String> {
 fn write_seed_phrase_to_new_file(path: &str, seed_phrase: &str) -> Result<(), String> {
     use std::io::Write;
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|e| match e.kind() {
+    let mut file = create_owner_only_file(path).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => format!(
             "'{}' already exists, and was left as it is. Choose a new file name.",
             path
@@ -163,6 +156,182 @@ fn write_seed_phrase_to_new_file(path: &str, seed_phrase: &str) -> Result<(), St
         return Err(format!("Failed to write '{}': {}", path, e));
     }
     Ok(())
+}
+
+/// A new file at `path`, open for writing, that only its owner can open.
+/// Fails if a file is already there.
+#[cfg(unix)]
+fn create_owner_only_file(path: &str) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// A new file at `path`, open for writing, that only its owner can open.
+/// Fails if a file is already there.
+///
+/// Windows has no file mode. A new file takes its folder's access list, and
+/// in a folder other accounts can read, such as `C:\backup`, that lets them
+/// read the file. So the file is created with an access list of its own,
+/// holding one entry: the account running this program. `OpenOptions` can't
+/// pass an access list, hence the direct Windows calls.
+///
+/// The entry names the account, not "the file's owner": a file made from an
+/// administrator terminal is owned by the Administrators group, and an entry
+/// for its owner would refuse the user's own programs that aren't elevated.
+#[cfg(windows)]
+fn create_owner_only_file(path: &str) -> io::Result<fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    // Windows reads a path up to its first NUL, so one inside the path would
+    // create a file under a shorter name than the one asked for.
+    if path.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path contains a NUL character",
+        ));
+    }
+    let wide = |text: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    };
+
+    // The access list, in Windows' text form. "D:P" makes it the file's own,
+    // taking nothing from the folder. "(A;;FA;;;<id>)" is its one entry: full
+    // access for the account with that id.
+    let access_list = wide(&format!("D:P(A;;FA;;;{})", current_account_id()?));
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `access_list` is NUL-terminated and outlives the call, and
+    // `descriptor` is a valid place for the result.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            access_list.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    // Without the access list the file is not created at all.
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide_path = wide(path);
+    // The access and sharing `OpenOptions::new().write(true).create_new(true)`
+    // asks for, so the file behaves like one opened that way.
+    // SAFETY: `wide_path` is NUL-terminated, and `attributes` with the
+    // descriptor it points to are valid for the whole call.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    // The error is read before `LocalFree`, which may replace it.
+    let created = if handle == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(handle)
+    };
+    // SAFETY: the conversion above allocated `descriptor`, and nothing uses
+    // it after this.
+    unsafe { LocalFree(descriptor) };
+    // SAFETY: `handle` is an open file handle that nothing else owns.
+    created.map(|handle| unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// The id (SID) of the Windows account running this program, as text.
+#[cfg(windows)]
+fn current_account_id() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the current process's handle is always valid, and `token` is a
+    // valid place for the result.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Room for the account's entry and the longest id Windows allows (68
+    // bytes), aligned the way the entry needs.
+    let mut buffer = [0u64; 16];
+    let mut written = 0u32;
+    // SAFETY: `token` is open, and `buffer` is writable for the size given.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut written,
+        )
+    };
+    let id = if read == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: Windows wrote a `TOKEN_USER` at the start of `buffer`, and
+        // its id points into `buffer`, which is still alive.
+        unsafe { sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    };
+    // SAFETY: `token` was opened above and isn't used again.
+    unsafe { CloseHandle(token) };
+    id
+}
+
+/// A Windows account id (SID) as text, such as "S-1-5-21-…".
+///
+/// # Safety
+/// `sid` must point to a valid account id.
+#[cfg(windows)]
+unsafe fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the caller gives a valid `sid`, and `text` is a valid place
+    // for the result.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Windows wrote NUL-terminated text at `text`, which stays
+    // allocated until the `LocalFree` below.
+    let id = unsafe {
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    };
+    // SAFETY: Windows allocated `text`, and nothing uses it after this.
+    unsafe { LocalFree(text.cast()) };
+    Ok(id)
 }
 
 #[derive(Subcommand)]

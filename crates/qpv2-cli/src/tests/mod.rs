@@ -478,6 +478,133 @@ fn seed_phrase_saved_to_a_file_should_be_readable_by_its_owner_only() {
     assert_eq!(mode & 0o077, 0, "the file's mode is {:o}", mode & 0o777);
 }
 
+/// A seed phrase saved to a file should be readable only by the account
+/// that saved it, on Windows too.
+///
+/// Windows has no file mode: a new file takes its folder's access list, and
+/// in a folder other accounts can read, that gives them the funds. So the
+/// file must carry its own access list, with one entry, for the account
+/// that ran the export.
+#[cfg(windows)]
+#[test]
+fn seed_phrase_saved_to_a_file_should_be_readable_by_its_owner_only() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    keychain_wallet("mine");
+    let saved = TestFile::new("export-mode");
+
+    qp(&["wallet", "export", "mine", "-o", saved.path()], &[]).unwrap();
+
+    let access_list = access_list_of(saved.path());
+    assert!(
+        access_list.takes_nothing_from_folder,
+        "the file takes its folder's access list"
+    );
+    assert_eq!(access_list.allowed, vec![account_id_from_whoami()]);
+    assert_eq!(access_list.other_entries, 0);
+}
+
+/// The id (SID) of the account running the tests, as Windows' own `whoami`
+/// reports it: a second opinion, independent of the wallet's code.
+#[cfg(windows)]
+fn account_id_from_whoami() -> String {
+    // One line: "computer\name","S-1-5-21-…"
+    let output = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .expect("whoami didn't run");
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let id = line.rsplit(',').next().unwrap().trim_matches('"');
+    assert!(id.starts_with("S-1-"), "unexpected whoami output: {line}");
+    id.to_string()
+}
+
+/// What a file's access list holds.
+#[cfg(windows)]
+struct AccessList {
+    /// The list is the file's own: no entry comes from its folder.
+    takes_nothing_from_folder: bool,
+    /// The id (SID) of each account an entry allows access to.
+    allowed: Vec<String>,
+    /// Entries of any other kind.
+    other_entries: usize,
+}
+
+/// The access list of the file at `path`.
+#[cfg(windows)]
+fn access_list_of(path: &str) -> AccessList {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+
+    // The kind of entry that allows access (ACCESS_ALLOWED_ACE_TYPE).
+    const ALLOWS_ACCESS: u8 = 0;
+
+    let wide_path: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut entries: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `wide_path` is NUL-terminated, and `entries` and `descriptor`
+    // are valid places for the results.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut entries,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, ERROR_SUCCESS, "reading the access list failed");
+    assert!(!entries.is_null(), "the file has no access list");
+
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    // SAFETY: `descriptor` came from the call above, and the other two are
+    // valid places for the results.
+    let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    assert_ne!(read, 0, "reading the access list's flags failed");
+
+    let mut access_list = AccessList {
+        takes_nothing_from_folder: control & SE_DACL_PROTECTED != 0,
+        allowed: Vec::new(),
+        other_entries: 0,
+    };
+    // SAFETY: `entries` points into `descriptor`, which is freed only below.
+    let count = unsafe { (*entries).AceCount };
+    for index in 0..u32::from(count) {
+        let mut entry: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `entries` is valid, and `index` is below its count.
+        assert_ne!(unsafe { GetAce(entries, index, &mut entry) }, 0);
+        // SAFETY: every entry starts with a header.
+        let kind = unsafe { (*entry.cast::<ACE_HEADER>()).AceType };
+        if kind == ALLOWS_ACCESS {
+            // SAFETY: an entry of this kind is an `ACCESS_ALLOWED_ACE`, whose
+            // account id starts at `SidStart`.
+            let id = unsafe {
+                let sid = std::ptr::addr_of_mut!((*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart);
+                crate::sid_text(sid.cast())
+            };
+            access_list.allowed.push(id.unwrap());
+        } else {
+            access_list.other_entries += 1;
+        }
+    }
+    // SAFETY: Windows allocated `descriptor`, and nothing uses it or
+    // `entries` after this.
+    unsafe { LocalFree(descriptor) };
+    access_list
+}
+
 /// A wallet exported to a file should come back with the same accounts when
 /// imported from that file.
 ///

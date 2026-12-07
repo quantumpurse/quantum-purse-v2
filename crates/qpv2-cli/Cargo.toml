@@ -26,6 +26,19 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 names = { version = "0.14.0", default-features = false }
 
+# A seed phrase saved to a file must be readable by its owner only. On Windows
+# that takes an access list given as the file is created, which Rust's own
+# file API can't pass, naming the account that runs the program. Same version
+# as the keychain's.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_Security_Authorization",
+	"Win32_Storage_FileSystem",
+	"Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # The tests get the core's throwaway wallet store, and can't reach the real
 # one: with this feature on, a storage call without a store panics.
