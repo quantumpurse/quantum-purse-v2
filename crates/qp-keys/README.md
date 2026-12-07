@@ -23,7 +23,7 @@ system, on desktop, Android and iOS alike.
 
 | Item | What it does |
 |---|---|
-| `get_random_bytes` | Random bytes from the operating system, e.g. a new seed |
+| `get_random_bytes` | Random bytes from the operating system, e.g. a new seed - use your own if needed |
 | `entropy_to_seed_phrase`, `seed_phrase_to_entropy` | Seed to seed phrase and back |
 | `apply_passphrase` | Mixes an optional passphrase into the seed, before keys are derived |
 | `derive_spx_keys` | Account N's public and private key, from the seed |
