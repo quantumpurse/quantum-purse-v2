@@ -5027,21 +5027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qp-account"
-version = "1.0.0"
-dependencies = [
- "ckb-gen-types",
- "ckb-hash",
- "ckb-mock-tx-types",
- "ckb-types",
- "hex",
- "molecule",
- "qp-crypto",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "qp-crypto"
 version = "1.0.0"
 dependencies = [
@@ -5094,8 +5079,8 @@ dependencies = [
  "fips205",
  "hex",
  "pinentry",
- "qp-account",
  "qp-crypto",
+ "qr-lock-kit",
  "secrecy",
  "serde",
  "serde_json",
@@ -5126,6 +5111,21 @@ dependencies = [
  "tracing-subscriber",
  "trezor-connect",
  "winresource",
+]
+
+[[package]]
+name = "qr-lock-kit"
+version = "1.0.0"
+dependencies = [
+ "ckb-gen-types",
+ "ckb-hash",
+ "ckb-mock-tx-types",
+ "ckb-types",
+ "hex",
+ "molecule",
+ "qp-crypto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

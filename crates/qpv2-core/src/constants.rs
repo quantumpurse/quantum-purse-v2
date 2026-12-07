@@ -5,9 +5,9 @@ pub use qp_crypto::constants::{
     VAULT_ENC_KEY_HKDF_INFO,
 };
 
-// The lock script's deployment and header byte live in `qp-account`, with the
+// The lock script's deployment and header byte live in `qr-lock-kit`, with the
 // accounts built on it; re-exported so they are still reached here.
-pub use qp_account::constants::{
+pub use qr_lock_kit::constants::{
     CKB_MAINNET_CELL_DEP_INDEX, CKB_MAINNET_CELL_DEP_TX_HASH, CKB_MAINNET_CODE_HASH,
     CKB_MAINNET_HASH_TYPE, CKB_MAINNET_TYPE_ID_ARGS, CKB_TESTNET_CELL_DEP_INDEX,
     CKB_TESTNET_CELL_DEP_TX_HASH, CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE,

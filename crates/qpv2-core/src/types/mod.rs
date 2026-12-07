@@ -13,10 +13,10 @@ mod bip174;
 mod master_seed;
 mod tx_summary;
 
-// Accounts and lock configs live in `qp-account`; re-exported so they are
+// Accounts and lock configs live in `qr-lock-kit`; re-exported so they are
 // still reached as `types::Name`.
 pub use bip174::*;
-pub use qp_account::{
+pub use qr_lock_kit::{
     LocalSigner, MsigSignature, MultisigConfig, Signer, SingleSigConvention, SphincsPlusAccount,
 };
 // The master seed stays inside this crate, so the apps can never hold one.

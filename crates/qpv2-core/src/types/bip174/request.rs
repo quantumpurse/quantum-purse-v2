@@ -390,7 +390,7 @@ mod tests {
     use super::*;
 
     /// A signer at `index` whose public key is `fill` repeated, a SPHINCS+-128
-    /// key of 32 bytes (the same helper as `qp-account`'s tests).
+    /// key of 32 bytes (the same helper as `qr-lock-kit`'s tests).
     fn key(index: u8, fill: u8) -> Signer {
         Signer::new(index, crate::types::SpxVariant::Sha2128S, vec![fill; 32]).unwrap()
     }

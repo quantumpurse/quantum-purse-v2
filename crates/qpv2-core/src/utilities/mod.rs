@@ -1,13 +1,13 @@
 //! The core's helpers. The cryptography lives in `qp-crypto`, and the message
-//! the lock signs in `qp-account`; both are re-exported here, so callers still
+//! the lock signs in `qr-lock-kit`; both are re-exported here, so callers still
 //! reach them as `utilities::name`.
 
-pub use qp_account::{compute_signing_message, get_ckb_tx_message_all};
 pub use qp_crypto::{
     decrypt, decrypt_with_key, decrypt_with_password, derive_hkdf_key, derive_scrypt_key,
     derive_vault_enc_key, encrypt, encrypt_with_key, encrypt_with_password, get_random_bytes,
 };
 pub(crate) use qp_crypto::{entropy_to_seed_phrase, seed_phrase_to_entropy};
+pub use qr_lock_kit::{compute_signing_message, get_ckb_tx_message_all};
 
 use crate::SecureString;
 use ckb_sdk::{Address, AddressPayload, NetworkType};
