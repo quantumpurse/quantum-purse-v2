@@ -1859,3 +1859,26 @@ fn wallets_should_be_listed_in_the_order_they_were_created() {
     let expected = ["First", "Second", "Third"].map(|name| Some(name.to_string()));
     assert_eq!(names, expected);
 }
+
+// ── Upgrading from RC7 ─────────────────────────────────────────────────────
+
+/// A wallet record saved by RC7 should still read, as a wallet without a
+/// passphrase.
+///
+/// RC7 saved no `is_passphrase` field, because it had no passphrase feature,
+/// so every wallet it made has none. The record below is the one RC7 writes
+/// for a password wallet, field for field.
+#[test]
+fn wallet_record_from_rc7_should_read_as_having_no_passphrase() {
+    let rc7 = r#"{
+        "name": "RC7-QA",
+        "spx_variant": "Sha2128F",
+        "auth_method": { "type": "Password" },
+        "single_sig_convention": "Standard"
+    }"#;
+
+    let info: crate::types::WalletInfo = serde_json::from_str(rc7).unwrap();
+
+    assert_eq!(info.name, "RC7-QA");
+    assert!(!info.is_passphrase);
+}

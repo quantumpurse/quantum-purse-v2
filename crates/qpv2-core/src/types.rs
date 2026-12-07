@@ -54,6 +54,8 @@ pub struct WalletInfo {
     /// Single-sig header convention for every account in this wallet.
     pub single_sig_convention: SingleSigConvention,
     /// Whether every key of this wallet is derived with a passphrase mixed
-    /// into the master seed.
+    /// into the master seed. Missing in records saved by RC7, which had no
+    /// passphrase feature, so a missing field means `false`.
+    #[serde(default)]
     pub is_passphrase: bool,
 }
