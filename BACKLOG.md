@@ -124,7 +124,9 @@ longer depends on `ckb-fips205-utils`.
 
 ## lock_script_args manually reconstructs flag byte
 
-**Status:** Open
+**Status:** Fixed 2026-12-07 — `lock_script_args()` in `qp-account` now calls
+`construct_flag(signer.variant, false)`, the same function the witness uses;
+the pinned lock-args test shows the addresses didn't change.
 
 **Problem:** `MultisigConfig::lock_script_args()` in `types.rs:172` manually computes the param flag with `(signer.variant as u8) << 1` instead of using `ckb_fips205_utils::construct_flag(param_id, false)` which does the same thing. `construct_flag` is the canonical implementation used by the lock script and by `assemble_multisig_witness`. Duplicating the bit logic risks divergence.
 

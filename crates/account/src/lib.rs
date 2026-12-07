@@ -363,7 +363,7 @@ impl MultisigConfig {
         let mut hasher = Hasher::script_args_hasher();
         hasher.update(&self.header_bytes());
         for signer in &self.signers {
-            let param_flag: u8 = (signer.variant as u8) << 1;
+            let param_flag = construct_flag(signer.variant, false);
             hasher.update(&[param_flag]);
             hasher.update(&signer.pubkey);
         }
