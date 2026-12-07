@@ -2,7 +2,7 @@
 //! transaction and the cells it spends.
 
 use crate::ckb_tx_message_all::{
-    generate_ckb_tx_message_all, generate_ckb_tx_message_all_from_mock_tx, ScriptOrIndex,
+    generate_ckb_tx_message_all, generate_ckb_tx_message_all_from_mock_tx,
 };
 use crate::utils::Hasher;
 use ckb_mock_tx_types::{MockInput, MockTransaction, ReprMockTransaction};
@@ -21,12 +21,8 @@ pub fn get_ckb_tx_message_all(serialized_mock_tx: Vec<u8>) -> Result<Vec<u8>, St
         .map_err(|e| format!("Deserialization error: {}", e))?;
     let mock_tx: MockTransaction = repr_mock_tx.into();
     let mut message_hasher = Hasher::message_hasher();
-    generate_ckb_tx_message_all_from_mock_tx(
-        &mock_tx,
-        ScriptOrIndex::Index(0),
-        &mut message_hasher,
-    )
-    .map_err(|e| format!("CKB_TX_MESSAGE_ALL error: {:?}", e))?;
+    generate_ckb_tx_message_all_from_mock_tx(&mock_tx, 0, &mut message_hasher)
+        .map_err(|e| format!("CKB_TX_MESSAGE_ALL error: {:?}", e))?;
     let message = message_hasher.hash();
     Ok(message.to_vec())
 }
@@ -81,13 +77,8 @@ pub fn compute_signing_message(
         .collect();
 
     let mut hasher = Hasher::message_hasher();
-    generate_ckb_tx_message_all(
-        &gen_tx,
-        &gen_inputs,
-        ScriptOrIndex::Index(script_group_index),
-        &mut hasher,
-    )
-    .map_err(|e| format!("Failed to compute tx message: {:?}", e))?;
+    generate_ckb_tx_message_all(&gen_tx, &gen_inputs, script_group_index, &mut hasher)
+        .map_err(|e| format!("Failed to compute tx message: {:?}", e))?;
 
     Ok(H256(hasher.hash()))
 }
