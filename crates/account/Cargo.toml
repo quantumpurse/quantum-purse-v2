@@ -7,14 +7,14 @@ license = "MIT"
 
 [dependencies]
 qp-crypto = { path = "../crypto" }
-# blake2b for the lock's own hashes (`utils.rs`), and molecule for the
-# copied message builder; both with the same settings as the lock script
-# project's `ckb-fips205-utils`, which they were copied from.
-ckb-hash = { version = "1.0.1", default-features = false, features = ["ckb-contract"] }
-molecule = { version = "0.8", default-features = false }
-ckb-gen-types = { version = "1.0.2", default-features = false }
-ckb-mock-tx-types = "1.0.0"
+# blake2b for the lock's own hashes (`utils.rs`), and molecule for the copied
+# message builder. Versions and settings of the CKB crates come from the
+# workspace's root `Cargo.toml`.
+ckb-hash = { workspace = true }
+molecule = { workspace = true }
+ckb-gen-types = { workspace = true }
+ckb-mock-tx-types = { workspace = true }
 hex = { version = "0.4.3", features = ["serde"] }
-ckb-types = "=1.0.1"
+ckb-types = { workspace = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
