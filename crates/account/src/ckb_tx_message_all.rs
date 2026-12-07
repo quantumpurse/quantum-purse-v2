@@ -1,12 +1,13 @@
 //! CKB_TX_MESSAGE_ALL, the message the lock signs, computed off chain from a
-//! transaction and the cells it spends. Copied unchanged from the
-//! `ckb-fips205-utils` crate of the quantum-resistant-lock-script project
-//! (https://github.com/nervosnetwork/quantum-resistant-lock-script), so it can
-//! be compared with upstream line by line.
+//! transaction and the cells it spends. Copied from the `ckb-fips205-utils`
+//! crate of the quantum-resistant-lock-script project
+//! (https://github.com/nervosnetwork/quantum-resistant-lock-script). One change
+//! from upstream: its option to name the script group by its lock script is
+//! removed, since this wallet always names it by an input's position.
 
 use ckb_gen_types::{
     bytes::Bytes,
-    packed::{CellOutput, Script, Transaction, WitnessArgsReader},
+    packed::{CellOutput, Transaction, WitnessArgsReader},
     prelude::*,
 };
 use ckb_mock_tx_types::MockTransaction;
@@ -36,7 +37,6 @@ impl From<io::Error> for CkbTxMessageAllError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptOrIndex {
-    Script(Script),
     Index(usize),
 }
 
@@ -127,7 +127,6 @@ fn find_script_group(
     script_or_index: ScriptOrIndex,
 ) -> Result<Vec<usize>, CkbTxMessageAllError> {
     let script = match script_or_index {
-        ScriptOrIndex::Script(script) => script,
         ScriptOrIndex::Index(i) => inputs
             .get(i)
             .ok_or(CkbTxMessageAllError::UnknownScriptGroup)?

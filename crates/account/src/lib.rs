@@ -2,9 +2,6 @@
 //! the account saved for each, and the lock and witness built from them. A
 //! single-sig account is the 1-of-1 case of a multisig.
 
-// Copied unchanged from upstream. It can also find a script group by its
-// script; this crate always names it by position, so that part goes unused.
-#[allow(dead_code)]
 mod ckb_tx_message_all;
 pub mod constants;
 mod message;
