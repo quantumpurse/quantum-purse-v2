@@ -1,0 +1,36 @@
+[package]
+name = "qp-crypto"
+version = "1.0.0"
+edition = "2021"
+description = "The cryptography of Quantum Purse: seed phrase codec, key derivation helpers and encryption"
+license = "MIT"
+
+[dependencies]
+# `default-rng`: signing draws its randomness from the system (`try_sign`).
+# Without it this crate builds only inside a workspace that turns it on
+# elsewhere, so a wallet using this crate alone could not sign.
+fips205 = { version = "0.4.1", default-features = false, features = [
+	"default-rng",
+	"slh_dsa_sha2_128s",
+	"slh_dsa_shake_128s",
+	"slh_dsa_sha2_128f",
+	"slh_dsa_shake_128f",
+	"slh_dsa_sha2_192s",
+	"slh_dsa_shake_192s",
+	"slh_dsa_sha2_192f",
+	"slh_dsa_shake_192f",
+	"slh_dsa_sha2_256s",
+	"slh_dsa_shake_256s",
+	"slh_dsa_sha2_256f",
+	"slh_dsa_shake_256f",
+] }
+aes-gcm = { version = "0.10.3", features = ["aes", "zeroize"] }
+bip39 = { version = "2.2.2", features = ["zeroize"] }
+getrandom = "0.4.1"
+hex = { version = "0.4.3", features = ["serde"] }
+hkdf = "0.12.4"
+scrypt = { version = "0.11.0", default-features = false }
+serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.10.9"
+tracing = "0.1.44"
+zeroize = "1.8.2"

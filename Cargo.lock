@@ -5126,6 +5126,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "qp-account"
+version = "1.0.0"
+dependencies = [
+ "ckb-fips205-utils",
+ "ckb-gen-types",
+ "ckb-mock-tx-types",
+ "ckb-types",
+ "hex",
+ "qp-crypto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qp-crypto"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "bip39",
+ "fips205",
+ "getrandom 0.4.1",
+ "hex",
+ "hkdf",
+ "scrypt",
+ "serde",
+ "sha2",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "qpv2-cli"
 version = "0.1.0"
 dependencies = [
@@ -5150,28 +5181,23 @@ dependencies = [
 name = "qpv2-core"
 version = "1.0.0"
 dependencies = [
- "aes-gcm",
  "anyhow",
  "bip39",
  "ckb-fips205-utils",
- "ckb-gen-types",
  "ckb-jsonrpc-types",
  "ckb-mock-tx-types",
  "ckb-sdk",
  "ckb-types",
  "dirs",
  "fips205",
- "getrandom 0.4.1",
  "hex",
- "hkdf",
  "pinentry",
- "scrypt",
+ "qp-account",
+ "qp-crypto",
  "secrecy",
  "serde",
  "serde_json",
- "sha2",
  "tracing",
- "zeroize",
 ]
 
 [[package]]
@@ -5179,7 +5205,6 @@ name = "qpv2-gui"
 version = "2.0.0-rc.8"
 dependencies = [
  "chrono",
- "ckb-fips205-utils",
  "ckb-gen-types",
  "ckb-jsonrpc-types",
  "ckb-mock-tx-types",
@@ -6759,7 +6784,6 @@ dependencies = [
 name = "trezor-connect"
 version = "0.1.0"
 dependencies = [
- "ckb-fips205-utils",
  "ckb-mock-tx-types",
  "ckb-types",
  "env_logger",

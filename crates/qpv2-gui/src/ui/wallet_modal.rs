@@ -818,10 +818,7 @@ fn chip(
 
 /// The size in bytes of one signature made with `variant`.
 fn signature_len(variant: SpxVariant) -> usize {
-    let param_id: ckb_fips205_utils::ParamId = (variant as u8)
-        .try_into()
-        .expect("SpxVariant and ParamId share discriminants");
-    ckb_fips205_utils::verifying::lengths(param_id).1
+    variant.signature_len()
 }
 
 /// The second step's button: a pill in a faint tint of the chosen option's

@@ -13,6 +13,31 @@ license = "MIT"
 test-store = []
 
 [dependencies]
+qp-crypto = { path = "../crypto" }
+qp-account = { path = "../account" }
+hex = { version = "0.4.3", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+ckb-mock-tx-types = { version = "1.0.0" }
+ckb-sdk = "5.0.0"
+ckb-types = "=1.0.1"
+ckb-jsonrpc-types = "=1.0.2"
+anyhow = "1.0.102"
+dirs = "6.0.0"
+tracing = "0.1.44"
+pinentry = "0.8.0"
+secrecy = "0.10"
+
+[dev-dependencies]
+# The tests check the core's lock args, witness bytes and signatures against
+# the lock script library's own functions, an independent check; the code
+# itself reaches the lock through `qp-account`.
+ckb-fips205-utils = { path = "../ckb-fips205-utils" }
+# The tests build seed phrases word by word; the code itself reads them
+# through `qp-crypto`.
+bip39 = { version = "2.2.2", features = ["zeroize"] }
+# The multisig file's tests make SPHINCS+ keys of their own; the code itself
+# signs and derives through `qp-crypto`.
 fips205 = { version = "0.4.1", default-features = false, features = [
 	"slh_dsa_sha2_128s",
 	"slh_dsa_shake_128s",
@@ -27,24 +52,3 @@ fips205 = { version = "0.4.1", default-features = false, features = [
 	"slh_dsa_sha2_256f",
 	"slh_dsa_shake_256f",
 ] }
-aes-gcm = { version = "0.10.3", features = ["aes", "zeroize"] }
-hex = { version = "0.4.3", features = ["serde"] }
-scrypt = { version = "0.11.0", default-features = false }
-zeroize = "1.8.2"
-getrandom = "0.4.1"
-bip39 = { version = "2.2.2", features = ["zeroize"] }
-hkdf = "0.12.4"
-sha2 = "0.10.9"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-ckb-fips205-utils = { path = "../ckb-fips205-utils", features = ["signing"] }
-ckb-mock-tx-types = { version = "1.0.0" }
-ckb-sdk = "5.0.0"
-ckb-types = "=1.0.1"
-ckb-gen-types = { version = "1.0.2", default-features = false }
-ckb-jsonrpc-types = "=1.0.2"
-anyhow = "1.0.102"
-dirs = "6.0.0"
-tracing = "0.1.44"
-pinentry = "0.8.0"
-secrecy = "0.10"

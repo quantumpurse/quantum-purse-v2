@@ -1,13 +1,18 @@
-//! What a multisig is: its signers, its rules, the account saved for it, and
-//! the lock and witness built from them. A single-sig account is the 1-of-1
-//! case.
+//! Accounts of the quantum-resistant lock script: their signers, their rules,
+//! the account saved for each, and the lock and witness built from them. A
+//! single-sig account is the 1-of-1 case of a multisig.
 
-use super::SpxVariant;
+pub mod constants;
+mod message;
+
+pub use message::{compute_signing_message, get_ckb_tx_message_all};
+
 use crate::constants::{
     CKB_MAINNET_CODE_HASH, CKB_MAINNET_HASH_TYPE, CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE,
     MULTISIG_RESERVED_FIELD_VALUE,
 };
 use ckb_types::{bytes::Bytes, packed::Script, prelude::*, H256};
+use qp_crypto::SpxVariant;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -552,14 +557,14 @@ pub struct MsigSignature {
 // Visible to the signing tests next door, which build their multisigs with
 // the same `key` helper.
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     /// SPHINCS+-128 public keys are 32 bytes.
     const SHA2_128S_PK_LEN: usize = 32;
 
     /// A signer at `index` whose public key is `fill` repeated.
-    pub(in crate::types) fn key(index: u8, fill: u8) -> Signer {
+    fn key(index: u8, fill: u8) -> Signer {
         Signer::new(index, SpxVariant::Sha2128S, vec![fill; SHA2_128S_PK_LEN]).unwrap()
     }
 
@@ -730,6 +735,37 @@ pub(super) mod tests {
             err.to_string()
                 .contains("Account 3 is saved with lock args"),
             "{err}"
+        );
+    }
+
+    /// Pins the lock-args formula: the header `[0x80, R, M, N]`, then each
+    /// signer's flag and public key, hashed with the lock's own blake2b
+    /// personalization. A change to any of it moves every account to another
+    /// address. Covers both single-sig conventions and a multisig.
+    #[test]
+    fn lock_args_formula_is_pinned() {
+        let public_key = vec![7; SHA2_128S_PK_LEN];
+        let standard = MultisigConfig::new_singlesig(
+            SpxVariant::Sha2128S,
+            public_key.clone(),
+            SingleSigConvention::Standard,
+        );
+        let v1 = MultisigConfig::new_singlesig(
+            SpxVariant::Sha2128S,
+            public_key,
+            SingleSigConvention::V1,
+        );
+        let two_of_three =
+            MultisigConfig::new_multisig(1, 2, vec![key(0, 1), key(1, 2), key(2, 3)]).unwrap();
+        let lock_args =
+            [standard, v1, two_of_three].map(|config| config.lock_script_args().to_string());
+        assert_eq!(
+            lock_args,
+            [
+                "df6bac30b76462193d1bcee0ce1c2d7be53df9e2681701a99a472b5f13cfd1ac",
+                "0d6057d06fcead4e5855a50c47c0675bf95d89dc3c3c5aa731c483caf1177870",
+                "ee3d10a61da19406ab214870364e89748e56fb7c66515ca6fa454ed9cbbb5fd6",
+            ]
         );
     }
 }

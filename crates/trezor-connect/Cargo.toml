@@ -12,7 +12,6 @@ description = "Trezor Safe hardware connector for QuantumPurse: streams a CKB tr
 trezor-client = { path = "../../vendor/trezor-firmware/rust/trezor-client", default-features = false, features = ["ckb"] }
 
 qpv2-core = { path = "../qpv2-core" }
-ckb-fips205-utils = { path = "../ckb-fips205-utils", features = ["signing"] }
 ckb-types = "=1.0.1"
 
 # Trezor Host Protocol (THP v2) — the encrypted session the Safe 7 firmware

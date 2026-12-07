@@ -1,7 +1,7 @@
 //! Build-time guard for the wallet's random source.
 //!
-//! Every secret this crate makes (seeds, keys, salts) comes from
-//! `utilities::get_random_bytes`, which calls the `getrandom` crate. That
+//! Every secret the wallet makes (seeds, keys, salts) comes from this
+//! crate's `get_random_bytes`, which calls the `getrandom` crate. That
 //! crate's README says what it does by default:
 //!
 //! > `getrandom` is a Rust library for retrieving random data from

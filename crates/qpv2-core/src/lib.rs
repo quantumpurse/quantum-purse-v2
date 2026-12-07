@@ -5,22 +5,17 @@
 //! and the SPHINCS+ signature scheme for post-quantum transaction signing. The master seed is encrypted and stored
 //! locally in files, with access authenticated via password (Scrypt) or pre-derived key (e.g. passkey PRF + HKDF).
 
-use fips205::{
-    traits::{SerDes, Signer, Verifier},
-    *,
-};
-
 pub mod constants;
-mod containers;
 pub mod db;
-mod macros;
 pub mod pinentry;
 #[cfg(test)]
 mod tests;
 pub mod types;
 pub mod utilities;
 
-pub use containers::{SecureString, SecureVec};
+// The secret containers live in `qp-crypto`, with the cryptography that
+// makes and reads them.
+pub use qp_crypto::{SecureString, SecureVec};
 use types::*;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -521,44 +516,8 @@ impl KeyVault {
         let (_, pri_key) = seed.derive_spx_keys(account.index)?;
         let config = &account.config;
 
-        match self.variant {
-            SpxVariant::Sha2128S => {
-                ckb_spx_sign!(slh_dsa_sha2_128s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2128F => {
-                ckb_spx_sign!(slh_dsa_sha2_128f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake128S => {
-                ckb_spx_sign!(slh_dsa_shake_128s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake128F => {
-                ckb_spx_sign!(slh_dsa_shake_128f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2192S => {
-                ckb_spx_sign!(slh_dsa_sha2_192s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2192F => {
-                ckb_spx_sign!(slh_dsa_sha2_192f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake192S => {
-                ckb_spx_sign!(slh_dsa_shake_192s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake192F => {
-                ckb_spx_sign!(slh_dsa_shake_192f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2256S => {
-                ckb_spx_sign!(slh_dsa_sha2_256s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2256F => {
-                ckb_spx_sign!(slh_dsa_sha2_256f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake256S => {
-                ckb_spx_sign!(slh_dsa_shake_256s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake256F => {
-                ckb_spx_sign!(slh_dsa_shake_256f, pri_key, &message, self.variant, config)
-            }
-        }
+        // Signing lives in `qp-crypto`; the wallet supplies the key and the lock header.
+        qp_crypto::ckb_sign(self.variant, &pri_key, &message, config.header_bytes())
     }
 
     /// Raw SPHINCS+ sign
@@ -594,98 +553,22 @@ impl KeyVault {
 
         let (_, pri_key) = seed.derive_spx_keys(account.index)?;
 
-        match self.variant {
-            SpxVariant::Sha2128S => {
-                raw_spx_sign!(slh_dsa_sha2_128s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2128F => {
-                raw_spx_sign!(slh_dsa_sha2_128f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake128S => {
-                raw_spx_sign!(slh_dsa_shake_128s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake128F => {
-                raw_spx_sign!(slh_dsa_shake_128f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2192S => {
-                raw_spx_sign!(slh_dsa_sha2_192s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2192F => {
-                raw_spx_sign!(slh_dsa_sha2_192f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake192S => {
-                raw_spx_sign!(slh_dsa_shake_192s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake192F => {
-                raw_spx_sign!(slh_dsa_shake_192f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2256S => {
-                raw_spx_sign!(slh_dsa_sha2_256s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2256F => {
-                raw_spx_sign!(slh_dsa_sha2_256f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake256S => {
-                raw_spx_sign!(slh_dsa_shake_256s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake256F => {
-                raw_spx_sign!(slh_dsa_shake_256f, pri_key, &message, self.variant)
-            }
-        }
+        // Signing lives in `qp-crypto`; the wallet supplies the key.
+        qp_crypto::sign(self.variant, &pri_key, &message)
     }
 
-    /// Raw SPHINCS+ verify
-    /// **Parameters**:
-    /// - `public_key: &[u8]` - SPHINCS+ public key associated with the signature.
-    /// - `message: &[u8]` - The message from which the signature was created.
-    /// - `signature: &[u8]` - The SPHINCS+ signature to verify.
-    ///
-    /// **Returns**:
-    /// - `Result<bool, String>` - A tuple of (signature, public_key) on success, or an error on failure.
+    /// Raw SPHINCS+ verify, as `qp_crypto::verify`: `true` if `signature` is
+    /// valid for `message` and `public_key`, `false` if not, or an error when
+    /// the key or signature has the wrong length for `variant`.
     pub fn raw_verify(
         variant: SpxVariant,
         public_key: &[u8],
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, String> {
-        match variant {
-            SpxVariant::Sha2128S => {
-                raw_spx_verify!(slh_dsa_sha2_128s, public_key, message, signature)
-            }
-            SpxVariant::Sha2128F => {
-                raw_spx_verify!(slh_dsa_sha2_128f, public_key, message, signature)
-            }
-            SpxVariant::Shake128S => {
-                raw_spx_verify!(slh_dsa_shake_128s, public_key, message, signature)
-            }
-            SpxVariant::Shake128F => {
-                raw_spx_verify!(slh_dsa_shake_128f, public_key, message, signature)
-            }
-            SpxVariant::Sha2192S => {
-                raw_spx_verify!(slh_dsa_sha2_192s, public_key, message, signature)
-            }
-            SpxVariant::Sha2192F => {
-                raw_spx_verify!(slh_dsa_sha2_192f, public_key, message, signature)
-            }
-            SpxVariant::Shake192S => {
-                raw_spx_verify!(slh_dsa_shake_192s, public_key, message, signature)
-            }
-            SpxVariant::Shake192F => {
-                raw_spx_verify!(slh_dsa_shake_192f, public_key, message, signature)
-            }
-            SpxVariant::Sha2256S => {
-                raw_spx_verify!(slh_dsa_sha2_256s, public_key, message, signature)
-            }
-            SpxVariant::Sha2256F => {
-                raw_spx_verify!(slh_dsa_sha2_256f, public_key, message, signature)
-            }
-            SpxVariant::Shake256S => {
-                raw_spx_verify!(slh_dsa_shake_256s, public_key, message, signature)
-            }
-            SpxVariant::Shake256F => {
-                raw_spx_verify!(slh_dsa_shake_256f, public_key, message, signature)
-            }
-        }
+        // Verifying lives in `qp-crypto`; kept here so callers still reach it
+        // as `KeyVault::raw_verify`.
+        qp_crypto::verify(variant, public_key, message, signature)
     }
 
     /// Supporting wallet recovery - quickly derives a list of lock script arguments (processed public keys).

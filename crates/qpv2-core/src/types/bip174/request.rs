@@ -388,7 +388,12 @@ impl SigningRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::account::tests::key;
+
+    /// A signer at `index` whose public key is `fill` repeated, a SPHINCS+-128
+    /// key of 32 bytes (the same helper as `qp-account`'s tests).
+    fn key(index: u8, fill: u8) -> Signer {
+        Signer::new(index, crate::types::SpxVariant::Sha2128S, vec![fill; 32]).unwrap()
+    }
     use crate::types::{CellKind, CreatedCell, Recipient, SingleSigConvention, SummaryLine};
     use crate::utilities::address_of;
 

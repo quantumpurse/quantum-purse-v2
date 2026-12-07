@@ -1,0 +1,19 @@
+[package]
+name = "qp-account"
+version = "1.0.0"
+edition = "2021"
+description = "Accounts of Quantum Purse's quantum-resistant lock script: lock configs, lock args, the lock script and its witness, built on qp-crypto."
+license = "MIT"
+
+[dependencies]
+qp-crypto = { path = "../crypto" }
+# The lock's own blake2b (`Hasher`), its per-parameter-set key and signature
+# sizes (`verifying`, a default feature), and the builder of the message it
+# signs (`signing`).
+ckb-fips205-utils = { path = "../ckb-fips205-utils", features = ["signing"] }
+ckb-gen-types = { version = "1.0.2", default-features = false }
+ckb-mock-tx-types = "1.0.0"
+hex = { version = "0.4.3", features = ["serde"] }
+ckb-types = "=1.0.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
