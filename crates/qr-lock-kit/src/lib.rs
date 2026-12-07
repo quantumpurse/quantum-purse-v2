@@ -1,6 +1,6 @@
-//! Accounts of the quantum-resistant lock script: their signers, their rules,
-//! the account saved for each, and the lock and witness built from them. A
-//! single-sig account is the 1-of-1 case of a multisig.
+// The crate's front page is its README, so docs.rs and crates.io show the same
+// text, and the README's examples run as tests.
+#![doc = include_str!("../README.md")]
 
 mod ckb_tx_message_all;
 pub mod constants;
@@ -76,14 +76,17 @@ impl Signer {
         })
     }
 
+    /// This signer's place in its multisig, counting from 0.
     pub fn index(&self) -> u8 {
         self.index
     }
 
+    /// The SPHINCS+ parameter set of this signer's key.
     pub fn variant(&self) -> SpxVariant {
         self.variant
     }
 
+    /// This signer's public key.
     pub fn pubkey(&self) -> &[u8] {
         &self.pubkey
     }
@@ -106,7 +109,7 @@ pub enum SingleSigConvention {
     /// `<80 00 01 01 param_id>` — the config the Quantum Purse v1 web
     /// wallet used (`required_first_n: 0`). Selectable at mnemonic import
     /// so v1 users keep access to their funds.
-    /// See https://github.com/quantumpurse/key-vault-wasm/issues/10
+    /// See <https://github.com/quantumpurse/key-vault-wasm/issues/10>
     V1,
 }
 
@@ -520,6 +523,8 @@ impl SphincsPlusAccount {
         }
     }
 
+    /// The account's number. For a single-sig account it is also the key
+    /// index derived from the seed; for a multisig, its place in the list.
     pub fn index(&self) -> u32 {
         self.index
     }
@@ -529,6 +534,7 @@ impl SphincsPlusAccount {
         &self.lock_args
     }
 
+    /// The lock config whose hash is [`Self::lock_args`].
     pub fn config(&self) -> &MultisigConfig {
         &self.config
     }
@@ -569,11 +575,15 @@ impl TryFrom<ReprSphincsPlusAccount> for SphincsPlusAccount {
 /// the single-sig account holding that key, which signing unlocks.
 #[derive(Debug, Clone)]
 pub struct LocalSigner {
+    /// The signer, as placed in the multisig.
     pub signer: Signer,
+    /// Lock args of the wallet's single-sig account that holds the signer's key.
     pub lock_args: String,
 }
 
-/// One signer's signature, as a `PartiallySignedTx` holds it.
+/// One signer's signature for a multisig spend: the signer's place in the
+/// config and the raw SPHINCS+ signature, as
+/// [`MultisigConfig::assemble_multisig_witness`] takes it.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MsigSignature {
     /// Index of the signer within the multisig config's signers array.

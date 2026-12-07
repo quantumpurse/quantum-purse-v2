@@ -1,6 +1,6 @@
 //! The lock script's own hashing and flag rules, copied from `lib.rs` of the
 //! `ckb-fips205-utils` crate in the quantum-resistant-lock-script project
-//! (https://github.com/nervosnetwork/quantum-resistant-lock-script). They must
+//! (<https://github.com/nervosnetwork/quantum-resistant-lock-script>). They must
 //! stay byte for byte what the lock script computes on chain; the pinned
 //! lock-args and signing-message tests catch any drift.
 

@@ -4,6 +4,10 @@ version = "1.0.0"
 edition = "2021"
 description = "QR Lock account constructions and ckb_tx_message_all signing message"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/quantumpurse/quantum-purse-v2"
+keywords = ["ckb", "nervos", "sphincs-plus", "post-quantum", "wallet"]
+categories = ["cryptography::cryptocurrencies"]
 
 [dependencies]
 qp-crypto = { path = "../crypto" }

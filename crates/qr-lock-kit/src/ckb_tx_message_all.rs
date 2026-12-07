@@ -1,7 +1,7 @@
 //! CKB_TX_MESSAGE_ALL, the message the lock signs, computed off chain from a
 //! transaction and the cells it spends. Copied from the `ckb-fips205-utils`
 //! crate of the quantum-resistant-lock-script project
-//! (https://github.com/nervosnetwork/quantum-resistant-lock-script). One change
+//! (<https://github.com/nervosnetwork/quantum-resistant-lock-script>). One change
 //! from upstream: the script group is named only by the position of one of its
 //! inputs. Upstream can also name it by its lock script, which this wallet
 //! never does.

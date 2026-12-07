@@ -8,14 +8,12 @@ use crate::utils::Hasher;
 use ckb_mock_tx_types::{MockInput, MockTransaction, ReprMockTransaction};
 use ckb_types::{core::TransactionView, prelude::*, H256};
 
-/// Generates CKB transaction message all hash.
-/// https://github.com/xxuejie/rfcs/blob/cighash-all/rfcs/0000-ckb-tx-message-all/0000-ckb-tx-message-all.md.
+/// The 32-byte message to sign for a mock transaction given as JSON
+/// (`ReprMockTransaction`), for the inputs locked like its input 0. Gives the
+/// same result as [`compute_signing_message`] with position 0.
 ///
-/// **Parameters**:
-/// - `serialized_mock_tx: Vec<u8>` - serialized CKB mock transaction.
-///
-/// **Returns**:
-/// - `Result<Vec<u8>, String>` - The CKB transaction message all hash digest on success, or an error on failure.
+/// The message is CKB_TX_MESSAGE_ALL:
+/// <https://github.com/xxuejie/rfcs/blob/cighash-all/rfcs/0000-ckb-tx-message-all/0000-ckb-tx-message-all.md>
 pub fn get_ckb_tx_message_all(serialized_mock_tx: Vec<u8>) -> Result<Vec<u8>, String> {
     let repr_mock_tx: ReprMockTransaction = serde_json::from_slice(&serialized_mock_tx)
         .map_err(|e| format!("Deserialization error: {}", e))?;
@@ -27,10 +25,11 @@ pub fn get_ckb_tx_message_all(serialized_mock_tx: Vec<u8>) -> Result<Vec<u8>, St
     Ok(message.to_vec())
 }
 
-/// Computes the 32-byte CKB_TX_MESSAGE_ALL hash for a given unsigned transaction.
+/// The 32-byte message every signer signs for `tx` (CKB_TX_MESSAGE_ALL).
 ///
-/// This is the message that each signer signs with their SPHINCS+ key.
-/// Handles the `ckb_types` → `ckb_gen_types` conversion internally.
+/// `input_cells` are the cells `tx` spends, one per input and in input order.
+/// `script_group_index` is the position of an input locked by the signing
+/// account; the message covers all inputs with that same lock.
 pub fn compute_signing_message(
     tx: &TransactionView,
     input_cells: &[MockInput], // mock data for the input outpoints in tx
