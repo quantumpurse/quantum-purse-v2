@@ -79,7 +79,9 @@ pub fn validate_password(password: &SecureString) -> Result<u32, String> {
     if !has_punctuation {
         return Err("Password must contain at least one symbol!".to_string());
     }
-    if password.len() < 20 {
+    // Counted in characters, not bytes: what someone has to guess is
+    // characters, and `len()` would count an accented letter as two.
+    if password.chars().count() < 20 {
         return Err("Password must contain at least 20 characters!".to_string());
     }
 
