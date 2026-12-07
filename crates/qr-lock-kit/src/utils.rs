@@ -5,7 +5,7 @@
 //! lock-args and signing-message tests catch any drift.
 
 use ckb_hash::{Blake2b, Blake2bBuilder};
-use qp_crypto::SpxVariant;
+use qp_keys::SpxVariant;
 use std::io;
 
 pub(crate) struct Hasher(Blake2b);

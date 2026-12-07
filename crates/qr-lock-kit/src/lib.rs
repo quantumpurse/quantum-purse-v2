@@ -15,7 +15,7 @@ use crate::constants::{
 };
 use crate::utils::construct_flag;
 use ckb_types::{bytes::Bytes, packed::Script, prelude::*, H256};
-use qp_crypto::SpxVariant;
+use qp_keys::SpxVariant;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 

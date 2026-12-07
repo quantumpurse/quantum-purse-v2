@@ -13,7 +13,7 @@ license = "MIT"
 test-store = []
 
 [dependencies]
-qp-crypto = { path = "../crypto" }
+qp-keys = { path = "../qp-keys" }
 qr-lock-kit = { path = "../qr-lock-kit" }
 hex = { version = "0.4.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -34,10 +34,10 @@ secrecy = "0.10"
 # `qr-lock-kit`.
 ckb-hash = { workspace = true }
 # The tests build seed phrases word by word; the code itself reads them
-# through `qp-crypto`.
+# through `qp-keys`.
 bip39 = { version = "2.2.2", features = ["zeroize"] }
 # The multisig file's tests make SPHINCS+ keys of their own; the code itself
-# signs and derives through `qp-crypto`.
+# signs and derives through `qp-keys`.
 fips205 = { version = "0.4.1", default-features = false, features = [
 	"slh_dsa_sha2_128s",
 	"slh_dsa_shake_128s",

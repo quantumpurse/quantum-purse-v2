@@ -1,6 +1,6 @@
-// Constants. The encryption ones live in `qp-crypto`; re-exported so they
+// Constants. The encryption ones live in `qp-keys`; re-exported so they
 // are still reached as `constants::NAME`.
-pub use qp_crypto::constants::{
+pub use qp_keys::constants::{
     ENC_SCRYPT, IV_LENGTH, KDF_PATH_PREFIX, PASSPHRASE_SALT_PREFIX, PASSPHRASE_SCRYPT, SALT_LENGTH,
     VAULT_ENC_KEY_HKDF_INFO,
 };

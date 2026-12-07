@@ -39,7 +39,7 @@ impl MasterSeed {
                 "Master seed not found".to_string()
             })?;
         let mut entropy = utilities::decrypt(auth, payload)?;
-        qp_crypto::apply_passphrase(&mut entropy, passphrase)?;
+        qp_keys::apply_passphrase(&mut entropy, passphrase)?;
 
         let seed = MasterSeed {
             entropy,
@@ -58,8 +58,8 @@ impl MasterSeed {
     /// **Returns**:
     /// - `Result<(SecureVec, SecureVec), String>` - The SPHINCS+ key pair on success, or an error message on failure.
     pub(crate) fn derive_spx_keys(&self, index: u32) -> Result<(SecureVec, SecureVec), String> {
-        // Derivation lives in `qp-crypto`; the seed never leaves this type.
-        qp_crypto::derive_spx_keys(self.variant, &self.entropy, index)
+        // Derivation lives in `qp-keys`; the seed never leaves this type.
+        qp_keys::derive_spx_keys(self.variant, &self.entropy, index)
     }
 
     /// Refuses a passphrase that disagrees with how the wallet was created: a

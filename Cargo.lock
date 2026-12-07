@@ -5027,7 +5027,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qp-crypto"
+name = "qp-keys"
 version = "1.0.0"
 dependencies = [
  "aes-gcm",
@@ -5079,7 +5079,7 @@ dependencies = [
  "fips205",
  "hex",
  "pinentry",
- "qp-crypto",
+ "qp-keys",
  "qr-lock-kit",
  "secrecy",
  "serde",
@@ -5123,7 +5123,7 @@ dependencies = [
  "ckb-types",
  "hex",
  "molecule",
- "qp-crypto",
+ "qp-keys",
  "serde",
  "serde_json",
 ]

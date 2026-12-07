@@ -13,9 +13,9 @@ mod tests;
 pub mod types;
 pub mod utilities;
 
-// The secret containers live in `qp-crypto`, with the cryptography that
+// The secret containers live in `qp-keys`, with the cryptography that
 // makes and reads them.
-pub use qp_crypto::{SecureString, SecureVec};
+pub use qp_keys::{SecureString, SecureVec};
 use types::*;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -518,8 +518,8 @@ impl KeyVault {
         let (_, pri_key) = seed.derive_spx_keys(account.index())?;
         let config = &account.config();
 
-        // Signing lives in `qp-crypto`; the wallet supplies the key and the lock header.
-        qp_crypto::ckb_sign(self.variant, &pri_key, &message, config.header_bytes())
+        // Signing lives in `qp-keys`; the wallet supplies the key and the lock header.
+        qp_keys::ckb_sign(self.variant, &pri_key, &message, config.header_bytes())
     }
 
     /// Raw SPHINCS+ sign
@@ -552,11 +552,11 @@ impl KeyVault {
 
         let (_, pri_key) = seed.derive_spx_keys(account.index())?;
 
-        // Signing lives in `qp-crypto`; the wallet supplies the key.
-        qp_crypto::sign(self.variant, &pri_key, &message)
+        // Signing lives in `qp-keys`; the wallet supplies the key.
+        qp_keys::sign(self.variant, &pri_key, &message)
     }
 
-    /// Raw SPHINCS+ verify, as `qp_crypto::verify`: `true` if `signature` is
+    /// Raw SPHINCS+ verify, as `qp_keys::verify`: `true` if `signature` is
     /// valid for `message` and `public_key`, `false` if not, or an error when
     /// the key or signature has the wrong length for `variant`.
     pub fn raw_verify(
@@ -565,9 +565,9 @@ impl KeyVault {
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, String> {
-        // Verifying lives in `qp-crypto`; kept here so callers still reach it
+        // Verifying lives in `qp-keys`; kept here so callers still reach it
         // as `KeyVault::raw_verify`.
-        qp_crypto::verify(variant, public_key, message, signature)
+        qp_keys::verify(variant, public_key, message, signature)
     }
 
     /// Supporting wallet recovery - quickly derives a list of lock script arguments (processed public keys).

@@ -6,7 +6,7 @@ message a transaction is signed over, and the witness lock that carries the
 signatures.
 
 It is the lock-script half of [Quantum Purse](https://github.com/quantumpurse/quantum-purse-v2).
-Keys and signing come from its sibling crate, `qp-crypto`. A wallet built on
+Keys and signing come from its sibling crate, `qp-keys`. A wallet built on
 the two computes the same addresses and signing messages as Quantum Purse, and
 signatures its lock accepts.
 
@@ -15,7 +15,7 @@ signatures its lock accepts.
 ```toml
 [dependencies]
 qr-lock-kit = "1"
-qp-crypto = "1"
+qp-keys = "1"
 # CKB's own types, which the API takes and returns; keep these versions.
 ckb-types = "=1.1.4"
 ckb-mock-tx-types = "1.1"
@@ -45,7 +45,7 @@ ckb-mock-tx-types = "1.1"
 ### An account's address
 
 ```rust
-use qp_crypto::{
+use qp_keys::{
     derive_spx_keys, entropy_to_seed_phrase, get_random_bytes, seed_phrase_to_entropy, SpxVariant,
 };
 use qr_lock_kit::{MultisigConfig, SingleSigConvention};
@@ -74,7 +74,7 @@ let lock = account.lock_script(false); // `true` for mainnet
 ```rust
 use ckb_mock_tx_types::MockInput;
 use ckb_types::core::TransactionView;
-use qp_crypto::{ckb_sign, SpxVariant};
+use qp_keys::{ckb_sign, SpxVariant};
 use qr_lock_kit::{compute_signing_message, MultisigConfig};
 
 /// The witness lock for `tx`, which spends cells of the single-sig `account`.
@@ -100,7 +100,7 @@ message doesn't cover it. Then put the result in that `lock` field.
 ### Multisig
 
 ```rust
-use qp_crypto::SpxVariant;
+use qp_keys::SpxVariant;
 use qr_lock_kit::{MsigSignature, MultisigConfig, Signer};
 
 // 2-of-3, where signer 0 must always sign. The keys are the signers'
@@ -113,7 +113,7 @@ let signers = vec![
 let multisig = MultisigConfig::new_multisig(1, 2, signers).unwrap();
 
 // Each signer signs the message from `compute_signing_message` with
-// `qp_crypto::sign` (the raw signature, not `ckb_sign`); collect each
+// `qp_keys::sign` (the raw signature, not `ckb_sign`); collect each
 // signature with the signer's place.
 let collected: Vec<MsigSignature> = Vec::new();
 if multisig.can_submit(&collected) {
@@ -130,7 +130,7 @@ The same seed phrase gives the same accounts only with the same choices:
 - **The address format** (`SingleSigConvention`): `Standard`, or `V1` for
   wallets imported from Quantum Purse v1.
 - **The passphrase**, if the wallet has one, applied to the seed before
-  deriving keys (`qp_crypto::apply_passphrase`).
+  deriving keys (`qp_keys::apply_passphrase`).
 - **Account numbers**: account N uses key N, counting from 0.
 
 ## License

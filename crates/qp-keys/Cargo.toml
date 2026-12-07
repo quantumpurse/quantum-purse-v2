@@ -1,5 +1,5 @@
 [package]
-name = "qp-crypto"
+name = "qp-keys"
 version = "1.0.0"
 edition = "2021"
 description = "The cryptography of Quantum Purse: seed phrase codec, key derivation helpers and encryption"

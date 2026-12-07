@@ -5,9 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-// The cryptography's own types live in `qp-crypto`; re-exported so they are
+// The cryptography's own types live in `qp-keys`; re-exported so they are
 // still reached as `types::Name`.
-pub use qp_crypto::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
+pub use qp_keys::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
 
 mod bip174;
 mod master_seed;

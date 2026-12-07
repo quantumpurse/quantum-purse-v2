@@ -6,9 +6,9 @@ QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](http
 
 ### Crates
 
-- **`qp-crypto`** (`crates/crypto`) — key management: seed phrase, passphrase, SPHINCS+ key derivation, signing and verifying, and encryption at rest. Kept apart so other wallets can derive the same keys from the same seed phrase.
-- **`qr-lock-kit`** (`crates/qr-lock-kit`) — accounts of the quantum-resistant lock script: single-sig and multisig lock configs, lock args, the lock script, its witness, and the message it signs (`CKB_TX_MESSAGE_ALL`). Built on `qp-crypto`.
-- **`qpv2-core`** — the wallet: stores and unlocks wallets, creates accounts, signs, and handles the multisig file. Built on `qp-crypto` and `qr-lock-kit`.
+- **`qp-keys`** (`crates/qp-keys`) — key management: seed phrase, passphrase, SPHINCS+ key derivation, signing and verifying, and encryption at rest. Kept apart so other wallets can derive the same keys from the same seed phrase.
+- **`qr-lock-kit`** (`crates/qr-lock-kit`) — accounts of the quantum-resistant lock script: single-sig and multisig lock configs, lock args, the lock script, its witness, and the message it signs (`CKB_TX_MESSAGE_ALL`). Built on `qp-keys`.
+- **`qpv2-core`** — the wallet: stores and unlocks wallets, creates accounts, signs, and handles the multisig file. Built on `qp-keys` and `qr-lock-kit`.
 - **`qpv2-cli`** — is QPV2 but with Command Line Interface. It builds the `qp` command.
 - **`qpv2-gui`** — is QPV2 but is a GUI (egui).
 - **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TPM 2.0 on Windows and Linux).
