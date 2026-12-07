@@ -81,7 +81,8 @@ pub fn validate_password(password: &SecureString) -> Result<u32, String> {
     }
     // Counted in characters, not bytes: what someone has to guess is
     // characters, and `len()` would count an accented letter as two.
-    if password.chars().count() < 20 {
+    let length = password.chars().count();
+    if length < 20 {
         return Err("Password must contain at least 20 characters!".to_string());
     }
 
@@ -107,7 +108,7 @@ pub fn validate_password(password: &SecureString) -> Result<u32, String> {
         size
     };
 
-    let entropy = (password.len() as f64) * (character_set_size as f64).log2();
+    let entropy = (length as f64) * (character_set_size as f64).log2();
     let rounded_entropy = entropy.round() as u32;
     Ok(rounded_entropy)
 }

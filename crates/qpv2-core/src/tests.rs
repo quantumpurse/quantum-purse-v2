@@ -765,6 +765,23 @@ fn password_rule_should_count_characters_not_bytes() {
     assert!(check_password("Aa1!éééééééé").is_err());
 }
 
+/// The strength reported for a password should not depend on how many bytes
+/// its characters take.
+///
+/// The strength tells the user how much there is to guess, which is a
+/// matter of characters. Both passwords have 20: the same four, then 16 of
+/// one non-ASCII character. That character takes two bytes in the first and
+/// three in the second, and nothing else differs.
+#[test]
+fn password_strength_should_count_characters_not_bytes() {
+    let two_byte = format!("Aa1!{}", "é".repeat(16));
+    let three_byte = format!("Aa1!{}", "漢".repeat(16));
+
+    let strength = check_password(&two_byte).unwrap();
+
+    assert_eq!(check_password(&three_byte).unwrap(), strength);
+}
+
 /// Whether `error` gives away `seed_phrase`: all of it, or any three of its
 /// words in a row. Single words are not counted, as a word such as "seed"
 /// or "word" can be part of an honest message.
