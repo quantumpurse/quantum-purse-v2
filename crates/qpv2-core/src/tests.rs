@@ -595,6 +595,41 @@ fn wallet_should_refuse_to_sign_for_an_account_it_does_not_hold() {
     assert!(wallet.raw_sign(auth(&key), None, foreign, message).is_err());
 }
 
+/// A wallet should refuse to sign as one of its multisig accounts.
+///
+/// A multisig is signed by its signers' own accounts. Its number is only its
+/// place in the wallet's list, not a key, so signing as the multisig would
+/// use whichever key shares that number. The wallet first signs as its own
+/// account, so the refusal can only come from the account being a multisig.
+#[test]
+fn wallet_should_refuse_to_sign_as_a_multisig_account() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Mine");
+    let own = wallet.gen_singlesig_account(auth(&key), None).unwrap();
+    let (other, _, other_key) = key_wallet("Co-signer");
+    let theirs = other.gen_singlesig_account(auth(&other_key), None).unwrap();
+    let multisig =
+        KeyVault::gen_multisig_account(id, vec![signer_at(0, &own), signer_at(1, &theirs)], 2, 0)
+            .unwrap();
+    let message = vec![7u8; 32];
+
+    wallet
+        .ckb_sign(
+            auth(&key),
+            None,
+            own.lock_args().to_string(),
+            message.clone(),
+        )
+        .unwrap();
+    let multisig = multisig.lock_args().to_string();
+    assert!(wallet
+        .ckb_sign(auth(&key), None, multisig.clone(), message.clone())
+        .is_err());
+    assert!(wallet
+        .raw_sign(auth(&key), None, multisig, message)
+        .is_err());
+}
+
 /// Creating a wallet should refuse to replace an existing wallet's seed.
 ///
 /// Replacing it would lose the old seed, and with it the funds, for good.
@@ -1166,6 +1201,47 @@ fn accounts_should_be_numbered_from_0_in_the_order_they_are_created() {
         .collect();
 
     assert_eq!(numbers, vec![0, 1, 2]);
+}
+
+/// Storage should refuse an account whose number isn't the next one, and
+/// save nothing.
+///
+/// Accounts are numbered in the order they're saved, and a single-sig
+/// account's number is also the key it signs with, so an account saved under
+/// another number would sign with a key that doesn't match its address. The
+/// same accounts are accepted at the next number, so the refusal can only
+/// come from the number.
+#[test]
+fn storage_should_refuse_an_account_that_is_not_next_in_number() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Savings");
+    new_accounts(&wallet, &key, None, 1);
+    let single = MultisigConfig::new_singlesig(
+        SpxVariant::Sha2128F,
+        vec![1; 32],
+        SingleSigConvention::Standard,
+    );
+    let multisig = MultisigConfig::new_multisig(
+        0,
+        2,
+        vec![
+            Signer::new(0, SpxVariant::Sha2128F, vec![1; 32]).unwrap(),
+            Signer::new(1, SpxVariant::Sha2128F, vec![2; 32]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    assert!(
+        crate::db::add_singlesig_account(id, SphincsPlusAccount::new(5, single.clone())).is_err()
+    );
+    assert!(
+        crate::db::add_multisig_account(id, SphincsPlusAccount::new(5, multisig.clone())).is_err()
+    );
+    assert_eq!(KeyVault::get_singlesig_accounts(id).unwrap().len(), 1);
+    assert!(KeyVault::get_multisig_accounts(id).unwrap().is_empty());
+
+    assert!(crate::db::add_singlesig_account(id, SphincsPlusAccount::new(1, single)).is_ok());
+    assert!(crate::db::add_multisig_account(id, SphincsPlusAccount::new(0, multisig)).is_ok());
 }
 
 /// Recovering accounts should create the same accounts as making them one

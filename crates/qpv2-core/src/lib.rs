@@ -470,6 +470,22 @@ impl KeyVault {
         utilities::entropy_to_seed_phrase(self.variant, &entropy)
     }
 
+    /// The account this wallet signs as, found by its lock args. A multisig
+    /// account is refused: it's signed by its signers' own accounts, and its
+    /// number is only its place in the wallet's list, not a key.
+    fn signing_account(wallet_id: u32, lock_args: &str) -> Result<SphincsPlusAccount, String> {
+        let account = Self::get_account(wallet_id, lock_args)?.ok_or_else(|| {
+            tracing::error!("Account not found");
+            "Account not found".to_string()
+        })?;
+        if !account.config().is_single_sig() {
+            return Err(
+                "That's a multisig account. It's signed by its signers' own accounts.".to_string(),
+            );
+        }
+        Ok(account)
+    }
+
     /// Sign and produce a valid signature for the CKB Blockchain Quantum Resistant Lock Script.
     ///
     /// **Parameters**:
@@ -495,10 +511,7 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::get_account(self.wallet_id, &lock_args)?.ok_or_else(|| {
-            tracing::error!("Account not found");
-            "Account not found".to_string()
-        })?;
+        let account = Self::signing_account(self.wallet_id, &lock_args)?;
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
@@ -533,10 +546,7 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::get_account(self.wallet_id, &lock_args)?.ok_or_else(|| {
-            tracing::error!("Account not found");
-            "Account not found".to_string()
-        })?;
+        let account = Self::signing_account(self.wallet_id, &lock_args)?;
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
