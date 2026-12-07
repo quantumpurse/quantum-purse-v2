@@ -129,9 +129,23 @@ fn load_singlesig(wallet_id: u32) -> Result<HashMap<String, SphincsPlusAccount>,
     Ok(accounts)
 }
 
+/// Refuses an account number that isn't the next one. Accounts are numbered
+/// in the order they're saved, and a single-sig account's number is also the
+/// key it derives, so a wrong number would sign with a key that doesn't match
+/// its address.
+fn check_next_index(given: u32, expected: usize) -> Result<(), KeyVaultDBError> {
+    if given as usize != expected {
+        return Err(KeyVaultDBError::DatabaseError(format!(
+            "An account numbered {} can't be saved: the expected account number is {}.",
+            given, expected
+        )));
+    }
+    Ok(())
+}
+
 pub fn add_singlesig_account(
     wallet_id: u32,
-    mut account: SphincsPlusAccount,
+    account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_singlesig(wallet_id)?;
     if accounts.contains_key(account.lock_args()) {
@@ -139,8 +153,7 @@ pub fn add_singlesig_account(
             "Account already exists.".to_string(),
         ));
     }
-    let count = accounts.len();
-    account.set_index(count as u32);
+    check_next_index(account.index(), accounts.len())?;
     accounts.insert(account.lock_args().to_string(), account);
     let path = get_singlesig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;
@@ -202,7 +215,7 @@ fn load_multisig(wallet_id: u32) -> Result<HashMap<String, SphincsPlusAccount>, 
 
 pub fn add_multisig_account(
     wallet_id: u32,
-    mut account: SphincsPlusAccount,
+    account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_multisig(wallet_id)?;
     if accounts.contains_key(account.lock_args()) {
@@ -210,8 +223,7 @@ pub fn add_multisig_account(
             "Multisig account already exists.".to_string(),
         ));
     }
-    let count = accounts.len();
-    account.set_index(count as u32);
+    check_next_index(account.index(), accounts.len())?;
     accounts.insert(account.lock_args().to_string(), account);
     let path = get_multisig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;

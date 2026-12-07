@@ -289,7 +289,7 @@ impl KeyVault {
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let index = Self::get_singlesig_lock_args(self.wallet_id)?.len() as u32;
+        let index = Self::get_singlesig_accounts(self.wallet_id)?.len() as u32;
         tracing::info!(
             "Deriving new account (wallet_id={}, index={})",
             self.wallet_id,
@@ -354,7 +354,8 @@ impl KeyVault {
         let config = MultisigConfig::new_multisig(required_first_n, threshold, signers)?;
         // Refuses a multisig this wallet holds no key for.
         Self::find_local_signers(wallet_id, &config)?;
-        let account = SphincsPlusAccount::new(0, config);
+        let next = Self::get_multisig_accounts(wallet_id)?.len() as u32;
+        let account = SphincsPlusAccount::new(next, config);
 
         db::add_multisig_account(wallet_id, account.clone()).map_err(|e| e.to_string())?;
 
@@ -636,7 +637,7 @@ impl KeyVault {
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
             );
-            let account = SphincsPlusAccount::new(0, config);
+            let account = SphincsPlusAccount::new(index, config);
             lock_args_array.push(account.lock_args().to_string());
 
             db::add_singlesig_account(self.wallet_id, account).map_err(|e| e.to_string())?;
@@ -745,16 +746,16 @@ impl KeyVault {
     /// device at `account.index`: the counterpart of
     /// [`Self::gen_singlesig_account`], which derives it here instead.
     ///
-    /// The store numbers each account by the single-sig count when it writes,
-    /// silently. That count must still be the index the device derived the
-    /// account at, or signing would ask the device for a different key, so an
-    /// account whose number has moved on (the accounts changed while the
-    /// device was confirming) is refused.
+    /// The store refuses an account that isn't the next number. Checking here
+    /// first gives a clearer message for the one way that happens with a
+    /// device: the accounts changed while it was confirming, so the number it
+    /// derived the account at has moved on, and signing would ask it for a
+    /// different key.
     pub fn add_hw_watch_only_account(
         wallet_id: u32,
         account: SphincsPlusAccount,
     ) -> Result<(), String> {
-        let next = Self::get_singlesig_lock_args(wallet_id)?.len() as u32;
+        let next = Self::get_singlesig_accounts(wallet_id)?.len() as u32;
         if next != account.index() {
             return Err(format!(
                 "The wallet's accounts changed while the device was confirming account {} \

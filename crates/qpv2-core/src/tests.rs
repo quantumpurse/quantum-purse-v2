@@ -1283,6 +1283,43 @@ fn multisig_account_should_be_created_when_a_signer_is_the_wallets_own_key() {
         .contains(&multisig.lock_args().to_string()));
 }
 
+/// Multisig accounts should be numbered from 0 in the order they are
+/// created, and each should come back with the number it was saved under.
+///
+/// The account a caller gets back is the one the wallet stores; a different
+/// number on either side would make the two disagree about the account.
+#[test]
+fn multisig_accounts_should_be_numbered_in_order_and_returned_as_saved() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Mine");
+    let own = wallet.gen_singlesig_account(auth(&key), None).unwrap();
+    let (other, _, other_key) = key_wallet("Co-signer");
+    let theirs = other.gen_singlesig_account(auth(&other_key), None).unwrap();
+
+    let returned: Vec<(String, u32)> = [2, 1]
+        .into_iter()
+        .map(|threshold| {
+            let multisig = KeyVault::gen_multisig_account(
+                id,
+                vec![signer_at(0, &own), signer_at(1, &theirs)],
+                threshold,
+                0,
+            )
+            .unwrap();
+            (multisig.lock_args().to_string(), multisig.index())
+        })
+        .collect();
+    let stored: Vec<(String, u32)> = KeyVault::get_multisig_accounts(id)
+        .unwrap()
+        .into_iter()
+        .map(|account| (account.lock_args().to_string(), account.index()))
+        .collect();
+
+    let numbers: Vec<u32> = returned.iter().map(|(_, number)| *number).collect();
+    assert_eq!(numbers, vec![0, 1]);
+    assert_eq!(stored, returned);
+}
+
 /// A multisig account creation should be refused when none of its signers is the
 /// wallet's own key.
 ///

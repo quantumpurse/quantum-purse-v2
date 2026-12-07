@@ -520,12 +520,6 @@ impl SphincsPlusAccount {
         }
     }
 
-    /// Changes the account's index. Storage numbers accounts as it saves
-    /// them; the index isn't part of the lock args, so they still match.
-    pub fn set_index(&mut self, index: u32) {
-        self.index = index;
-    }
-
     pub fn index(&self) -> u32 {
         self.index
     }
