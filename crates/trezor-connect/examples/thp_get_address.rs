@@ -1,7 +1,8 @@
-//! Manual THP smoke test: connect (USB device if plugged in, else the
-//! emulator) and export account 0.
+//! Manual THP smoke test: connect to the Trezor on USB and export account 0.
 //!
 //!   RUST_LOG=info cargo run -p trezor-connect --example thp_get_address
+//!
+//! Set `QPV2_TREZOR_EMULATOR=1` to connect to the emulator instead.
 //!
 //! Confirm the address export on the device/emulator when prompted.
 

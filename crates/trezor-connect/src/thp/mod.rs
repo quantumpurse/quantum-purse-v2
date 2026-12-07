@@ -129,8 +129,11 @@ impl ThpSession {
 
         // 3. Pairing. When the stored credential was accepted the device sits
         // in its credential phase — confirm the connection and end it; a full
-        // pairing (skip or CodeEntry) runs only on unpaired channels.
+        // pairing (CodeEntry) runs only on unpaired channels. "Paired" is the
+        // device's own word, so it counts only for a device this host holds
+        // a credential for.
         if client.channel.handshake_pairing_state().is_paired() {
+            identity.check_paired_claim(client.channel.remote_static_pubkey())?;
             pairing::finish_credential_phase(&mut client)?;
         } else {
             pairing::run_pairing(&mut client, &props, ux, &mut identity)?;

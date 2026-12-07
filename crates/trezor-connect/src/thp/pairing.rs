@@ -217,6 +217,31 @@ impl HostIdentity {
         self.save();
     }
 
+    /// Checks a device's claim, made at the end of the handshake, that it is
+    /// already paired with this host.
+    ///
+    /// The claim is the device's word alone. A real Trezor makes it only
+    /// after checking the credential this host presented, so the host must
+    /// hold one for that device. A device this host has no credential for is
+    /// refused: anything can answer on the wire, and skipping the pairing code
+    /// for it would let a stranger pass as the user's Trezor and hand over its
+    /// own addresses. The handshake has already proved the device holds the
+    /// key `device_pubkey` names, so a known key can't be borrowed.
+    pub(crate) fn check_paired_claim(&self, device_pubkey: &[u8]) -> Result<(), TrezorSignerError> {
+        if self
+            .entries
+            .iter()
+            .any(|(known, _)| known.as_slice() == device_pubkey)
+        {
+            return Ok(());
+        }
+        Err(TrezorSignerError::Client(
+            "the device says it is already paired with this wallet, but the wallet has no \
+             record of pairing with it. Refusing to connect: this may not be your Trezor."
+                .to_string(),
+        ))
+    }
+
     /// Snapshot for the Noise handshake. The handshake consumes the store, so
     /// it gets its own copy of the data.
     pub(crate) fn credential_store(&self) -> QpCredentialStore {
@@ -334,17 +359,9 @@ pub(crate) fn finish_credential_phase(
 /// Run the pairing phase on a freshly handshaken channel whose state is
 /// `Unpaired`.
 ///
-/// The device advertises its methods in preference order and we take the
-/// first, as Suite does (`packages/connect/src/device/thp/pairing.ts`). That
-/// is always `CodeEntry` in practice: it is the only entry in the firmware's
-/// `_DEFAULT_ENABLED_PAIRING_METHODS`, and debug builds merely append
-/// `SkipPairing`/`NFC`/`QrCode` after it.
-///
-/// Deliberately *not* preferring `SkipPairing` when it is on offer: the
-/// firmware's skip branch ends the session without issuing a credential
-/// (`apps/thp/pairing.py`, `_end_pairing`), so every later connect would
-/// arrive unpaired and prompt to pair again. One code entry against the
-/// emulator buys the same quiet reconnects a real device gets.
+/// The only method is code entry: the device shows a code and the user types
+/// it in, which proves the wallet is talking to the device in the user's
+/// hand. See [`require_code_entry`] for why nothing else is accepted.
 pub(crate) fn run_pairing(
     client: &mut Client<Channel<RustCrypto>>,
     props: &ThpDeviceProperties,
@@ -356,18 +373,7 @@ pub(crate) fn run_pairing(
         .iter()
         .filter_map(|p| p.enum_value().ok())
         .collect();
-    let selected = *methods.first().ok_or_else(|| {
-        TrezorSignerError::Client("the device advertised no pairing method".into())
-    })?;
-    if !matches!(
-        selected,
-        ThpPairingMethod::CodeEntry | ThpPairingMethod::SkipPairing
-    ) {
-        return Err(TrezorSignerError::Client(format!(
-            "the device's preferred pairing method ({selected:?}) is not one \
-             QuantumPurse supports (code entry)"
-        )));
-    }
+    require_code_entry(&methods)?;
 
     let mut request = ThpPairingRequest::new();
     request.set_host_name("QuantumPurse".into());
@@ -378,21 +384,31 @@ pub(crate) fn run_pairing(
         ThpMessageType::ThpMessageType_ThpPairingRequestApproved,
     )?;
 
-    if selected == ThpPairingMethod::SkipPairing {
-        // Only reachable on firmware that puts skip first — no credential is
-        // issued, so this connection is paired but the next one will not be.
-        log::warn!("device prefers skip-pairing; it will ask to pair again next connect");
-        let mut select = ThpSelectMethod::new();
-        select.set_selected_pairing_method(ThpPairingMethod::SkipPairing);
-        let _end: ThpEndResponse = client.call_pb(
-            ThpMessageType::ThpMessageType_ThpSelectMethod,
-            select,
-            ThpMessageType::ThpMessageType_ThpEndResponse,
-        )?;
-        return Ok(());
-    }
-
     code_entry(client, ux, identity)
+}
+
+/// Refuses a device whose preferred pairing method isn't code entry.
+///
+/// The device lists its methods in order of preference and the first is
+/// taken, as Suite does (`packages/connect/src/device/thp/pairing.ts`). On
+/// real firmware that is always `CodeEntry`: it is the only entry in
+/// `_DEFAULT_ENABLED_PAIRING_METHODS`, and debug builds only add
+/// `SkipPairing`/`NFC`/`QrCode` after it.
+///
+/// `SkipPairing` is refused even when listed first. It pairs with no code at
+/// all, so a stranger answering on the wire could choose it and pass as the
+/// user's Trezor. The emulator pairs by code like a real device.
+fn require_code_entry(methods: &[ThpPairingMethod]) -> Result<(), TrezorSignerError> {
+    match methods.first() {
+        Some(ThpPairingMethod::CodeEntry) => Ok(()),
+        Some(other) => Err(TrezorSignerError::Client(format!(
+            "the device's preferred pairing method ({other:?}) is not one \
+             QuantumPurse supports (code entry)"
+        ))),
+        None => Err(TrezorSignerError::Client(
+            "the device advertised no pairing method".into(),
+        )),
+    }
 }
 
 /// The CodeEntry flow (trezorlib `pairing.CodeEntry`): commitment → challenge
@@ -503,4 +519,50 @@ fn code_entry(
         ThpMessageType::ThpMessageType_ThpEndResponse,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that has paired with the device whose key is all 7s.
+    fn paired_host() -> HostIdentity {
+        HostIdentity {
+            host_privkey: [1; 32],
+            entries: vec![([7; 32], vec![9])],
+            path: None,
+        }
+    }
+
+    /// A device that says "already paired" should be believed only when the
+    /// wallet holds its own record of pairing with it.
+    ///
+    /// The claim is what lets a connection skip the pairing code. Taken on
+    /// trust, any program answering on the wire could say it and pass as the
+    /// user's Trezor.
+    #[test]
+    fn paired_claim_should_be_refused_from_a_device_never_paired_with() {
+        let host = paired_host();
+
+        assert!(host.check_paired_claim(&[7; 32]).is_ok());
+        assert!(host.check_paired_claim(&[8; 32]).is_err());
+        // A key cut short is not the known key.
+        assert!(host.check_paired_claim(&[7; 31]).is_err());
+    }
+
+    /// Pairing should go by code only.
+    ///
+    /// The code on the device's screen is what proves the wallet is talking
+    /// to the device in the user's hand. A device asking to pair without one
+    /// is refused, even though test firmware can offer that.
+    #[test]
+    fn pairing_should_be_refused_unless_the_device_prefers_code_entry() {
+        use ThpPairingMethod::{CodeEntry, SkipPairing};
+
+        assert!(require_code_entry(&[CodeEntry]).is_ok());
+        assert!(require_code_entry(&[CodeEntry, SkipPairing]).is_ok());
+        assert!(require_code_entry(&[SkipPairing, CodeEntry]).is_err());
+        assert!(require_code_entry(&[SkipPairing]).is_err());
+        assert!(require_code_entry(&[]).is_err());
+    }
 }

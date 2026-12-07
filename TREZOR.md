@@ -3,7 +3,7 @@
 QuantumPurse can hold a wallet's SPHINCS+ key on a Trezor Safe device instead of in the software vault. The wallet builds a CKB transaction as usual, streams it to the device, the device recomputes the signing message and signs with SPHINCS+, and the wallet fills the returned witness lock and broadcasts. The key
 never leaves the device.
 
-The signer talks THP v2 (encrypted Noise session) over two transports: **USB** to a physical device and **UDP loopback** to the firmware emulator. `open()` prefers a plugged-in USB Trezor and falls back to the emulator; set `QPV2_TREZOR_EMULATOR=1` to force the emulator even with a device plugged in.
+The signer talks THP v2 (encrypted Noise session) over two transports: **USB** to a physical device and **UDP loopback** to the firmware emulator. `open()` connects to the Trezor on USB and nothing else. The emulator is used only when `QPV2_TREZOR_EMULATOR` is set (to any value), and then in place of USB. It is never a fallback: any program on the computer can listen on the emulator's port, so trying it when no Trezor is found would let that program stand in for the user's device.
 
 ## What works
 
@@ -22,7 +22,7 @@ The signer talks THP v2 (encrypted Noise session) over two transports: **USB** t
 |---|---|
 | Single-sig transfer (GUI + CLI) | Implemented |
 | Transport: USB (physical device) + UDP (emulator) | Implemented, THP-only |
-| THP pairing | CodeEntry (CPace); QR / NFC not implemented. The device's first advertised method is taken, which is always CodeEntry — skip-pairing is accepted only if a device lists it first |
+| THP pairing | CodeEntry (CPace); QR / NFC not implemented. The device's first advertised method must be CodeEntry, which it always is on real firmware. Skip-pairing is refused, and a device claiming to be paired already is believed only when a stored credential for it exists |
 | Pairing credentials | Stored per device; later connections skip pairing |
 | Nervos DAO via device | Implemented for single-sig wallets |
 | Trezor as a multisig co-signer | Not supported — firmware only signs its own single-sig lock |
@@ -65,10 +65,10 @@ cargo run -p trezor-connect --example usb_probe
 ```
 
 It lists visible devices, opens a THP session (running pairing if needed), and
-exits. The emulator pairs the same way a physical device does: dev builds also
-advertise skip-pairing, but we take the first advertised method — CodeEntry —
-because skip-pairing yields no credential and would make the device ask to pair
-on every single connect.
+exits. Against the emulator, run it with `QPV2_TREZOR_EMULATOR=1` set. The
+emulator pairs the same way a physical device does, by code entry: dev builds
+also advertise skip-pairing, but it is refused, because pairing without a code
+would let any program answering on the wire pass as the user's Trezor.
 
 ## Device / emulator requirements
 
@@ -96,7 +96,7 @@ via the firmware's `trezorctl` (`python/src/trezorlib`).
 
 ## Verifying the signer against the emulator
 
-With the emulator running, the integration tests prove the pipe end-to-end. They are `#[ignore]`d by default and auto-confirm on-device prompts over the debug link, so they need no manual clicking — but they call `open_emulator()`, which passes `NoInteraction`, so **the emulator must already be paired**: pair once by hand (the GUI, or the `thp_get_address` example) and the stored credential keeps every later run unattended. They are seed-agnostic (they verify parity of whatever key the emulator holds) and need no on-chain funds:
+With the emulator running, the integration tests prove the pipe end-to-end. They are `#[ignore]`d by default and auto-confirm on-device prompts over the debug link, so they need no manual clicking — but they call `open_emulator()`, which passes `NoInteraction`, so **the emulator must already be paired**: pair once by hand (the GUI or the `thp_get_address` example, each started with `QPV2_TREZOR_EMULATOR=1`) and the stored credential keeps every later run unattended. They are seed-agnostic (they verify parity of whatever key the emulator holds) and need no on-chain funds:
 
 ```sh
 cargo test -p trezor-connect --test emulator -- --ignored --nocapture
@@ -108,7 +108,7 @@ cargo test -p trezor-connect --test emulator -- --ignored --nocapture
 ## GUI walkthrough (end-to-end test)
 
 1. Run the emulator (above) with a passphrase-off, 36-word (`sha2-128s`) seed.
-2. Launch the GUI, pick the `sha2-128s` variant, click **Connect Trezor**; confirm the address export on the emulator. A watch-only wallet appears.
+2. Launch the GUI with `QPV2_TREZOR_EMULATOR=1` set in its environment (without it the app only looks for a Trezor on USB), pick the `sha2-128s` variant, click **Connect Trezor**; type the pairing code the emulator shows, then confirm the address export on the emulator. A watch-only wallet appears.
 3. Point the app at a CKB **Testnet** RPC. For a real transfer the account needs testnet CKB; the signing itself is already proven by the tests regardless.
 4. Send a small transfer, confirm it on the emulator, and watch it broadcast.
 

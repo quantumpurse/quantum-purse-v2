@@ -119,22 +119,31 @@ pub fn probe_link() -> DeviceStatus {
         return DeviceStatus::Working;
     };
 
-    if std::env::var_os("QPV2_TREZOR_EMULATOR").is_none() {
-        if let Some(loc) = scan_usb().into_iter().next() {
-            return probe_usb(loc.bus, loc.address);
-        }
+    // The same choice `open` makes: the emulator only when asked for,
+    // otherwise USB only.
+    if emulator_requested() {
+        return if emulator_listening() {
+            DeviceStatus::Emulator
+        } else {
+            DeviceStatus::Absent
+        };
     }
-
-    if emulator_listening() {
-        DeviceStatus::Emulator
-    } else {
-        DeviceStatus::Absent
+    match scan_usb().into_iter().next() {
+        Some(loc) => probe_usb(loc.bus, loc.address),
+        None => DeviceStatus::Absent,
     }
 }
 
-/// Fails with [`TrezorSignerError::NoDevice`] when no Trezor is plugged in and
-/// no emulator is listening: the answer [`crate::open`] gives for the same
-/// case, without opening a session or prompting on a device. Lets a caller
+/// Whether the developer asked for the firmware emulator in place of a
+/// Trezor on USB, by setting `QPV2_TREZOR_EMULATOR` (to any value).
+pub(crate) fn emulator_requested() -> bool {
+    std::env::var_os("QPV2_TREZOR_EMULATOR").is_some()
+}
+
+/// Fails with [`TrezorSignerError::NoDevice`] when no Trezor is plugged in
+/// (or, with the emulator asked for, when it isn't listening): the answer
+/// [`crate::open`] gives for the same case, without opening a session or
+/// prompting on a device. Lets a caller
 /// say so before it asks the user for anything else.
 ///
 /// A device that is there passes even when it is busy, because only a real

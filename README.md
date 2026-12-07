@@ -106,7 +106,7 @@ cargo test --workspace
 - Windows: `crates/keychain/examples/windows_tpm_probe.rs` (needs a TPM and a PIN)
 
 ### Trezor emulator
-Emulator MUST be used for testing purposes only. If you wish to test this wallet with Trezor emulator, here's how to start the emulator (tested on macos). From the repo root (`vendor/trezor-firmware`):
+Emulator MUST be used for testing purposes only. The wallet connects to it only when started with the environment variable `QPV2_TREZOR_EMULATOR=1`; without it, the wallet only looks for a Trezor on USB. If you wish to test this wallet with Trezor emulator, here's how to start the emulator (tested on macos). From the repo root (`vendor/trezor-firmware`):
 
 ###### 1. Install Nix (one-time)
 ```

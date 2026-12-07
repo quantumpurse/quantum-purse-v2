@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use qpv2_core::types::{MultisigConfig, SingleSigConvention, SphincsPlusAccount, SpxVariant};
 
-use crate::link::{acquire_session_guard, emulator_listening};
+use crate::link::{acquire_session_guard, emulator_listening, emulator_requested};
 use crate::thp::pairing::{NoInteraction, PairingUx};
 use crate::thp::transport::{
     scan_usb, Transport, UdpTransport, UsbLocation, UsbTransport, EMULATOR_PORT,
@@ -110,11 +110,14 @@ pub fn list_devices() -> Vec<DeviceInfo> {
     devices
 }
 
-/// Open the reachable device: the physical Trezor on the USB bus, or the
-/// local emulator when there is none. More than one Trezor on the bus is an
-/// error, and so is none with no emulator listening
-/// ([`TrezorSignerError::NoDevice`]). Set `QPV2_TREZOR_EMULATOR=1` to skip
-/// the USB scan and force the emulator.
+/// Open the device: the physical Trezor on the USB bus. More than one Trezor
+/// on the bus is an error, and so is none ([`TrezorSignerError::NoDevice`]).
+///
+/// With `QPV2_TREZOR_EMULATOR` set, the local firmware emulator is opened
+/// instead and USB is not looked at. The emulator is a developer's tool and
+/// is never chosen without that: anything on this computer can listen on its
+/// port, so falling back to it when no Trezor is found would let another
+/// program stand in for the user's device.
 ///
 /// A first-time connection to production firmware runs code-entry pairing;
 /// `ux` supplies the 6-digit code the device displays. Paired devices skip
@@ -124,26 +127,52 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 pub fn open(ux: &mut dyn PairingUx) -> Result<TrezorSession, TrezorSignerError> {
     // Before the transport, which claims the USB interface.
     let guard = acquire_session_guard().ok_or_else(session_busy)?;
-    if std::env::var_os("QPV2_TREZOR_EMULATOR").is_none() {
-        let mut found = scan_usb();
-        // Nothing says which Trezor is the wallet's, so refuse rather than
-        // use whichever one the bus lists first.
-        if found.len() > 1 {
-            return Err(TrezorSignerError::MultipleDevices);
-        }
-        if let Some(loc) = found.pop() {
-            return open_transport(Box::new(UsbTransport::connect(loc)?), ux, guard);
+    let emulator = emulator_requested();
+    let on_usb = if emulator { Vec::new() } else { scan_usb() };
+    match choose_device(emulator, on_usb)? {
+        Chosen::Usb(loc) => open_transport(Box::new(UsbTransport::connect(loc)?), ux, guard),
+        Chosen::Emulator => {
+            // With nothing bound to its port there is no device at all, so
+            // say that. Left to the session, its first packet would go
+            // unanswered and be reported as a device that is there but
+            // silent, asking the user to unlock a Trezor that isn't plugged
+            // in. The guard is held, as the ping requires.
+            if !emulator_listening() {
+                return Err(TrezorSignerError::NoDevice);
+            }
+            open_transport(emulator_transport(EMULATOR_PORT)?, ux, guard)
         }
     }
-    // Only the emulator is left. With nothing bound to its port there is no
-    // device at all, so say that. Left to the session, its first packet would
-    // go unanswered and be reported as a device that is there but silent,
-    // asking the user to unlock a Trezor that isn't plugged in. The guard is
-    // held, as the ping requires.
-    if !emulator_listening() {
-        return Err(TrezorSignerError::NoDevice);
+}
+
+/// The device [`open`] connects to.
+#[derive(Debug)]
+enum Chosen {
+    Usb(UsbLocation),
+    Emulator,
+}
+
+/// Which device to connect to, given whether the emulator was asked for and
+/// the Trezors found on USB.
+///
+/// The emulator is chosen only when asked for. No Trezor on USB is "no
+/// device", never a reason to try the emulator's port.
+fn choose_device(
+    emulator_requested: bool,
+    mut on_usb: Vec<UsbLocation>,
+) -> Result<Chosen, TrezorSignerError> {
+    if emulator_requested {
+        return Ok(Chosen::Emulator);
     }
-    open_transport(emulator_transport(EMULATOR_PORT)?, ux, guard)
+    // Nothing says which Trezor is the wallet's, so refuse rather than use
+    // whichever one the bus lists first.
+    if on_usb.len() > 1 {
+        return Err(TrezorSignerError::MultipleDevices);
+    }
+    on_usb
+        .pop()
+        .map(Chosen::Usb)
+        .ok_or(TrezorSignerError::NoDevice)
 }
 
 /// Another session of ours already owns the device. Distinct from the USB
@@ -252,5 +281,49 @@ impl TrezorSession {
         // The session has already checked the device's lock args against this
         // public key, so the account built from it has the same lock args.
         Ok(SphincsPlusAccount::new(account_index, config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb(address: u8) -> UsbLocation {
+        UsbLocation { bus: 1, address }
+    }
+
+    /// With no Trezor on USB there should be no device, whatever is
+    /// listening on the emulator's port.
+    ///
+    /// Any program on the computer can listen there. If the wallet fell back
+    /// to it, another account's program could pass as the user's Trezor and
+    /// hand over its own addresses.
+    #[test]
+    fn no_trezor_on_usb_should_be_no_device_not_the_emulator() {
+        assert!(matches!(
+            choose_device(false, vec![]),
+            Err(TrezorSignerError::NoDevice)
+        ));
+    }
+
+    /// The emulator should be used only when the developer asked for it, and
+    /// then in place of any Trezor on USB.
+    #[test]
+    fn emulator_should_be_chosen_only_when_asked_for() {
+        assert!(matches!(choose_device(true, vec![]), Ok(Chosen::Emulator)));
+        assert!(matches!(
+            choose_device(false, vec![usb(4)]),
+            Ok(Chosen::Usb(UsbLocation { address: 4, .. }))
+        ));
+    }
+
+    /// Nothing says which of two Trezors is the wallet's, so neither is
+    /// picked.
+    #[test]
+    fn two_trezors_on_usb_should_be_refused() {
+        assert!(matches!(
+            choose_device(false, vec![usb(4), usb(5)]),
+            Err(TrezorSignerError::MultipleDevices)
+        ));
     }
 }
