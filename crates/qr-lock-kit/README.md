@@ -16,10 +16,16 @@ signatures its lock accepts.
 [dependencies]
 qr-lock-kit = "1"
 qp-keys = "1"
-# CKB's own types, which the API takes and returns; keep these versions.
-ckb-types = "=1.1.4"
-ckb-mock-tx-types = "1.1"
+# CKB's own types, which the API takes and returns. Any 1.x release works,
+# but every CKB crate in your project must come from the same one: Cargo
+# allows a 1.0 and 1.1 mix, which doesn't compile. Your lockfile keeps them
+# together.
+ckb-types = "1"
+ckb-mock-tx-types = "1"
 ```
+
+If your project uses `ckb-types` 1.0.x, also add `ckb-mock-tx-types = "=1.0.0"`.
+Otherwise Cargo picks `ckb-mock-tx-types` 1.1, which forces `ckb-types` up to 1.1.
 
 ## API
 

@@ -10,12 +10,11 @@ keywords = ["ckb", "nervos", "sphincs-plus", "post-quantum", "wallet"]
 categories = ["cryptography::cryptocurrencies"]
 
 [dependencies]
-qp-keys = { path = "../qp-keys" }
-# blake2b for the lock's own hashes (`utils.rs`), and molecule for the copied
-# message builder. Versions and settings of the CKB crates come from the
-# workspace's root `Cargo.toml`.
+qp-keys = { path = "../qp-keys", version = "1.0.0" }
+# The CKB crates come from the workspace's root `Cargo.toml`, which accepts any
+# 1.x release for them. molecule isn't listed: its types come through
+# `ckb_types`, so its version follows the CKB release.
 ckb-hash = { workspace = true }
-molecule = { workspace = true }
 ckb-gen-types = { workspace = true }
 ckb-mock-tx-types = { workspace = true }
 hex = { version = "0.4.3", features = ["serde"] }

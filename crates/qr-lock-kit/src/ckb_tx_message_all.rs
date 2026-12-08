@@ -12,7 +12,7 @@ use ckb_gen_types::{
     prelude::*,
 };
 use ckb_mock_tx_types::MockTransaction;
-use molecule::error::VerificationError;
+use ckb_types::error::VerificationError;
 use std::io;
 
 #[derive(Debug)]

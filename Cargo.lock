@@ -5123,7 +5123,6 @@ dependencies = [
  "ckb-mock-tx-types",
  "ckb-types",
  "hex",
- "molecule",
  "qp-keys",
  "serde",
  "serde_json",
