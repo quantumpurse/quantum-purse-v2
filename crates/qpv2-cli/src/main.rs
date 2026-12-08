@@ -1753,7 +1753,8 @@ fn add_new_trezor_account(
         }
     };
     let variant = KeyVault::get_spx_variant(wallet_id)?;
-    let index = KeyVault::get_singlesig_lock_args(wallet_id)?.len() as u32;
+    let existing = KeyVault::get_singlesig_accounts(wallet_id)?;
+    let index = existing.len() as u32;
 
     device_cue(&format!(
         "Confirm the address of account {} on your Trezor...",
@@ -1761,8 +1762,10 @@ fn add_new_trezor_account(
     ));
     let mut device = trezor_connect::open(&mut trezor_connect::StdinPairing)
         .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
+    // The first account also tells the wallet's Trezor from another: the
+    // device must derive the same one before its next account is taken.
     let account = device
-        .get_account(index, variant, is_mainnet)
+        .get_account(existing.first(), index, variant, is_mainnet)
         .map_err(|e| format!("Failed to import account {} from Trezor: {}", index, e))?;
     KeyVault::add_hw_watch_only_account(wallet_id, account.clone())
         .map_err(|e| format!("Failed to store account: {}", e))?;

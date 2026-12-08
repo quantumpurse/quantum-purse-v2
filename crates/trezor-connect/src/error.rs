@@ -40,6 +40,14 @@ pub enum TrezorSignerError {
     #[error("variant mismatch: device returned {got}, expected {want}")]
     VariantMismatch { got: u32, want: u32 },
 
+    /// The connected Trezor derives a different account than the one the
+    /// wallet already holds at the same number, so it has a different seed.
+    #[error(
+        "this Trezor holds a different seed than this wallet — connect the Trezor the \
+         wallet was created with"
+    )]
+    DifferentSeed,
+
     /// A device response did not match what the wallet independently computed
     /// (e.g. lock args derived from the returned public key).
     #[error("parity check failed: {0}")]

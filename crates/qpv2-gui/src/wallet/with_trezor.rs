@@ -56,9 +56,12 @@ impl App {
 
                 let mut accounts = Vec::with_capacity(account_count as usize);
                 for i in 0..account_count {
-                    let account = device.get_account(i, variant, is_mainnet).map_err(|e| {
-                        format!("Failed to import account {} from Trezor: {}", i, e)
-                    })?;
+                    let account =
+                        device
+                            .get_account(None, i, variant, is_mainnet)
+                            .map_err(|e| {
+                                format!("Failed to import account {} from Trezor: {}", i, e)
+                            })?;
                     accounts.push(account);
                 }
                 Ok((model, variant, accounts))
@@ -130,8 +133,10 @@ impl App {
                 return;
             }
         };
-        let next_index = match KeyVault::get_singlesig_lock_args(self.wallet_id) {
-            Ok(existing) => existing.len() as u32,
+        // The first account also tells the wallet's Trezor from another: the
+        // device must derive the same one before its next account is taken.
+        let (first, next_index) = match KeyVault::get_singlesig_accounts(self.wallet_id) {
+            Ok(existing) => (existing.first().cloned(), existing.len() as u32),
             Err(e) => {
                 let msg = format!("Failed to read the wallet's accounts: {}", e);
                 tracing::error!("{}", msg);
@@ -149,7 +154,7 @@ impl App {
                 let mut device = trezor_connect::open(&mut trezor_connect::PinentryPairing)
                     .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
                 device
-                    .get_account(next_index, variant, is_mainnet)
+                    .get_account(first.as_ref(), next_index, variant, is_mainnet)
                     .map_err(|e| {
                         format!("Failed to import account {} from Trezor: {}", next_index, e)
                     })

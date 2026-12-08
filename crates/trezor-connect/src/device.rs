@@ -270,13 +270,49 @@ impl TrezorSession {
     /// derives it and shows its address for confirmation; `is_mainnet` only
     /// sets that address's prefix, as the account is the same on either
     /// network.
+    ///
+    /// `must_derive` is an account the wallet already has saved on this
+    /// computer, or `None` when it has none yet, as for a wallet being created.
+    ///
+    /// A wallet's accounts must all come from one seed, and nothing else says
+    /// which Trezor is the wallet's. So the device is first asked, without a
+    /// prompt, for the account the wallet already holds. A device that
+    /// derives a different one has a different seed and is refused
+    /// ([`TrezorSignerError::DifferentSeed`]); adding its account would put a
+    /// second seed's address in the wallet, one the wallet's own Trezor
+    /// can't spend from.
+    ///
+    /// This catches a different genuine Trezor. A device built to lie could
+    /// repeat the saved account, which is public; only a signature would
+    /// catch that, and the firmware signs nothing but transactions.
     pub fn get_account(
         &mut self,
+        must_derive: Option<&SphincsPlusAccount>,
         account_index: u32,
         variant: SpxVariant,
         is_mainnet: bool,
     ) -> Result<SphincsPlusAccount, TrezorSignerError> {
-        let addr = self.get_address(account_index, variant, is_mainnet, true)?;
+        // inspecting if this is the same device by checking the derived account.
+        if let Some(must_derive) = must_derive {
+            let on_device = self.read_account(must_derive.index(), variant, is_mainnet, false)?;
+            // Same number, so a different account means a different seed.
+            if *must_derive != on_device {
+                return Err(TrezorSignerError::DifferentSeed);
+            }
+        }
+        self.read_account(account_index, variant, is_mainnet, true)
+    }
+
+    /// The single-sig account at `account_index`, shown on the device for
+    /// confirmation when `show_display` is set.
+    fn read_account(
+        &mut self,
+        account_index: u32,
+        variant: SpxVariant,
+        is_mainnet: bool,
+        show_display: bool,
+    ) -> Result<SphincsPlusAccount, TrezorSignerError> {
+        let addr = self.get_address(account_index, variant, is_mainnet, show_display)?;
         let config = MultisigConfig::new_singlesig(variant, addr.pubkey, TREZOR_CONVENTION);
         // The session has already checked the device's lock args against this
         // public key, so the account built from it has the same lock args.

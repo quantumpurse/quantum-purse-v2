@@ -25,7 +25,7 @@ use std::fmt;
 /// The fields are private so that a signer from outside this crate can only
 /// come from [`Signer::new`], which checks the key's length. Saved accounts
 /// and signing requests are read back through the same check.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(try_from = "ReprSigner")]
 pub struct Signer {
     /// This signer's place in its multisig, counting from 0. The signers at
@@ -153,7 +153,7 @@ impl fmt::Display for SingleSigConvention {
 /// of the lock script's rules that [`Self::new_multisig`] does. Only the
 /// one-co-signer rule is left to [`Self::new_multisig`], since a single-sig
 /// account is saved as a 1-of-1.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(try_from = "ReprMultisigConfig")]
 pub struct MultisigConfig {
     /// How many of the first N signers must always provide a signature.
@@ -500,7 +500,7 @@ impl MultisigConfig {
 /// can't spend. An account from outside this crate comes from
 /// [`SphincsPlusAccount::new`], which computes the lock args, or from JSON,
 /// which is checked the same way.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(try_from = "ReprSphincsPlusAccount")]
 pub struct SphincsPlusAccount {
     /// Derivation index — used to derive this wallet's SPHINCS+ key pair from the master seed.
