@@ -595,6 +595,32 @@ fn wallet_should_refuse_to_sign_for_an_account_it_does_not_hold() {
     assert!(wallet.raw_sign(auth(&key), None, foreign, message).is_err());
 }
 
+/// A wallet should refuse to sign for a saved account its seed didn't make.
+///
+/// Someone who can rewrite the account file can put another seed's account in
+/// it, at the wallet's next number. The wallet first signs for its own
+/// account, so the refusal can only come from the planted account's key not
+/// being the one the seed derives at that number.
+#[test]
+fn wallet_should_refuse_to_sign_for_a_saved_account_its_seed_did_not_make() {
+    let _store = TestStore::new();
+    let (wallet, id, key) = key_wallet("Mine");
+    let (other, _, other_key) = key_wallet("Someone else's");
+    let planted = other.gen_singlesig_account(auth(&other_key), None).unwrap();
+    crate::db::add_singlesig_account(id, planted.clone()).unwrap();
+    let own = new_accounts(&wallet, &key, None, 1).remove(0);
+    let planted = planted.lock_args().to_string();
+    let message = vec![7u8; 32];
+
+    wallet
+        .raw_sign(auth(&key), None, own, message.clone())
+        .unwrap();
+    assert!(wallet
+        .ckb_sign(auth(&key), None, planted.clone(), message.clone())
+        .is_err());
+    assert!(wallet.raw_sign(auth(&key), None, planted, message).is_err());
+}
+
 /// A wallet should refuse to sign as one of its multisig accounts.
 ///
 /// A multisig is signed by its signers' own accounts. Its number is only its

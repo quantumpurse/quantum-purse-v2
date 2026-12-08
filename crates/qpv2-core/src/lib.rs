@@ -473,10 +473,8 @@ impl KeyVault {
         utilities::entropy_to_seed_phrase(self.variant, &entropy)
     }
 
-    /// The account this wallet signs as, found by its lock args. A multisig
-    /// account is refused: it's signed by its signers' own accounts, and its
-    /// number is only its place in the wallet's list, not a key.
-    fn signing_account(wallet_id: u32, lock_args: &str) -> Result<SphincsPlusAccount, String> {
+    /// Verify that the account is a single-sig account and return it for signing.
+    fn require_singlesig_account(wallet_id: u32, lock_args: &str) -> Result<SphincsPlusAccount, String> {
         let account = Self::get_account(wallet_id, lock_args)?.ok_or_else(|| {
             tracing::error!("Account not found");
             "Account not found".to_string()
@@ -487,6 +485,23 @@ impl KeyVault {
             );
         }
         Ok(account)
+    }
+
+    /// Verify that the account's public key matches the one derived from the master seed, and return the private key for signing.
+    fn derive_verified_private_key(seed: &MasterSeed, account: &SphincsPlusAccount) -> Result<SecureVec, String> {
+        let (pub_key, pri_key) = seed.derive_spx_keys(account.index())?;
+        // `require_singlesig_account` allows only single-sig accounts, which have one signer by index 0.
+        if pub_key.as_ref() != account.config().signers()[0].pubkey() {
+            let msg = format!(
+                "Account {} in this wallet's account file doesn't come from the wallet's seed, \
+                 so it can't be signed for. The file may have been changed; restore the wallet \
+                 from its seed phrase.",
+                account.lock_args()
+            );
+            tracing::error!("{}", msg);
+            return Err(msg);
+        }
+        Ok(pri_key)
     }
 
     /// Sign and produce a valid signature for the CKB Blockchain Quantum Resistant Lock Script.
@@ -514,11 +529,11 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::signing_account(self.wallet_id, &lock_args)?;
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = seed.derive_spx_keys(account.index())?;
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
         let config = &account.config();
 
         // Signing lives in `qp-keys`; the wallet supplies the key and the lock header.
@@ -549,11 +564,11 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::signing_account(self.wallet_id, &lock_args)?;
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
 
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = seed.derive_spx_keys(account.index())?;
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
 
         // Signing lives in `qp-keys`; the wallet supplies the key.
         qp_keys::sign(self.variant, &pri_key, &message)
