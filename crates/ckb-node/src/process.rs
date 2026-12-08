@@ -74,7 +74,7 @@ impl NodeProcess for LightClientProcess {
 
         ensure_light_client_config_file(config, &data_dir)?;
 
-        let binary = locate_light_client_binary(config)?;
+        let binary = locate_light_client_binary()?;
         let config_path = data_dir.join("config.toml");
         let log_path = data_dir.join("node.log");
 
@@ -126,7 +126,7 @@ impl NodeProcess for FullNodeProcess {
         let data_dir = config.node_data_dir();
         std::fs::create_dir_all(&data_dir)?;
 
-        let binary = locate_full_node_binary(config)?;
+        let binary = locate_full_node_binary()?;
 
         // Bootstrap the chain dir on first spawn for this network.
         // `ckb init` creates `ckb.toml`, `ckb-miner.toml`, `specs/`, etc.
@@ -251,27 +251,19 @@ fn send_terminate_signal(child: &Child) {
 /// Resolves the path to the `ckb-light-client` executable.
 ///
 /// Order of precedence:
-/// 1. `config.binary_path` — explicit user override via Settings.
-/// 2. Bundled sibling to the currently-running executable (macOS
+/// 1. Bundled sibling to the currently-running executable (macOS
 ///    `qpv2.app/Contents/MacOS/ckb-light-client`).
-/// 3. Dev fallback — walk up from the current exe to find
+/// 2. Dev fallback — walk up from the current exe to find
 ///    `vendor/ckb-light-client/target/{release,debug}/ckb-light-client`.
-fn locate_light_client_binary(config: &NodeConfig) -> Result<PathBuf, NodeManagerError> {
+///
+/// Nothing in the saved config can name another program: the wallet starts
+/// only the node it ships with, or a developer's own build of it.
+fn locate_light_client_binary() -> Result<PathBuf, NodeManagerError> {
     let bin_name = if cfg!(windows) {
         "ckb-light-client.exe"
     } else {
         "ckb-light-client"
     };
-
-    if let Some(path) = &config.binary_path {
-        if path.exists() {
-            return Ok(path.clone());
-        }
-        return Err(NodeManagerError::BinaryNotFound {
-            path: path.display().to_string(),
-            reason: "File does not exist.".to_string(),
-        });
-    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
@@ -301,8 +293,7 @@ fn locate_light_client_binary(config: &NodeConfig) -> Result<PathBuf, NodeManage
     Err(NodeManagerError::BinaryNotFound {
         path: "<auto-discovery>".to_string(),
         reason: "ckb-light-client binary not found. Build the submodule \
-                 first: `(cd vendor/ckb-light-client && cargo build --release)`, \
-                 or set the binary path under Settings."
+                 first: `(cd vendor/ckb-light-client && cargo build --release)`."
             .to_string(),
     })
 }
@@ -374,23 +365,12 @@ fn rewrite_light_client_template_paths(template: &str, data_dir: &Path) -> Strin
 /// Resolves the path to the `ckb` executable.
 ///
 /// Order of precedence (mirrors `locate_light_client_binary`):
-/// 1. `config.binary_path` — explicit user override via Settings.
-/// 2. Bundled sibling to the currently-running executable (macOS
+/// 1. Bundled sibling to the currently-running executable (macOS
 ///    `qpv2.app/Contents/MacOS/ckb`).
-/// 3. Dev fallback — walk up from the current exe to find
+/// 2. Dev fallback — walk up from the current exe to find
 ///    `vendor/ckb/target/{release,debug}/ckb`.
-fn locate_full_node_binary(config: &NodeConfig) -> Result<PathBuf, NodeManagerError> {
+fn locate_full_node_binary() -> Result<PathBuf, NodeManagerError> {
     let bin_name = if cfg!(windows) { "ckb.exe" } else { "ckb" };
-
-    if let Some(path) = &config.binary_path {
-        if path.exists() {
-            return Ok(path.clone());
-        }
-        return Err(NodeManagerError::BinaryNotFound {
-            path: path.display().to_string(),
-            reason: "File does not exist.".to_string(),
-        });
-    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
@@ -420,8 +400,7 @@ fn locate_full_node_binary(config: &NodeConfig) -> Result<PathBuf, NodeManagerEr
     Err(NodeManagerError::BinaryNotFound {
         path: "<auto-discovery>".to_string(),
         reason: "ckb binary not found. Build the submodule first: \
-                 `(cd vendor/ckb && cargo build -p ckb-bin --release)`, \
-                 or set the binary path under Settings."
+                 `(cd vendor/ckb && cargo build -p ckb-bin --release)`."
             .to_string(),
     })
 }

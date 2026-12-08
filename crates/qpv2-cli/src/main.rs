@@ -1008,7 +1008,6 @@ fn make_qp_client(network: &str, rpc_url: &Option<String>) -> Result<ckb_node::Q
     let config = ckb_node::NodeConfig {
         node_type: ckb_node::NodeType::PublicRpc,
         network: net,
-        binary_path: None,
         rpc_url: url,
         data_dir: qpv2_core::db::get_data_dir()
             .map_err(|e| e.to_string())?

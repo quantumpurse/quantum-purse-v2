@@ -113,10 +113,6 @@ pub struct NodeConfig {
     /// Which CKB network to connect to. Defaults to `Testnet`.
     pub network: NetworkType,
 
-    /// Path to the node binary on disk, when the user set one. Only read
-    /// when a local node is started, so it is unused with `PublicRpc`.
-    pub binary_path: Option<PathBuf>,
-
     /// Directory where the node stores its chain data.
     /// Each node type gets a subdirectory (`light-client/` or `full-node/`).
     pub data_dir: PathBuf,
@@ -130,7 +126,6 @@ impl Default for NodeConfig {
         Self {
             node_type: NodeType::PublicRpc,
             network: NetworkType::Testnet,
-            binary_path: None,
             data_dir: default_data_dir(),
             rpc_url: PUBLIC_RPC_TESTNET.to_string(),
         }
@@ -244,8 +239,27 @@ fn config_file_path() -> Result<PathBuf, NodeManagerError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NetworkType, GENESIS_HASH_MAINNET, GENESIS_HASH_TESTNET};
+    use super::{NetworkType, NodeConfig, GENESIS_HASH_MAINNET, GENESIS_HASH_TESTNET};
     use ckb_types::H256;
+
+    /// A saved config naming a node program should still load, and the
+    /// program it names should be dropped.
+    ///
+    /// Configs saved by earlier versions carry `binary_path`, the old setting
+    /// that let the file choose which program the wallet starts as its node.
+    /// The wallet now always starts the node bundled with it, so the setting
+    /// must neither stop an old config from loading nor survive into the
+    /// next save.
+    #[test]
+    fn saved_config_naming_a_node_program_should_load_without_it() {
+        let mut saved = serde_json::to_value(NodeConfig::default()).unwrap();
+        saved["binary_path"] = serde_json::json!("/tmp/some-other-program");
+
+        let loaded: NodeConfig = serde_json::from_value(saved).unwrap();
+
+        let resaved = serde_json::to_value(&loaded).unwrap();
+        assert!(resaved.get("binary_path").is_none(), "{resaved}");
+    }
 
     #[test]
     fn genesis_hashes_map_to_their_network() {
