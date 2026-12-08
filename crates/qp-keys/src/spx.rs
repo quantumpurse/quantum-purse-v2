@@ -39,7 +39,7 @@ macro_rules! spx_keygen {
             .map_err(|_| "Invalid pk seed length")?;
 
         let (pub_key, pri_key) =
-            <$kg>::keygen_with_seeds(sk_seed_kd_ref, sk_prf_kd_ref, pk_seed_kd_ref);
+            <$kg>::keygen_from_seed(sk_seed_kd_ref, sk_prf_kd_ref, pk_seed_kd_ref);
 
         let mut pub_bytes = pub_key.into_bytes();
         let mut pri_bytes = pri_key.into_bytes();
@@ -63,7 +63,7 @@ macro_rules! ckb_spx_sign {
             .try_into()
             .map_err(|_| "Invalid private key length".to_string())?;
 
-        let signing_key = $module::PrivateKey::try_from_bytes(&pri_key_ref)
+        let signing_key = $module::PrivateKey::try_from_bytes(*pri_key_ref)
             .map_err(|e| format!("Unable to construct private key: {:?}", e))?;
         let signature = signing_key
             .try_sign($message_vec, &[], true)
@@ -93,7 +93,7 @@ macro_rules! raw_spx_sign {
             .try_into()
             .map_err(|_| "Invalid private key length".to_string())?;
 
-        let signing_key = $module::PrivateKey::try_from_bytes(&pri_key_ref)
+        let signing_key = $module::PrivateKey::try_from_bytes(*pri_key_ref)
             .map_err(|e| format!("Unable to construct private key: {:?}", e))?;
         let signature = signing_key
             .try_sign($message_vec, &[], true)
@@ -127,7 +127,7 @@ macro_rules! raw_spx_verify {
         let pk_array: &[u8; PK_LEN] = $public_key.try_into().unwrap();
         let sig_array: &[u8; SIG_LEN] = $signature.try_into().unwrap();
 
-        let pk = PublicKey::try_from_bytes(pk_array)
+        let pk = PublicKey::try_from_bytes(*pk_array)
             .map_err(|e| format!("Failed to deserialize public key: {:?}", e))?;
 
         let is_valid = pk.verify($message, sig_array, &[]);

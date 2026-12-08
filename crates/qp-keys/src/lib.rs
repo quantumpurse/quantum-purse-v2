@@ -5,12 +5,12 @@
 pub mod constants;
 mod containers;
 mod passphrase;
-mod sphincs;
+mod spx;
 mod types;
 
 pub use containers::{SecureString, SecureVec};
 pub use passphrase::apply_passphrase;
-pub use sphincs::{ckb_sign, derive_spx_keys, sign, verify};
+pub use spx::{ckb_sign, derive_spx_keys, sign, verify};
 pub use types::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
 
 use aes_gcm::{

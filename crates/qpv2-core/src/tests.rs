@@ -1177,7 +1177,7 @@ fn transfer_signature_should_be_accepted_by_the_lock_script() {
     assert_eq!(lock.len(), 5 + PK_LEN + SIG_LEN);
     assert_eq!(lock[..5], [0x80, 0x01, 0x01, 0x01, SHA2_128F_FLAG_SIGNED]);
     assert_eq!(lock[5..5 + PK_LEN], public_key[..]);
-    let public_key = PublicKey::try_from_bytes(&public_key.try_into().unwrap()).unwrap();
+    let public_key = PublicKey::try_from_bytes(public_key.try_into().unwrap()).unwrap();
     let signature: &[u8; SIG_LEN] = lock[5 + PK_LEN..].try_into().unwrap();
     assert!(public_key.verify(&message, signature, &[]));
 }

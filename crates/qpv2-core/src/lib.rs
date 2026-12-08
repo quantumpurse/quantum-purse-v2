@@ -474,7 +474,10 @@ impl KeyVault {
     }
 
     /// Verify that the account is a single-sig account and return it for signing.
-    fn require_singlesig_account(wallet_id: u32, lock_args: &str) -> Result<SphincsPlusAccount, String> {
+    fn require_singlesig_account(
+        wallet_id: u32,
+        lock_args: &str,
+    ) -> Result<SphincsPlusAccount, String> {
         let account = Self::get_account(wallet_id, lock_args)?.ok_or_else(|| {
             tracing::error!("Account not found");
             "Account not found".to_string()
@@ -488,7 +491,10 @@ impl KeyVault {
     }
 
     /// Verify that the account's public key matches the one derived from the master seed, and return the private key for signing.
-    fn derive_verified_private_key(seed: &MasterSeed, account: &SphincsPlusAccount) -> Result<SecureVec, String> {
+    fn derive_verified_private_key(
+        seed: &MasterSeed,
+        account: &SphincsPlusAccount,
+    ) -> Result<SecureVec, String> {
         let (pub_key, pri_key) = seed.derive_spx_keys(account.index())?;
         // `require_singlesig_account` allows only single-sig accounts, which have one signer by index 0.
         if pub_key.as_ref() != account.config().signers()[0].pubkey() {

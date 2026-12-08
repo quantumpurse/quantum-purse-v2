@@ -356,7 +356,7 @@ mod tests {
     fn signers() -> Vec<(Signer, slh_dsa_sha2_128f::PrivateKey)> {
         (0u8..3)
             .map(|i| {
-                let (public_key, private_key) = slh_dsa_sha2_128f::KG::keygen_with_seeds(
+                let (public_key, private_key) = slh_dsa_sha2_128f::KG::keygen_from_seed(
                     &[i + 1; 16],
                     &[i + 11; 16],
                     &[i + 21; 16],
