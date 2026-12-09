@@ -5,6 +5,7 @@ on:
     tags:
       - 'v*.*.*'
 
+# Actions are pinned to full commits, not tags, so their code can't change under us.
 env:
   CARGO_TERM_COLOR: always
 
@@ -22,7 +23,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: actions/create-release@v1
+        uses: actions/create-release@0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e # https://github.com/actions/create-release/commit/0cb9c9b65d5d1901c1f53e5e66eaf4afd303e70e
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -66,13 +67,14 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
       with:
         submodules: true
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # https://github.com/dtolnay/rust-toolchain/commit/df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
+        toolchain: stable
         targets: ${{ matrix.target }}
 
     - name: Install system dependencies (Linux)
@@ -80,14 +82,14 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libtss2-dev libudev-dev
 
     - name: Build release binary
-      run: cargo build --package qpv2-cli --release --target ${{ matrix.target }} --verbose
+      run: cargo build --package qpv2-cli --release --locked --target ${{ matrix.target }} --verbose
 
     - name: Strip binary (Linux and macOS)
       if: matrix.os != 'windows-latest'
       run: strip target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
 
     - name: Upload Release Asset
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # https://github.com/actions/upload-release-asset/commit/e8f9f06c4b078e705bd2ea027f0926603fc9b4d5
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
@@ -102,20 +104,21 @@ jobs:
     runs-on: macos-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
       with:
         submodules: true
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # https://github.com/dtolnay/rust-toolchain/commit/df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
+        toolchain: stable
         targets: aarch64-apple-darwin,x86_64-apple-darwin
 
     - name: Build for Apple Silicon
-      run: cargo build --release --target aarch64-apple-darwin
+      run: cargo build --release --locked --target aarch64-apple-darwin
 
     - name: Build for Intel
-      run: cargo build --release --target x86_64-apple-darwin
+      run: cargo build --release --locked --target x86_64-apple-darwin
 
     - name: Create universal binary
       run: |
@@ -126,7 +129,7 @@ jobs:
         strip qpv2-cli-universal
 
     - name: Upload Universal Binary
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # https://github.com/actions/upload-release-asset/commit/e8f9f06c4b078e705bd2ea027f0926603fc9b4d5
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
@@ -143,13 +146,15 @@ jobs:
     runs-on: macos-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
       with:
         # Top-level submodules only. Nothing here compiles against any nested one.
         submodules: true
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # https://github.com/dtolnay/rust-toolchain/commit/df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      with:
+        toolchain: stable
 
     - name: Install build dependencies
       run: brew install automake gettext
@@ -186,7 +191,7 @@ jobs:
         # Expiry, profile type, App ID, entitlements and certificate match.
         # None of these are caught by codesign or notarization.
         crates/qpv2-gui/scripts/validate-profile.sh "$PROFILE_PATH"
-        crates/qpv2-gui/scripts/bundle-macos.sh --release --profile "$PROFILE_PATH"
+        crates/qpv2-gui/scripts/bundle-macos.sh --release --locked --profile "$PROFILE_PATH"
 
     - name: Sign app
       run: |
@@ -227,7 +232,7 @@ jobs:
         tar -czf qpv2-gui-macos-arm64.tar.gz qpv2.app
 
     - name: Upload
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # https://github.com/actions/upload-release-asset/commit/e8f9f06c4b078e705bd2ea027f0926603fc9b4d5
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
@@ -242,13 +247,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
       with:
         # Top-level submodules only. Nothing here compiles against any nested one.
         submodules: true
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # https://github.com/dtolnay/rust-toolchain/commit/df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      with:
+        toolchain: stable
 
     - name: Install build dependencies
       run: sudo apt-get update && sudo apt-get install -y gettext libgtk2.0-dev libdbus-1-dev libtss2-dev libudev-dev
@@ -257,17 +264,17 @@ jobs:
       run: vendor/build-pinentry.sh
 
     - name: Build GUI
-      run: cargo build -p qpv2-gui --release
+      run: cargo build -p qpv2-gui --release --locked
 
     # The two vendored projects are built from inside their own folders, so
     # rustup uses the Rust version each one's rust-toolchain file pins.
     - name: Build ckb-light-client
       working-directory: vendor/ckb-light-client
-      run: cargo build -p ckb-light-client --release
+      run: cargo build -p ckb-light-client --release --locked
 
     - name: Build ckb
       working-directory: vendor/ckb
-      run: cargo build -p ckb --release
+      run: cargo build -p ckb --release --locked
 
     - name: Package
       run: |
@@ -280,7 +287,7 @@ jobs:
         tar -czf qpv2-gui-linux-x86_64.tar.gz qpv2-gui-linux-x86_64/
 
     - name: Upload
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # https://github.com/actions/upload-release-asset/commit/e8f9f06c4b078e705bd2ea027f0926603fc9b4d5
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
@@ -295,7 +302,7 @@ jobs:
     runs-on: windows-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
       with:
         # Top-level submodules only. Nothing here compiles against any nested
         # one, and recursing pulls trezor-firmware's embedded firmware toolchain,
@@ -303,10 +310,12 @@ jobs:
         submodules: true
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # https://github.com/dtolnay/rust-toolchain/commit/df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      with:
+        toolchain: stable
 
     - name: Setup MSYS2
-      uses: msys2/setup-msys2@v2
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # https://github.com/msys2/setup-msys2/commit/3c51bf698df1e37b2261f53cb67797b97761185c
       with:
         msystem: MINGW64
         update: true
@@ -318,17 +327,17 @@ jobs:
       run: vendor/build-pinentry.sh
 
     - name: Build GUI
-      run: cargo build -p qpv2-gui --release
+      run: cargo build -p qpv2-gui --release --locked
 
     # The two vendored projects are built from inside their own folders, so
     # rustup uses the Rust version each one's rust-toolchain file pins.
     - name: Build ckb-light-client
       working-directory: vendor/ckb-light-client
-      run: cargo build -p ckb-light-client --release
+      run: cargo build -p ckb-light-client --release --locked
 
     - name: Build ckb
       working-directory: vendor/ckb
-      run: cargo build -p ckb --release
+      run: cargo build -p ckb --release --locked
 
     - name: Package
       shell: pwsh
@@ -341,7 +350,7 @@ jobs:
         Compress-Archive -Path qpv2-gui-windows-x86_64 -DestinationPath qpv2-gui-windows-x86_64.zip
 
     - name: Upload
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # https://github.com/actions/upload-release-asset/commit/e8f9f06c4b078e705bd2ea027f0926603fc9b4d5
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:

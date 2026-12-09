@@ -5,7 +5,7 @@
 # Info.plist. Run sign.sh afterwards for code signing.
 #
 # Usage:
-#   ./crates/qpv2-gui/scripts/bundle-macos.sh [--release] [--profile <path>]
+#   ./crates/qpv2-gui/scripts/bundle-macos.sh [--release] [--locked] [--profile <path>]
 
 set -euo pipefail
 
@@ -23,6 +23,7 @@ RESET=$'\033[0m'
 # Parse arguments.
 BUILD_TYPE="debug"
 CARGO_FLAGS=""
+LOCKED_FLAG=""
 PROFILE_PATH=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -31,17 +32,22 @@ while [[ $# -gt 0 ]]; do
 			CARGO_FLAGS="--release"
 			shift
 			;;
+		--locked)
+			LOCKED_FLAG="--locked"
+			shift
+			;;
 		--profile)
 			PROFILE_PATH="$2"
 			shift 2
 			;;
 		*)
 			echo "Unknown argument: $1"
-			echo "Usage: $0 [--release] [--profile <path>]"
+			echo "Usage: $0 [--release] [--locked] [--profile <path>]"
 			exit 1
 			;;
 	esac
 done
+CARGO_FLAGS="$CARGO_FLAGS $LOCKED_FLAG"
 
 TARGET_DIR="$PROJECT_ROOT/target/$BUILD_TYPE"
 APP_BUNDLE="$TARGET_DIR/$APP_NAME.app"
