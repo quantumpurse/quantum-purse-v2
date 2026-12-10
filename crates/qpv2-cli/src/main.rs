@@ -537,16 +537,6 @@ enum UtilCommands {
         #[arg(long)]
         signature: String,
     },
-    /// Sign a CKB transaction message: a signature in the form the CKB lock script expects
-    CkbSign {
-        #[command(flatten)]
-        wallet: WalletArg,
-        #[command(flatten)]
-        account: AccountArg,
-        /// Message to sign (hex-encoded)
-        #[arg(long)]
-        message: String,
-    },
     /// Get the CKB transaction message hash of a mock transaction
     TxMessage {
         /// Path to the serialized mock transaction file
@@ -2365,22 +2355,6 @@ fn run_command(cli: Cli) -> Result<(), String> {
                     return Err("The signature is invalid.".to_string());
                 }
                 eprintln!("✓ Signature is valid");
-            }
-
-            UtilCommands::CkbSign {
-                wallet,
-                account: AccountArg { lock_args },
-                message,
-            } => {
-                let (wallet_id, _) = find_wallet(&wallet.name)?;
-                let variant = KeyVault::get_spx_variant(wallet_id)?;
-                let vault = KeyVault::new(variant, wallet_id);
-
-                let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-                let auth = resolve_auth_key(wallet_id, "sign the CKB message")?;
-
-                let signature = vault.ckb_sign(auth, None, lock_args, message_bytes)?;
-                print_result("Signature", hex::encode(signature));
             }
 
             UtilCommands::TxMessage { file } => {
