@@ -1091,7 +1091,11 @@ fn multisig_sign_should_add_this_wallets_signatures_and_change_nothing_else() {
     write_multisig_tx(&tx, &file);
     let approved = without_signatures(&file);
 
-    qp(&["multisig", "sign", file.path(), "--wallet", "s2"], &[]).unwrap();
+    qp(
+        &["multisig", "sign", file.path(), "--wallet", "s2"],
+        &["yes"],
+    )
+    .unwrap();
 
     let signed = read_multisig_tx(&file);
     assert_eq!(signed.signatures().len(), 2);
@@ -1118,10 +1122,40 @@ fn multisig_sign_should_refuse_a_file_for_the_other_network() {
     write_multisig_tx(&unsigned_multisig_tx(&config, true), &file);
     let received = fs::read(file.path()).unwrap();
 
-    let signed = qp(&["multisig", "sign", file.path(), "--wallet", "s2"], &[]);
+    let signed = qp(
+        &["multisig", "sign", file.path(), "--wallet", "s2"],
+        &["yes"],
+    );
 
     assert!(signed.is_err(), "a mainnet file was signed on testnet");
     assert_eq!(fs::read(file.path()).unwrap(), received);
+}
+
+/// `multisig sign` should sign nothing when the answer to its question is
+/// not "yes".
+///
+/// The question comes after the summary and before the unlock, so the signer
+/// can read what the transaction does and stop. A wallet that signed after
+/// any other answer would approve a transaction the signer turned down. "no",
+/// an empty line and no answer at all must each leave the file as it was.
+#[test]
+fn multisig_sign_should_sign_nothing_when_the_answer_is_not_yes() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let config = multisig_of(&[s1, s2], 0, 2);
+    let file = TestFile::new("multisig-sign-not-yes");
+    write_multisig_tx(&unsigned_multisig_tx(&config, false), &file);
+    let received = fs::read(file.path()).unwrap();
+    let not_yes: [&[&str]; 3] = [&["no"], &[""], &[]];
+
+    for typed in not_yes {
+        let signed = qp(&["multisig", "sign", file.path(), "--wallet", "s2"], typed);
+
+        assert!(signed.is_err(), "signed after the answer {typed:?}");
+        assert_eq!(fs::read(file.path()).unwrap(), received);
+    }
 }
 
 /// `tx` with the signature of the wallet numbered `id` added, as the signer
@@ -1249,7 +1283,11 @@ fn signing_in_turn_or_in_parallel_should_submit_the_same_transaction() {
     let in_turn = TestFile::new("multisig-in-turn");
     write_multisig_tx(&unsigned, &in_turn);
     for name in wallets {
-        qp(&["multisig", "sign", in_turn.path(), "--wallet", name], &[]).unwrap();
+        qp(
+            &["multisig", "sign", in_turn.path(), "--wallet", name],
+            &["yes"],
+        )
+        .unwrap();
     }
 
     // In parallel: a copy each, then merged into the first.
@@ -1260,7 +1298,11 @@ fn signing_in_turn_or_in_parallel_should_submit_the_same_transaction() {
     ];
     for (file, name) in copies.iter().zip(wallets) {
         write_multisig_tx(&unsigned, file);
-        qp(&["multisig", "sign", file.path(), "--wallet", name], &[]).unwrap();
+        qp(
+            &["multisig", "sign", file.path(), "--wallet", name],
+            &["yes"],
+        )
+        .unwrap();
     }
     let merge = [
         "multisig",

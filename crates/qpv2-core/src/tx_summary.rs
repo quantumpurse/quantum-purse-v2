@@ -1,7 +1,7 @@
 //! What a transaction does, in plain words: decoded from the transaction
-//! itself, never from what its maker says about it. The multisig panel and
-//! the CLI show it before anyone signs a multisig transaction, and the app
-//! shows it for every single-sig transaction before it can be sent.
+//! itself, never from what its maker says about it. The app and the CLI
+//! show it for every transaction they build or open, single-sig or
+//! multisig, before the user approves it.
 
 use crate::utilities::address_of;
 use ckb_mock_tx_types::MockInput;
@@ -11,10 +11,8 @@ use ckb_types::{
     prelude::*,
 };
 
-/// What a signing request's transaction does, decoded from the transaction
-/// itself, for the co-signer to read before signing. The app also shows it
-/// for every transaction it signs, before the user sends it (see
-/// [`summarize_transaction`]).
+/// What a transaction does, decoded from the transaction itself, for the
+/// user to read before approving it. Built by [`summarize_transaction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxSummary {
     /// The account the coins leave, as a full address.

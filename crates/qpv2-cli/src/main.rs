@@ -867,7 +867,7 @@ fn import_with_fido2(
 
 /// Asks `question` and reads one line: true only for "yes", in any case.
 /// Anything else, including an empty line or the end of input, is a no.
-fn answered_yes(question: &str) -> Result<bool, String> {
+fn yes_no(question: &str) -> Result<bool, String> {
     eprint!("{} (yes/no): ", question);
     let mut answer = String::new();
     stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
@@ -1225,6 +1225,75 @@ fn write_signing_request(
     Ok(())
 }
 
+/// The single-sig half of a sending command: shows what the transaction
+/// does, asks whether to go on, and only after a "yes" signs it with the
+/// wallet's key or on its Trezor. The summary is decoded from the
+/// transaction itself. `purpose` ends the unlock prompt, such as "sign and
+/// send the transfer".
+fn confirm_and_sign(
+    wallet_id: u32,
+    account: &qpv2_core::types::SphincsPlusAccount,
+    qp_client: &ckb_node::QpClient,
+    unsigned_tx: ckb_types::core::TransactionView,
+    needs_headers: bool,
+    purpose: &str,
+) -> Result<ckb_types::core::TransactionView, String> {
+    eprintln!("Fetching input cells...");
+    let input_cells = ckb_node::tx_builder::fetch_input_cells(qp_client, &unsigned_tx)
+        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+
+    // Only completing a DAO withdrawal needs headers.
+    let headers = if needs_headers {
+        eprintln!("Fetching header dependencies...");
+        ckb_node::tx_builder::fetch_header_deps(qp_client, &unsigned_tx)
+            .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
+    } else {
+        Vec::new()
+    };
+
+    let is_mainnet = qp_client.is_mainnet();
+    let summary = qpv2_core::types::summarize_transaction(
+        &unsigned_tx,
+        &input_cells,
+        &headers,
+        &account.config().lock_script(is_mainnet),
+        is_mainnet,
+    )
+    .map_err(|e| {
+        format!(
+            "What the transaction does can't be shown, so it was not signed: {}",
+            e
+        )
+    })?;
+    print_tx_summary(is_mainnet, &summary.lines_for("this account"));
+    // Asked before the unlock, which may be a fingerprint prompt that opens
+    // at once: a finger already on the sensor would approve the transaction
+    // before a line of it was read.
+    if !yes_no("Sign and send this transaction?")? {
+        return Err("Cancelled. Nothing was signed or sent.".to_string());
+    }
+
+    if KeyVault::is_hardware_wallet(wallet_id) {
+        return sign_with_trezor(account, qp_client, unsigned_tx);
+    }
+
+    eprintln!("Computing signing message...");
+    let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
+        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
+
+    let auth = resolve_auth_key(wallet_id, purpose)?;
+    let variant = KeyVault::get_spx_variant(wallet_id)?;
+    let vault = KeyVault::new(variant, wallet_id);
+    let signature_bytes = vault.ckb_sign(
+        auth,
+        None,
+        account.lock_args().to_string(),
+        message.as_bytes().to_vec(),
+    )?;
+    ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
+        .map_err(|e| format!("Failed to fill witness: {}", e))
+}
+
 /// Writes `tx` to `path` whole or not at all. It goes to a new file beside
 /// `path` first, renamed over it once complete: the file holds signatures
 /// other people gave, so a crash or a full disk midway must not leave it
@@ -1385,17 +1454,28 @@ fn print_signing_status(tx: &qpv2_core::types::PartiallySignedTx, path: &str) {
     eprintln!("Still needed: {}.", missing.join(", and "));
 }
 
+/// Prints the network a transaction is for and what it does, one line for
+/// each thing, as decoded from the transaction itself. The sending commands
+/// and `multisig show` and `multisig sign` all print through this, so the
+/// user reads the same words whichever of them signs.
+fn print_tx_summary(is_mainnet: bool, lines: &[qpv2_core::types::SummaryLine]) {
+    eprintln!("Network: {}", network_name(is_mainnet));
+    for line in lines {
+        eprintln!("{}: {}", line.label, line.value);
+    }
+}
+
 /// Prints what `tx` does, as decoded from the transaction itself, and its
 /// signing rules.
 fn print_multisig_summary(tx: &qpv2_core::types::PartiallySignedTx) {
     let request = tx.request();
     let config = request.multisig_config();
-    eprintln!("Network: {}", network_name(request.is_mainnet()));
     // Built from the transaction itself rather than taken from the
     // requester's description.
-    for line in request.summary().lines_for("this multisig") {
-        eprintln!("{}: {}", line.label, line.value);
-    }
+    print_tx_summary(
+        request.is_mainnet(),
+        &request.summary().lines_for("this multisig"),
+    );
     eprintln!(
         "Threshold: {}-of-{}",
         config.threshold(),
@@ -1448,30 +1528,14 @@ fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
         return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
     }
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        eprintln!("Fetching input cells...");
-        let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-        eprintln!("Computing signing message...");
-        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
-            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-        let auth = resolve_auth_key(wallet_id, "deposit into Nervos DAO")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(
-            auth,
-            None,
-            lock_args.to_string(),
-            message.as_bytes().to_vec(),
-        )?;
-
-        ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        "deposit into Nervos DAO",
+    )?;
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
@@ -1513,30 +1577,14 @@ fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), St
         return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
     }
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        eprintln!("Fetching input cells...");
-        let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-        eprintln!("Computing signing message...");
-        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
-            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-        let auth = resolve_auth_key(wallet_id, "request a DAO withdrawal")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(
-            auth,
-            None,
-            lock_args.to_string(),
-            message.as_bytes().to_vec(),
-        )?;
-
-        ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        "request a DAO withdrawal",
+    )?;
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
@@ -1578,30 +1626,15 @@ fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), S
         return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, true, path);
     }
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        eprintln!("Fetching input cells...");
-        let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-        eprintln!("Computing signing message...");
-        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
-            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-        let auth = resolve_auth_key(wallet_id, "complete the DAO withdrawal")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(
-            auth,
-            None,
-            lock_args.to_string(),
-            message.as_bytes().to_vec(),
-        )?;
-
-        ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
+    // The interest a withdrawal pays out comes from its two headers.
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        true,
+        "complete the DAO withdrawal",
+    )?;
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
@@ -1663,29 +1696,14 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
         return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
     }
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        eprintln!("Fetching input cells...");
-        let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-        eprintln!("Computing signing message...");
-        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
-            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-        let auth = resolve_auth_key(wallet_id, "sign and send the transfer")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(
-            auth,
-            None,
-            lock_args.to_string(),
-            message.as_bytes().to_vec(),
-        )?;
-        ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        "sign and send the transfer",
+    )?;
 
     eprintln!("Submitting transaction...");
     let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
@@ -1794,6 +1812,11 @@ fn handle_msig_sign(wallet_id: u32, path: &str, network: &str) -> Result<(), Str
     // Before the unlock, so a signer isn't asked to sign for a file that
     // then can't be saved.
     ensure_savable(path)?;
+    // Asked before the unlock too, for the reason given in
+    // `confirm_and_sign`.
+    if !yes_no("Sign this transaction?")? {
+        return Err("Cancelled. Nothing was signed.".to_string());
+    }
     let variant = KeyVault::get_spx_variant(wallet_id)?;
     let vault = KeyVault::new(variant, wallet_id);
     tx.sign(&vault, None, |purpose| resolve_auth_key(wallet_id, purpose))?;
@@ -2086,11 +2109,11 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 // Two questions, as the GUI's hold and dialog: deleting is
                 // final, and afterwards only the seed phrase can bring the
                 // funds back. The second is asked only after a yes.
-                let confirmed = answered_yes(&format!(
+                let confirmed = yes_no(&format!(
                     "Are you sure you want to remove wallet '{}' and all its data?",
                     name
                 ))? && {
-                    answered_yes(&yellow(
+                    yes_no(&yellow(
                         "After the removal, its funds can only be recovered from its seed phrase. Do you have its seed phrase backed up?",
                         io::stderr().is_terminal(),
                     ))?
@@ -2101,7 +2124,10 @@ fn run_command(cli: Cli) -> Result<(), String> {
                     KeyVault::remove_wallet(wallet_id)?;
                     eprintln!("✓ Wallet '{}' removed", name);
                 } else {
-                    eprintln!("Operation cancelled");
+                    // A failure, as for a cancelled transaction: whatever
+                    // runs after this command must not take the wallet for
+                    // removed.
+                    return Err("Cancelled. Nothing was removed.".to_string());
                 }
             }
 
