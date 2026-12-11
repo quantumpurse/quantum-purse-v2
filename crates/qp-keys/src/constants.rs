@@ -66,3 +66,9 @@ pub const PASSPHRASE_SCRYPT: ScryptParam = ScryptParam {
 /// this use of scrypt can never produce the same bytes as another one.
 /// Changing it moves every passphrase wallet to different addresses.
 pub const PASSPHRASE_SALT_PREFIX: &[u8] = b"quantum-purse-v2/passphrase/v1";
+
+/// The label every message signature carries, as its SPHINCS+ context: the
+/// scheme mixes it into what is signed (see `sign_message`). A transaction is
+/// signed with no context, so a message signature can never authorise one.
+/// Changing it makes every message signature made before fail its check.
+pub const SIGNED_MESSAGE_CONTEXT: &[u8] = b"quantum-purse-v2/signed-message/v1";
