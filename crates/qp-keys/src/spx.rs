@@ -56,36 +56,6 @@ macro_rules! spx_keygen {
     }};
 }
 
-macro_rules! ckb_spx_sign {
-    ($module:ident, $pri_key:expr, $message_vec:expr, $variant:expr, $header:expr) => {{
-        let pri_key_ref: &[u8; $module::SK_LEN] = $pri_key
-            .as_ref()
-            .try_into()
-            .map_err(|_| "Invalid private key length".to_string())?;
-
-        let signing_key = $module::PrivateKey::try_from_bytes(*pri_key_ref)
-            .map_err(|e| format!("Unable to construct private key: {:?}", e))?;
-        let signature = signing_key
-            .try_sign($message_vec, &[], true)
-            .map_err(|e| format!("Signing error: {:?}", e))?;
-
-        let param_id_and_sign_flag: u8 = ($variant << 1) | 1;
-
-        // The sphincs+ public key is the second half of the private key
-        // [sk_seed][sk_prf] [pk_seed][pk_root]
-        let pub_key_slice: &[u8] = &pri_key_ref[$module::PK_LEN..$module::SK_LEN];
-        let ckb_qr_full_signature = [
-            &$header[..],
-            &[param_id_and_sign_flag],
-            &pub_key_slice[..],
-            signature.as_slice(),
-        ]
-        .concat();
-
-        Ok(ckb_qr_full_signature)
-    }};
-}
-
 macro_rules! raw_spx_sign {
     ($module:ident, $pri_key:expr, $message_vec:expr, $variant:expr, $context:expr) => {{
         let pri_key_ref: &[u8; $module::SK_LEN] = $pri_key
@@ -269,44 +239,15 @@ pub fn ckb_sign(
     message: &[u8],
     header: [u8; 4],
 ) -> Result<Vec<u8>, String> {
-    match variant {
-        SpxVariant::Sha2128S => {
-            ckb_spx_sign!(slh_dsa_sha2_128s, private_key, message, variant, header)
-        }
-        SpxVariant::Sha2128F => {
-            ckb_spx_sign!(slh_dsa_sha2_128f, private_key, message, variant, header)
-        }
-        SpxVariant::Shake128S => {
-            ckb_spx_sign!(slh_dsa_shake_128s, private_key, message, variant, header)
-        }
-        SpxVariant::Shake128F => {
-            ckb_spx_sign!(slh_dsa_shake_128f, private_key, message, variant, header)
-        }
-        SpxVariant::Sha2192S => {
-            ckb_spx_sign!(slh_dsa_sha2_192s, private_key, message, variant, header)
-        }
-        SpxVariant::Sha2192F => {
-            ckb_spx_sign!(slh_dsa_sha2_192f, private_key, message, variant, header)
-        }
-        SpxVariant::Shake192S => {
-            ckb_spx_sign!(slh_dsa_shake_192s, private_key, message, variant, header)
-        }
-        SpxVariant::Shake192F => {
-            ckb_spx_sign!(slh_dsa_shake_192f, private_key, message, variant, header)
-        }
-        SpxVariant::Sha2256S => {
-            ckb_spx_sign!(slh_dsa_sha2_256s, private_key, message, variant, header)
-        }
-        SpxVariant::Sha2256F => {
-            ckb_spx_sign!(slh_dsa_sha2_256f, private_key, message, variant, header)
-        }
-        SpxVariant::Shake256S => {
-            ckb_spx_sign!(slh_dsa_shake_256s, private_key, message, variant, header)
-        }
-        SpxVariant::Shake256F => {
-            ckb_spx_sign!(slh_dsa_shake_256f, private_key, message, variant, header)
-        }
-    }
+    let (signature, public_key) = sign(variant, private_key, message)?;
+    let param_id_and_sign_flag: u8 = (variant << 1) | 1;
+    Ok([
+        &header[..],
+        &[param_id_and_sign_flag],
+        &public_key[..],
+        &signature[..],
+    ]
+    .concat())
 }
 
 /// Raw SPHINCS+ sign: the bare signature of `message` and the public key, as
