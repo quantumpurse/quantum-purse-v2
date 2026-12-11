@@ -594,6 +594,52 @@ impl KeyVault {
         qp_keys::verify(variant, public_key, message, signature)
     }
 
+    /// Signs any message with an account's key, for use outside CKB: the
+    /// signature and the public key. Unlike [`Self::raw_sign`], the signature
+    /// carries the label `qp_keys::constants::SIGNED_MESSAGE_CONTEXT`, which a
+    /// transaction's signature never does. The lock script therefore refuses
+    /// it, so nobody can have a transaction signed by passing its hash off as
+    /// a message. Check it with [`Self::verify_message`].
+    ///
+    /// `lock_args` names the single-sig account that signs.
+    pub fn sign_message(
+        &self,
+        auth: AuthKey,
+        passphrase: Option<&str>,
+        lock_args: String,
+        message: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        Self::validate_auth(&auth)?;
+
+        tracing::info!(
+            "Message signing (wallet_id={}, lock_args={}..)",
+            self.wallet_id,
+            &lock_args[..8.min(lock_args.len())]
+        );
+
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
+
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
+
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
+
+        qp_keys::sign_message(self.variant, &pri_key, &message)
+    }
+
+    /// Checks a signature made by [`Self::sign_message`], as
+    /// `qp_keys::verify_message`: `true` if `signature` is valid for
+    /// `message` and `public_key`, `false` if not, or an error when the key
+    /// or signature has the wrong length for `variant`. A raw signature, such
+    /// as a transaction's, is not valid here.
+    pub fn verify_message(
+        variant: SpxVariant,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, String> {
+        qp_keys::verify_message(variant, public_key, message, signature)
+    }
+
     /// Supporting wallet recovery - quickly derives a list of lock script arguments (processed public keys).
     ///
     /// **Parameters**:

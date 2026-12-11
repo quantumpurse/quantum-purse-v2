@@ -113,12 +113,27 @@ fn public_key_of(id: u32) -> Vec<u8> {
     accounts[0].config().signers()[0].pubkey().to_vec()
 }
 
-/// A signature of `message` by the first account of the wallet with number
-/// `id`, and that account's public key.
+/// A raw signature of `message` by the first account of the wallet with
+/// number `id`, as a multisig transaction takes it from a signer, and that
+/// account's public key.
 fn signature_by(id: u32, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let account = KeyVault::get_all_accounts(id).unwrap().remove(0);
     KeyVault::new(SpxVariant::Sha2128F, id)
         .raw_sign(
+            key_of(id),
+            None,
+            account.lock_args().to_string(),
+            message.to_vec(),
+        )
+        .unwrap()
+}
+
+/// A message signature of `message` by the first account of the wallet with
+/// number `id`, as `util sign` makes it, and that account's public key.
+fn message_signature_by(id: u32, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let account = KeyVault::get_all_accounts(id).unwrap().remove(0);
+    KeyVault::new(SpxVariant::Sha2128F, id)
+        .sign_message(
             key_of(id),
             None,
             account.lock_args().to_string(),
@@ -843,7 +858,7 @@ fn util_verify_should_fail_when_the_message_the_key_or_the_signature_was_changed
     let mine = keychain_wallet("mine");
     let other = keychain_wallet("other");
     let message = vec![7u8; 32];
-    let (signature, public_key) = signature_by(mine, &message);
+    let (signature, public_key) = message_signature_by(mine, &message);
     let verify = |public_key: &[u8], message: &[u8], signature: &[u8]| {
         let verify = [
             "util",
@@ -935,6 +950,53 @@ fn what_util_sign_prints_should_verify_with_util_verify() {
         values[0],
     ];
     assert!(qp(&verify, &[]).is_ok());
+}
+
+/// What `util sign` prints should not pass as a transaction's signature.
+///
+/// A transaction is approved by a signature over its 32-byte hash. Someone
+/// can hand a user that hash and call it a message to sign, to log in or to
+/// prove an address is theirs. If the result passed the check the chain
+/// makes, it would move the user's coins. Here the message is 32 bytes, as a
+/// transaction's hash is, and the check is the plain one a transaction's
+/// signature gets. The same signature does pass as a message, so a pass here
+/// cannot come from output that was misread.
+#[test]
+fn what_util_sign_prints_should_not_pass_as_a_transactions_signature() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let mine = keychain_wallet("mine");
+    let account = KeyVault::get_all_lock_args(mine).unwrap().remove(0);
+    let message = [7u8; 32];
+    printed::take();
+
+    let sign = [
+        "util",
+        "sign",
+        "--account",
+        &account,
+        "--message",
+        &hex::encode(message),
+    ];
+    qp(&sign, &[]).unwrap();
+
+    let (out, _) = printed::take();
+    let values: Vec<Vec<u8>> = out
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .map(|value| hex::decode(value).unwrap())
+        .collect();
+    assert_eq!(values.len(), 2, "util sign printed:\n{out}");
+    let (signature, public_key) = (&values[0], &values[1]);
+    let variant = SpxVariant::Sha2128F;
+    assert_eq!(
+        KeyVault::verify_message(variant, public_key, &message, signature),
+        Ok(true)
+    );
+    assert_eq!(
+        KeyVault::raw_verify(variant, public_key, &message, signature),
+        Ok(false)
+    );
 }
 
 /// `wallet list` should report a wallet whose data cannot be read, not hide

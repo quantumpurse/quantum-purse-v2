@@ -399,7 +399,7 @@ enum Commands {
         #[command(subcommand)]
         command: MsigCommands,
     },
-    /// Developer tools: raw signing and verifying, and CKB transaction messages
+    /// Developer tools: message signing and verifying, and CKB transaction messages
     Util {
         #[command(subcommand)]
         command: UtilCommands,
@@ -511,7 +511,12 @@ enum AccountCommands {
 
 #[derive(Subcommand)]
 enum UtilCommands {
-    /// Sign any message with an account's key: a raw SPHINCS+ signature, for use outside CKB
+    /// Sign any message with an account's key, for use outside CKB
+    ///
+    /// The signature is a SPHINCS+ one made with the context
+    /// `quantum-purse-v2/signed-message/v1`. A transaction's signature has no
+    /// context, so this one can never authorise a transaction. Check it with
+    /// `util verify`, or elsewhere by verifying with the same context.
     ///
     /// Prints the signature, then the public key, one per line.
     Sign {
@@ -523,7 +528,7 @@ enum UtilCommands {
         #[arg(long)]
         message: String,
     },
-    /// Verify raw SPHINCS+ signature
+    /// Verify a signature made by `util sign`
     Verify {
         #[command(flatten)]
         variant: VariantArg,
@@ -2328,7 +2333,8 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
                 let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
-                let (signature, pub_key) = vault.raw_sign(auth, None, lock_args, message_bytes)?;
+                let (signature, pub_key) =
+                    vault.sign_message(auth, None, lock_args, message_bytes)?;
                 print_result("Signature", hex::encode(signature));
                 print_result("Public Key", hex::encode(pub_key));
             }
@@ -2343,7 +2349,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
                 let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
 
-                let is_valid = KeyVault::raw_verify(
+                let is_valid = KeyVault::verify_message(
                     variant,
                     &public_key_bytes,
                     &message_bytes,
