@@ -105,20 +105,44 @@ mod tests {
         }
     }
 
+    /// A passphrase should give the pinned seed for each seed size.
+    ///
     /// Pins the recipe: a change to the salt prefix, the scrypt cost, or what
     /// goes in as password and salt moves every passphrase wallet's addresses.
-    /// The 96-byte seed is the longest one, past the 64 bytes scrypt's own
-    /// parameter check allows.
+    /// Each case is a seed and what the passphrase turns it into, one for each
+    /// seed size: 48, 72 and 96 bytes of 0, 1, 2… The 96-byte seed is the
+    /// longest one, past the 64 bytes scrypt's own parameter check allows.
     #[test]
     fn test_passphrase_recipe_is_pinned() {
-        let mut seed: Vec<u8> = (0..96).collect();
-        apply_passphrase(&mut seed, Some("correct horse battery staple")).unwrap();
-        assert_eq!(
-            hex::encode(&seed),
-            "7283cb0dcbfb83e7026a463fb000422ebcd68fab21b35a01471af0a4006a707f\
-             5d652708dd5592b4331aedfe0291428bb838b12ad31cb633b4a1cdd821e42b76\
-             2e29e22db3a257b23688f3ce247d5f5f4c40b8c92b5de4de994877a9828ab314"
-        );
+        let pinned = [
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                 202122232425262728292a2b2c2d2e2f",
+                "6782e28c323799a2fd3fcb9cad768f423174ce5571fd6f7e9593b4cec7fbe051\
+                 2a501f5f93bcc736cda51303cf9c464b",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+                 4041424344454647",
+                "e20c3719770319b3740c0a8b42b5666fbe1ad7ebe3143a0f16a3298b3da38abb\
+                 9beedbdfefd643a8709a103b1468fe858999ccf299e0e3c5f33c9b32e5e59093\
+                 03583b87f60b1bc3",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+                 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+                "7283cb0dcbfb83e7026a463fb000422ebcd68fab21b35a01471af0a4006a707f\
+                 5d652708dd5592b4331aedfe0291428bb838b12ad31cb633b4a1cdd821e42b76\
+                 2e29e22db3a257b23688f3ce247d5f5f4c40b8c92b5de4de994877a9828ab314",
+            ),
+        ];
+        for (seed, expected) in pinned {
+            let mut seed = hex::decode(seed).unwrap();
+            apply_passphrase(&mut seed, Some("correct horse battery staple")).unwrap();
+            assert_eq!(hex::encode(&seed), expected, "a {}-byte seed", seed.len());
+        }
     }
 
     #[test]

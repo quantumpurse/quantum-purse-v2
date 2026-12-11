@@ -59,16 +59,39 @@ fn test_fail_decrypt_with_wrong_key() {
     assert!(result.is_err());
 }
 
+/// The key derived from a security key's output should not change.
+///
+/// A wallet unlocked with a security key keeps its seed encrypted under this
+/// key. If the way it is derived changed, the same security key would give
+/// another key, and every such wallet would stop opening.
 #[test]
-fn test_derive_key_from_prf_deterministic() {
-    let prf_output = vec![0xABu8; 32];
-    let key_1 = derive_vault_enc_key(&prf_output).unwrap();
-    let key_2 = derive_vault_enc_key(&prf_output).unwrap();
+fn test_key_from_a_security_keys_output_is_pinned() {
+    let key = derive_vault_enc_key(&[0xABu8; 32]).unwrap();
     assert_eq!(
-        key_1.as_ref(),
-        key_2.as_ref(),
-        "Same PRF output should derive same key"
+        hex::encode(&*key),
+        "1025ab338c6ec45938ab2721f629b08a0d2c3aae18b9bb1344492c62d6725cc3"
     );
+}
+
+/// A seed encrypted with a password by an earlier version should still
+/// decrypt.
+///
+/// The stored seed below was encrypted on 2026-12-11 with the password in the
+/// test. A change to how a password is stretched, to the cipher or to how the
+/// three fields are written would leave every password wallet unable to open
+/// its own seed.
+#[test]
+fn test_seed_encrypted_earlier_still_decrypts() {
+    let stored = CipherPayload {
+        salt: "6b8cd7753106f5e3708eb9f4d2ed3bb8".to_string(),
+        iv: "08c4872faf4279eb64e98bde".to_string(),
+        cipher_text: "9b62540fee0d9eb47a1e90f8dfaf88bcb5c655412835d902faee76b845da3ee6\
+                      0b3878578143d13806e8d9bfe00ff9e0d3089d91d7ebdd3ef8c8625716491de0"
+            .to_string(),
+    };
+    let seed = decrypt_with_password(b"correct horse battery staple", stored).unwrap();
+    let expected: Vec<u8> = (0..48).collect();
+    assert_eq!(&seed[..], &expected[..]);
 }
 
 // ── Seed phrase codec ──
@@ -92,6 +115,13 @@ const SHA2256S_PHRASE: &str = "famous knife noble voice auto blouse occur knee c
     suffer east hub laundry sphere kiwi chief enter damage amused cute breeze post order orchard \
     amount suffer stuff shadow select rate egg lunar logic tank apology spice matrix federal report \
     pig table slim observe shoulder tonight inmate arrow surge hungry plunge coconut region";
+
+/// One fixed phrase of each length, with a parameter set that uses it.
+const FIXED_PHRASES: [(SpxVariant, &str); 3] = [
+    (SpxVariant::Shake128F, SHAKE128F_PHRASE),
+    (SpxVariant::Shake192F, SHAKE192F_PHRASE),
+    (SpxVariant::Sha2256S, SHA2256S_PHRASE),
+];
 
 fn words(phrase: &str) -> Vec<&str> {
     phrase.split_whitespace().collect()
@@ -119,6 +149,41 @@ fn test_seed_phrase_roundtrip_54_words() {
 #[test]
 fn test_seed_phrase_roundtrip_72_words() {
     assert_seed_phrase_roundtrip(crate::types::SpxVariant::Sha2256S, SHA2256S_PHRASE);
+}
+
+/// A fixed seed phrase should give a fixed seed, for each phrase length.
+///
+/// Every key comes from the seed. The round trips above would still pass if
+/// the words were read another way that happens to undo itself, so the seed's
+/// bytes are pinned here: a change would restore a backup to other addresses.
+#[test]
+fn test_seed_phrase_gives_the_pinned_seed() {
+    let pinned = [
+        (
+            SpxVariant::Shake128F,
+            SHAKE128F_PHRASE,
+            "c08ba6a278b2ae02f1b235bbdf01a400c91c1a77a97a09ac92a9f083c2ef3899\
+             8add2e4064cdb69c78c56f1f656ec076",
+        ),
+        (
+            SpxVariant::Shake192F,
+            SHAKE192F_PHRASE,
+            "667ed3a80a72a9a622acb390d0e4490b387479d8a27d676480775a5617f03a6e\
+             e07ec80af89a3a9ad62fdeaf3522e36c08e6af71469d20e6097248e3b8518232\
+             eb264b1dacb5b3e6",
+        ),
+        (
+            SpxVariant::Sha2256S,
+            SHA2256S_PHRASE,
+            "52af7656fab0f8306633dc23c5f07f7d2c1f0d1b1cbeb4080945da07d2326982\
+             aa37bdf5a8e6afb1516b747dba2ded93e4b66e0209b51b951670ce0081b175e6\
+             c356451b428839bb429e8c892a8edbd24dcf97a61e37e48e8832ed26f54dcb3d",
+        ),
+    ];
+    for (variant, phrase, expected) in pinned {
+        let seed = seed_phrase_to_entropy(variant, phrase).expect("phrase parses");
+        assert_eq!(hex::encode(&*seed), expected, "{variant}");
+    }
 }
 
 /// Random entropy must survive the reverse trip too, so the two
@@ -160,6 +225,56 @@ fn test_seed_phrase_rejects_missing_word() {
         .err()
         .expect("35 words must not parse for a 36-word variant");
     assert!(err.contains("requires 36 words"), "unexpected error: {err}");
+}
+
+/// A seed phrase should be refused when a word is replaced and its checksum
+/// no longer holds.
+///
+/// A mistyped or misremembered word must not open another, empty wallet. Each
+/// of a phrase's three parts carries its own checksum, which is what catches
+/// it. A replacement that happens to keep the checksum is a different valid
+/// phrase, and for a 12-word part that is 1 word in 16, so the word used here
+/// is one the BIP39 library itself refuses in that part. One case for each
+/// phrase length.
+#[test]
+fn test_seed_phrase_with_a_replaced_word_is_refused() {
+    for (variant, phrase) in FIXED_PHRASES {
+        let mut typed = words(phrase);
+        let part = typed.len() / 3;
+        let replacement = Language::English
+            .word_list()
+            .iter()
+            .copied()
+            .find(|candidate| {
+                let mut first_part = typed[..part].to_vec();
+                first_part[0] = *candidate;
+                *candidate != typed[0]
+                    && Mnemonic::parse_in_normalized(Language::English, &first_part.join(" "))
+                        .is_err()
+            })
+            .unwrap();
+        typed[0] = replacement;
+
+        let seed = seed_phrase_to_entropy(variant, &typed.join(" "));
+
+        assert!(seed.is_err(), "{variant}: {replacement} was accepted");
+    }
+}
+
+/// A seed phrase should be refused when it has a word outside the word list.
+///
+/// A word that is not one of the 2048 can only be a mistake, and there is no
+/// seed it stands for. One case for each phrase length.
+#[test]
+fn test_seed_phrase_with_an_unknown_word_is_refused() {
+    for (variant, phrase) in FIXED_PHRASES {
+        let mut typed = words(phrase);
+        typed[0] = "quantumpurse";
+
+        let seed = seed_phrase_to_entropy(variant, &typed.join(" "));
+
+        assert!(seed.is_err(), "{variant}");
+    }
 }
 
 /// A 36-word phrase assembled from the three 12-word sub-phrases of the
@@ -252,4 +367,287 @@ fn test_seed_of_wrong_size_is_refused() {
     assert!(derive_spx_keys(variant, &vec![1u8; size - 1], 0).is_err());
     assert!(derive_spx_keys(variant, &vec![1u8; size + 1], 0).is_err());
     assert!(derive_spx_keys(variant, &vec![1u8; size], 0).is_ok());
+}
+
+/// A seed of the wrong length should be refused when turned into a phrase.
+///
+/// The phrase is the user's only backup. One made from a seed that is not the
+/// parameter set's size has the wrong number of words for it, so the wallet
+/// that wrote it down could never take it back. For every set: a byte short,
+/// a byte long, and one whole part short or long, which still divides into
+/// pieces BIP39 accepts.
+#[test]
+fn test_seed_of_wrong_size_gives_no_phrase() {
+    for variant in ALL_VARIANTS {
+        let size = variant.required_entropy_size_total();
+        let part = variant.required_entropy_size_component();
+        for len in [size - 1, size + 1, size - part, size + part] {
+            assert!(
+                entropy_to_seed_phrase(variant, &vec![1u8; len]).is_err(),
+                "{variant}: a {len}-byte seed gave a phrase"
+            );
+        }
+    }
+}
+
+// ── Signing ──
+
+const ALL_VARIANTS: [SpxVariant; 12] = [
+    SpxVariant::Sha2128F,
+    SpxVariant::Sha2128S,
+    SpxVariant::Sha2192F,
+    SpxVariant::Sha2192S,
+    SpxVariant::Sha2256F,
+    SpxVariant::Sha2256S,
+    SpxVariant::Shake128F,
+    SpxVariant::Shake128S,
+    SpxVariant::Shake192F,
+    SpxVariant::Shake192S,
+    SpxVariant::Shake256F,
+    SpxVariant::Shake256S,
+];
+
+/// A seed of the size `variant` needs: the bytes 0, 1, 2…
+fn fixed_seed(variant: SpxVariant) -> Vec<u8> {
+    (0..variant.required_entropy_size_total() as u8).collect()
+}
+
+/// What every set signs in the tests below: 32 bytes, as a transaction's hash
+/// is.
+const SIGNED_BYTES: [u8; 32] = [7u8; 32];
+
+/// The header given to `ckb_sign` in the tests below: a single-sig account's.
+const HEADER: [u8; 4] = [0x80, 1, 1, 1];
+
+/// What one parameter set makes of `SIGNED_BYTES` with each signing function.
+struct Signed {
+    variant: SpxVariant,
+    public_key: Vec<u8>,
+    /// From `sign`.
+    raw_signature: Vec<u8>,
+    /// From `sign_message`.
+    message_signature: Vec<u8>,
+    /// From `ckb_sign`, with `HEADER`.
+    witness_lock: Vec<u8>,
+}
+
+/// The stack each signing thread gets: what a program's main thread has.
+/// Signing in a test build needs more than the 2 MiB a new thread starts with,
+/// because unoptimised code keeps every local value on the stack.
+const SIGNING_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn signed_by(variant: SpxVariant) -> Signed {
+    let (public_key, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
+    let (raw_signature, _) = sign(variant, &private_key, &SIGNED_BYTES).unwrap();
+    let (message_signature, _) = sign_message(variant, &private_key, &SIGNED_BYTES).unwrap();
+    let witness_lock = ckb_sign(variant, &private_key, &SIGNED_BYTES, HEADER).unwrap();
+    Signed {
+        variant,
+        public_key: public_key.to_vec(),
+        raw_signature,
+        message_signature,
+        witness_lock,
+    }
+}
+
+/// Every parameter set's signatures, in the order of `ALL_VARIANTS`. They are
+/// made once and shared by the tests that read them: in a test build one
+/// signature takes from a second to two and a half minutes, depending on the
+/// set.
+fn signed_by_every_set() -> &'static [Signed] {
+    static SIGNED: std::sync::OnceLock<Vec<Signed>> = std::sync::OnceLock::new();
+    SIGNED.get_or_init(|| {
+        // One thread for each set, so the slow sets don't wait for one another.
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = ALL_VARIANTS
+                .into_iter()
+                .map(|variant| {
+                    std::thread::Builder::new()
+                        .stack_size(SIGNING_STACK_BYTES)
+                        .spawn_scoped(scope, move || signed_by(variant))
+                        .unwrap()
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        })
+    })
+}
+
+/// `ckb_sign` should give, for every parameter set, the header, that set's
+/// signed flag, the public key, then a signature `verify` accepts.
+///
+/// This is the layout the lock script reads a single-sig witness in. Anything
+/// else is refused by the chain, and the coins of every account of that set
+/// could not move. The flags are written out from the lock script's own
+/// numbering of the sets, 48 to 59: that number doubled, plus one to say a
+/// signature follows.
+#[test]
+fn test_ckb_sign_gives_the_witness_lock_the_lock_script_reads() {
+    let signed_flags = [97, 99, 101, 103, 105, 107, 109, 111, 113, 115, 117, 119];
+    for (signed, flag) in signed_by_every_set().iter().zip(signed_flags) {
+        let Signed {
+            variant,
+            public_key,
+            witness_lock,
+            ..
+        } = signed;
+        let key_end = 5 + public_key.len();
+        assert_eq!(witness_lock[..4], HEADER, "{variant}");
+        assert_eq!(witness_lock[4], flag, "{variant}");
+        assert_eq!(witness_lock[5..key_end], public_key[..], "{variant}");
+        assert_eq!(
+            verify(
+                *variant,
+                public_key,
+                &SIGNED_BYTES,
+                &witness_lock[key_end..]
+            ),
+            Ok(true),
+            "{variant}"
+        );
+    }
+}
+
+/// A message signature should not pass as a raw signature, nor a raw one as a
+/// message signature, for every parameter set.
+///
+/// A raw signature over a transaction's hash is what moves coins. If a
+/// message signature passed as one, anybody could get a transaction signed by
+/// calling its hash a message. The other way round, a signature taken from a
+/// transaction must not be shown as the account's word on something else.
+#[test]
+fn test_message_and_raw_signatures_do_not_pass_as_each_other() {
+    for signed in signed_by_every_set() {
+        let Signed {
+            variant,
+            public_key,
+            raw_signature,
+            message_signature,
+            ..
+        } = signed;
+        assert_eq!(
+            verify(*variant, public_key, &SIGNED_BYTES, message_signature),
+            Ok(false),
+            "{variant}: a message signature passed as a raw one"
+        );
+        assert_eq!(
+            verify_message(*variant, public_key, &SIGNED_BYTES, raw_signature),
+            Ok(false),
+            "{variant}: a raw signature passed as a message signature"
+        );
+    }
+}
+
+/// What `sign` makes should pass `verify`, and what `sign_message` makes
+/// should pass `verify_message`, for every parameter set.
+///
+/// Each set has its own code path for signing and for checking. One that
+/// signed as another set, or checked as another, would give signatures nothing
+/// accepts: a multisig signer whose share is refused, a message nobody can
+/// confirm.
+#[test]
+fn test_what_each_signing_function_makes_passes_its_own_check() {
+    for signed in signed_by_every_set() {
+        let Signed {
+            variant,
+            public_key,
+            raw_signature,
+            message_signature,
+            ..
+        } = signed;
+        assert_eq!(
+            verify(*variant, public_key, &SIGNED_BYTES, raw_signature),
+            Ok(true),
+            "{variant}: sign"
+        );
+        assert_eq!(
+            verify_message(*variant, public_key, &SIGNED_BYTES, message_signature),
+            Ok(true),
+            "{variant}: sign_message"
+        );
+    }
+}
+
+/// The label a message signature carries should not change.
+///
+/// Whoever checks a message signature outside this crate gives the SPHINCS+
+/// library the label as its context, written out as it is below. If the label
+/// changed, or stopped being passed as the context, every message signature
+/// made before would fail, here and for every outside checker. So the check
+/// is made the way an outsider makes it: with the library directly.
+#[test]
+fn test_message_signature_verifies_with_the_label_written_out() {
+    use fips205::slh_dsa_sha2_128f::{PublicKey, PK_LEN, SIG_LEN};
+    use fips205::traits::{SerDes, Verifier};
+    let variant = SpxVariant::Sha2128F;
+    let (_, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
+    let message = b"a message";
+
+    let (signature, public_key) = sign_message(variant, &private_key, message).unwrap();
+
+    let public_key: [u8; PK_LEN] = public_key[..].try_into().unwrap();
+    let signature: [u8; SIG_LEN] = signature[..].try_into().unwrap();
+    let public_key = PublicKey::try_from_bytes(public_key).unwrap();
+    assert!(public_key.verify(message, &signature, b"quantum-purse-v2/signed-message/v1"));
+}
+
+/// `sign` and `ckb_sign` should refuse a private key of the wrong length,
+/// with an error and not a crash.
+///
+/// A key cut short in storage, or one that belongs to another parameter set,
+/// must stop the signing with a message the wallet can show. For every set: no
+/// key at all, a byte short and a byte long.
+#[test]
+fn test_signing_refuses_a_private_key_of_the_wrong_length() {
+    for variant in ALL_VARIANTS {
+        // A private key is four values of the set's size: 64, 96 or 128 bytes.
+        let size = 4 * variant.required_entropy_size_component();
+        for len in [0, size - 1, size + 1] {
+            let key = vec![1u8; len];
+            assert!(
+                sign(variant, &key, b"a message").is_err(),
+                "{variant}: sign took a {len}-byte key"
+            );
+            assert!(
+                ckb_sign(variant, &key, b"a message", HEADER).is_err(),
+                "{variant}: ckb_sign took a {len}-byte key"
+            );
+        }
+    }
+}
+
+/// `verify` should refuse a public key or signature of the wrong length, with
+/// an error and not a crash.
+///
+/// What is checked comes from outside: a file, a co-signer, another program.
+/// Something of the wrong size is not a signature that failed, it is not a
+/// signature of this parameter set at all, and the caller should be told so.
+/// For every set: nothing, a byte short and a byte long, for each of the two.
+#[test]
+fn test_verify_refuses_a_key_or_signature_of_the_wrong_length() {
+    for variant in ALL_VARIANTS {
+        let key_len = variant.public_key_len();
+        let signature_len = variant.signature_len();
+        for len in [0, key_len - 1, key_len + 1] {
+            assert!(
+                verify(
+                    variant,
+                    &vec![1u8; len],
+                    b"a message",
+                    &vec![1u8; signature_len]
+                )
+                .is_err(),
+                "{variant}: verify took a {len}-byte key"
+            );
+        }
+        for len in [0, signature_len - 1, signature_len + 1] {
+            assert!(
+                verify(variant, &vec![1u8; key_len], b"a message", &vec![1u8; len]).is_err(),
+                "{variant}: verify took a {len}-byte signature"
+            );
+        }
+    }
 }

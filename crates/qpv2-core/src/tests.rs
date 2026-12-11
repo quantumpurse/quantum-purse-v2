@@ -1066,54 +1066,6 @@ fn v1_account_address_should_be_the_lock_scripts_address_for_the_v1_config() {
     assert_eq!(account.trim_start_matches("0x"), expected);
 }
 
-/// Import should refuse a seed phrase when one of its words has been
-/// replaced and the phrase's built-in check no longer matches.
-///
-/// A typo must not open a different, empty wallet. A seed phrase is standard
-/// 18-word phrases in a row, each with its own check. That check doesn't
-/// catch every replacement: for an 18-word phrase, about one in 64 still
-/// makes a valid one. So the test picks a replacement the check does catch,
-/// as judged by the seed-phrase library on its own, not by the wallet's
-/// code.
-#[test]
-fn import_should_refuse_a_seed_phrase_when_a_word_has_been_replaced() {
-    /// The length of each standard phrase a seed phrase is made of.
-    const WORDS_PER_PHRASE: usize = 18;
-
-    let _store = TestStore::new();
-    let (original, _, key) = key_wallet("Original");
-    let seed_phrase = original.export_seed_phrase(auth(&key)).unwrap();
-    let mut words: Vec<&str> = seed_phrase.split_whitespace().collect();
-    let replacement = bip39::Language::English
-        .word_list()
-        .iter()
-        .copied()
-        .find(|candidate| {
-            let mut first_phrase = words[..WORDS_PER_PHRASE].to_vec();
-            first_phrase[0] = *candidate;
-            *candidate != words[0]
-                && bip39::Mnemonic::parse_in_normalized(
-                    bip39::Language::English,
-                    &first_phrase.join(" "),
-                )
-                .is_err()
-        })
-        .unwrap();
-    words[0] = replacement;
-
-    let id = crate::db::wallets::next_wallet_id().unwrap();
-    let result = KeyVault::new(SpxVariant::Sha2128F, id).import_seed_phrase(
-        SecureString::from_string(words.join(" ")),
-        auth(&new_key()),
-        AuthMethod::Keychain,
-        "With a typo",
-        SingleSigConvention::Standard,
-        false,
-    );
-
-    assert!(result.is_err());
-}
-
 /// A wallet should refuse a new account when it is given a passphrase but
 /// was created without one.
 ///
