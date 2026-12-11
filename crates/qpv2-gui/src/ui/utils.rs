@@ -962,6 +962,29 @@ pub(crate) fn ghost_button(
     .min_size(size)
 }
 
+/// Tiny uppercase label above a wrapped mono value — used for long
+/// addresses that don't fit a label/value row. A warning is drawn in red.
+pub(crate) fn detail_field(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    label: &str,
+    value: &str,
+    is_warning: bool,
+) {
+    let (label_color, value_color) = if is_warning {
+        (colors.danger, colors.danger)
+    } else {
+        (colors.text_muted, colors.text)
+    };
+    ui.label(
+        egui::RichText::new(label)
+            .font(label_font(9.0))
+            .color(label_color),
+    );
+    ui.label(egui::RichText::new(value).size(11.0).color(value_color));
+    ui.add_space(6.0);
+}
+
 const SYNC_CELL_W: f32 = 6.0;
 const SYNC_CELL_GAP: f32 = 2.0;
 

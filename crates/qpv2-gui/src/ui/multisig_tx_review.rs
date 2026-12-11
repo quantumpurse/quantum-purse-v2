@@ -6,34 +6,11 @@
 use eframe::egui;
 use qpv2_core::types::{AuthMethod, PartiallySignedTx, SummaryLine};
 
-use crate::types::{label_font, AppColors, TransactionKind, TransactionStatus};
+use crate::types::{label_font, TransactionKind, TransactionStatus};
 use crate::ui::utils::{
-    fido2_waiting_line, ghost_button, panel_frame, section_header, SectionCounter,
+    detail_field, fido2_waiting_line, ghost_button, panel_frame, section_header, SectionCounter,
 };
 use crate::App;
-
-/// Tiny uppercase label above a wrapped mono value — used for long
-/// addresses that don't fit a label/value row. A warning is drawn in red.
-pub(super) fn detail_field(
-    ui: &mut egui::Ui,
-    colors: &AppColors,
-    label: &str,
-    value: &str,
-    is_warning: bool,
-) {
-    let (label_color, value_color) = if is_warning {
-        (colors.danger, colors.danger)
-    } else {
-        (colors.text_muted, colors.text)
-    };
-    ui.label(
-        egui::RichText::new(label)
-            .font(label_font(9.0))
-            .color(label_color),
-    );
-    ui.label(egui::RichText::new(value).size(11.0).color(value_color));
-    ui.add_space(6.0);
-}
 
 /// What the user chose in the panel this frame, done once it's drawn.
 enum Action {

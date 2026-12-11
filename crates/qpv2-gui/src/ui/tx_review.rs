@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use super::multisig_tx_review::{detail_field, signing_status};
-use super::utils::{accent_button, ghost_button};
+use super::multisig_tx_review::signing_status;
+use super::utils::{accent_button, detail_field, ghost_button};
 use crate::types::{display_font, label_font, ReviewTx, Screen, TransactionStatus};
 use crate::App;
 
