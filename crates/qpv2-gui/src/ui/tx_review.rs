@@ -156,6 +156,7 @@ impl App {
                                                 &colors,
                                                 &line.label.to_uppercase(),
                                                 &line.value,
+                                                line.is_warning,
                                             );
                                         }
                                     });

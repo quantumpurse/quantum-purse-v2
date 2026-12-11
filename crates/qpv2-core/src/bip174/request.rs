@@ -870,6 +870,7 @@ mod tests {
             let line = |label: &str, value: &str| SummaryLine {
                 label: label.to_string(),
                 value: value.to_string(),
+                is_warning: false,
             };
             assert_eq!(
                 request.summary().lines_for("this multisig"),
@@ -898,6 +899,7 @@ mod tests {
                 SummaryLine {
                     label: "DAO deposit 199 CKB for".to_string(),
                     value: format!("{} (not this multisig)", address(&friend())),
+                    is_warning: false,
                 }
             );
         }

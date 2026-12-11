@@ -13,14 +13,25 @@ use crate::ui::utils::{
 use crate::App;
 
 /// Tiny uppercase label above a wrapped mono value — used for long
-/// addresses that don't fit a label/value row.
-pub(super) fn detail_field(ui: &mut egui::Ui, colors: &AppColors, label: &str, value: &str) {
+/// addresses that don't fit a label/value row. A warning is drawn in red.
+pub(super) fn detail_field(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    label: &str,
+    value: &str,
+    is_warning: bool,
+) {
+    let (label_color, value_color) = if is_warning {
+        (colors.danger, colors.danger)
+    } else {
+        (colors.text_muted, colors.text)
+    };
     ui.label(
         egui::RichText::new(label)
             .font(label_font(9.0))
-            .color(colors.text_muted),
+            .color(label_color),
     );
-    ui.label(egui::RichText::new(value).size(11.0).color(colors.text));
+    ui.label(egui::RichText::new(value).size(11.0).color(value_color));
     ui.add_space(6.0);
 }
 
@@ -220,18 +231,31 @@ impl App {
                     );
                     ui.add_space(8.0);
                     for line in &shown.summary {
-                        detail_field(ui, &self.colors, &line.label.to_uppercase(), &line.value);
+                        detail_field(
+                            ui,
+                            &self.colors,
+                            &line.label.to_uppercase(),
+                            &line.value,
+                            line.is_warning,
+                        );
                     }
                     detail_field(
                         ui,
                         &self.colors,
                         "THRESHOLD",
                         &format!("{}-of-{}", shown.threshold, shown.signers),
+                        false,
                     );
                     if shown.required > 0 {
                         let required: Vec<String> =
                             (1..=shown.required).map(|i| format!("S{}", i)).collect();
-                        detail_field(ui, &self.colors, "MUST ALWAYS SIGN", &required.join(", "));
+                        detail_field(
+                            ui,
+                            &self.colors,
+                            "MUST ALWAYS SIGN",
+                            &required.join(", "),
+                            false,
+                        );
                     }
                 });
             ui.add_space(10.0);

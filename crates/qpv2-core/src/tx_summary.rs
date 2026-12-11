@@ -56,11 +56,18 @@ pub enum Recipient {
     Other(String),
 }
 
+/// A fee above this, in shannons (0.5 CKB), is flagged in the summary. This
+/// wallet's transactions normally pay a small fraction of 1 CKB, even with
+/// the largest signatures, so a fee this high is almost always a mistake or
+/// an attack.
+pub const FEE_ABNORMALLY_HIGH: u64 = 50_000_000;
+
 /// One line of a summary, as a co-signer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryLine {
     pub label: String,
     pub value: String,
+    pub is_warning: bool,
 }
 
 impl TxSummary {
@@ -80,6 +87,7 @@ impl TxSummary {
         let mut lines = vec![SummaryLine {
             label: "From".to_string(),
             value: self.from.clone(),
+            is_warning: false,
         }];
         for cell in &self.to {
             let amount = ckb_amount(cell.shannons);
@@ -98,17 +106,33 @@ impl TxSummary {
                     owner(recipient),
                 ),
             };
-            lines.push(SummaryLine { label, value });
+            lines.push(SummaryLine {
+                label,
+                value,
+                is_warning: false,
+            });
         }
         if self.interest > 0 {
             lines.push(SummaryLine {
                 label: "Interest".to_string(),
                 value: ckb_amount(self.interest),
+                is_warning: false,
             });
         }
+        let fee_is_abnormal = self.fee > FEE_ABNORMALLY_HIGH;
         lines.push(SummaryLine {
             label: "Fee".to_string(),
-            value: ckb_amount(self.fee),
+            value: if fee_is_abnormal {
+                format!(
+                    "{}. Abnormally high. A normal fee is far below that. A fee this high \
+                    is almost always a mistake or an attack. Stop and report this on \
+                    https://github.com/quantumpurse/quantum-purse-v2.",
+                    ckb_amount(self.fee)
+                )
+            } else {
+                ckb_amount(self.fee)
+            },
+            is_warning: fee_is_abnormal,
         });
         lines
     }
@@ -290,4 +314,52 @@ fn accumulated_rate(header: &HeaderView) -> u64 {
     let mut rate = [0u8; 8];
     rate.copy_from_slice(&dao[8..16]);
     u64::from_le_bytes(rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A summary paying `fee` shannons, sending 100 CKB to someone else.
+    fn paying(fee: u64) -> TxSummary {
+        TxSummary {
+            from: "ckt1sender".to_string(),
+            to: vec![CreatedCell {
+                kind: CellKind::Plain,
+                recipient: Recipient::Other("ckt1bob".to_string()),
+                shannons: 100 * 100_000_000,
+            }],
+            fee,
+            interest: 0,
+        }
+    }
+
+    fn warnings(summary: &TxSummary) -> Vec<SummaryLine> {
+        summary
+            .lines_for("this account")
+            .into_iter()
+            .filter(|line| line.is_warning)
+            .collect()
+    }
+
+    /// The summary should warn when the fee is more than 0.5 CKB, and not at
+    /// 0.5 CKB or less.
+    ///
+    /// A fee is paid to miners and never comes back. A fee above 0.5 CKB is
+    /// almost always a mistake, or a node that gave the wallet wrong amounts
+    /// while the transaction was built, so the user must be told before going
+    /// on. The warning names the fee, so it can't be read as a general one.
+    #[test]
+    fn summary_warns_when_the_fee_is_more_than_half_a_ckb() {
+        assert!(warnings(&paying(50_000_000)).is_empty());
+
+        let warned = warnings(&paying(50_000_001));
+
+        assert_eq!(warned.len(), 1);
+        assert!(
+            warned[0].value.contains("0.50000001 CKB"),
+            "{}",
+            warned[0].value
+        );
+    }
 }

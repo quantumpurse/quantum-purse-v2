@@ -773,6 +773,16 @@ fn device_cue(text: &str) {
 /// reading the output never gets colour codes, when `NO_COLOR` is set, and
 /// on Windows, whose classic console prints the colour codes as text unless
 /// a program switches them on.
+/// `text` in bold red on a terminal that shows colour, for warnings that must
+/// not be missed; plain text otherwise.
+fn red(text: &str, on_terminal: bool) -> String {
+    if cfg!(not(windows)) && on_terminal && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[1;31m{}\x1b[0m", text)
+    } else {
+        text.to_string()
+    }
+}
+
 fn yellow(text: &str, on_terminal: bool) -> String {
     if cfg!(not(windows)) && on_terminal && std::env::var_os("NO_COLOR").is_none() {
         format!("\x1b[33m{}\x1b[0m", text)
@@ -1456,7 +1466,12 @@ fn print_signing_status(tx: &qpv2_core::types::PartiallySignedTx, path: &str) {
 fn print_tx_summary(is_mainnet: bool, lines: &[qpv2_core::types::SummaryLine]) {
     eprintln!("Network: {}", network_name(is_mainnet));
     for line in lines {
-        eprintln!("{}: {}", line.label, line.value);
+        let text = format!("{}: {}", line.label, line.value);
+        if line.is_warning {
+            eprintln!("{}", red(&text, io::stderr().is_terminal()));
+        } else {
+            eprintln!("{}", text);
+        }
     }
 }
 
