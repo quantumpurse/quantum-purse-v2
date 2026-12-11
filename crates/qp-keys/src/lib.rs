@@ -71,8 +71,21 @@ pub fn seed_phrase_to_entropy(variant: SpxVariant, seed_phrase: &str) -> Result<
 }
 
 /// Inverse of [`seed_phrase_to_entropy`]: renders master-seed entropy as
-/// the space-joined words of its per-component BIP39 mnemonics.
+/// the space-joined words of its per-component BIP39 mnemonics. Entropy that
+/// isn't exactly the parameter set's size is refused.
 pub fn entropy_to_seed_phrase(variant: SpxVariant, entropy: &[u8]) -> Result<SecureString, String> {
+    // Each part becomes its own BIP39 phrase, so one, two or four parts would
+    // still give words: a backup with the wrong word count, which
+    // `seed_phrase_to_entropy` refuses to take back.
+    let expected = variant.required_entropy_size_total();
+    if entropy.len() != expected {
+        return Err(format!(
+            "Invalid entropy: a {} seed must be {} bytes, but this one is {}.",
+            variant,
+            expected,
+            entropy.len()
+        ));
+    }
     let size = variant.required_entropy_size_component();
     let mut combined_mnemonic = SecureString::new();
     for chunk in entropy.chunks(size) {
