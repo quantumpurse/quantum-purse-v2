@@ -423,7 +423,11 @@ impl KeyVault {
             return Err("Seed phrase cannot be empty or uninitialized".to_string());
         }
 
-        let combined_entropy = utilities::seed_phrase_to_entropy(self.variant, &seed_phrase)?;
+        let combined_entropy = utilities::seed_phrase_to_entropy(self.variant, &seed_phrase)
+            .map_err(|e| {
+                tracing::error!("{}", e);
+                e
+            })?;
 
         tracing::info!(
             "Importing seed phrase (wallet_id={}, variant={}, name={})",
@@ -470,7 +474,10 @@ impl KeyVault {
             })?;
 
         let entropy = utilities::decrypt(&auth, payload)?;
-        utilities::entropy_to_seed_phrase(self.variant, &entropy)
+        utilities::entropy_to_seed_phrase(self.variant, &entropy).map_err(|e| {
+            tracing::error!("{}", e);
+            e
+        })
     }
 
     /// Verify that the account is a single-sig account and return it for signing.

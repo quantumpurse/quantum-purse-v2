@@ -44,7 +44,6 @@ pub fn seed_phrase_to_entropy(variant: SpxVariant, seed_phrase: &str) -> Result<
             variant.required_bip39_size_in_word_total(),
             word_count
         );
-        tracing::error!("{}", msg);
         return Err(msg);
     }
 
@@ -52,11 +51,8 @@ pub fn seed_phrase_to_entropy(variant: SpxVariant, seed_phrase: &str) -> Result<
     let size = variant.required_bip39_size_in_word_component();
     for (index, chunk) in (0_u8..).zip(words.chunks(size)) {
         let chunk_str = SecureString::from_string(chunk.join(" "));
-        let mnemonic = Mnemonic::parse_in(Language::English, &*chunk_str).map_err(|e| {
-            let msg = format!("Invalid mnemonic: Chunk{} index {}: {}", size, index, e);
-            tracing::error!("{}", msg);
-            msg
-        })?;
+        let mnemonic = Mnemonic::parse_in(Language::English, &*chunk_str)
+            .map_err(|e| format!("Invalid mnemonic: Chunk{} index {}: {}", size, index, e))?;
         combined_entropy.extend(SecureVec::from_vec(mnemonic.to_entropy()));
     }
 
@@ -69,7 +65,6 @@ pub fn seed_phrase_to_entropy(variant: SpxVariant, seed_phrase: &str) -> Result<
     let (part_2, part_3) = rest.split_at(component);
     if part_1 == part_2 || part_1 == part_3 || part_2 == part_3 {
         let msg = "Unsafe seed phrase: the three component mnemonics must all differ.".to_string();
-        tracing::error!("{}", msg);
         return Err(msg);
     }
     Ok(combined_entropy)
@@ -81,11 +76,8 @@ pub fn entropy_to_seed_phrase(variant: SpxVariant, entropy: &[u8]) -> Result<Sec
     let size = variant.required_entropy_size_component();
     let mut combined_mnemonic = SecureString::new();
     for chunk in entropy.chunks(size) {
-        let mnemonic = Mnemonic::from_entropy_in(Language::English, chunk).map_err(|e| {
-            let msg = format!("Export seed error: {}", e);
-            tracing::error!("{}", msg);
-            msg
-        })?;
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, chunk)
+            .map_err(|e| format!("Export seed error: {}", e))?;
         for word in mnemonic.words() {
             combined_mnemonic.extend(word); //TODO: Pre-allocate SecureString capacity to prevent push_str reallocation from leaking unzeroized copies of the mnemonic in freed heap memory.
         }
