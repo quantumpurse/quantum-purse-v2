@@ -10,7 +10,10 @@ mod types;
 
 pub use containers::{SecureString, SecureVec};
 pub use passphrase::apply_passphrase;
-pub use spx::{ckb_sign, derive_spx_keys, sign, sign_message, verify, verify_message};
+pub use spx::{derive_spx_keys, sign, sign_message, verify, verify_message};
+// Deprecated, and still published for the wallets that call it.
+#[allow(deprecated)]
+pub use spx::ckb_sign;
 pub use types::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
 
 use aes_gcm::{

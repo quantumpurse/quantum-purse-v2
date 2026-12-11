@@ -436,6 +436,9 @@ struct Signed {
 /// because unoptimised code keeps every local value on the stack.
 const SIGNING_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+// `ckb_sign` is deprecated but still published, so it keeps its tests until
+// it is removed.
+#[allow(deprecated)]
 fn signed_by(variant: SpxVariant) -> Signed {
     let (public_key, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
     let (raw_signature, _) = sign(variant, &private_key, &SIGNED_BYTES).unwrap();
@@ -601,6 +604,7 @@ fn test_message_signature_verifies_with_the_label_written_out() {
 /// must stop the signing with a message the wallet can show. For every set: no
 /// key at all, a byte short and a byte long.
 #[test]
+#[allow(deprecated)]
 fn test_signing_refuses_a_private_key_of_the_wrong_length() {
     for variant in ALL_VARIANTS {
         // A private key is four values of the set's size: 64, 96 or 128 bytes.

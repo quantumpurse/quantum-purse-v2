@@ -547,10 +547,16 @@ impl KeyVault {
         let seed = MasterSeed::load(self, &auth, passphrase)?;
 
         let pri_key = Self::derive_verified_private_key(&seed, &account)?;
-        let config = &account.config();
 
-        // Signing lives in `qp-keys`; the wallet supplies the key and the lock header.
-        qp_keys::ckb_sign(self.variant, &pri_key, &message, config.header_bytes())
+        // The signature comes from `qp-keys`; the witness lock around it, in
+        // the layout the lock script reads, from the account's config in
+        // `qr-lock-kit`. The config's public key is the one just checked
+        // against the key that signs.
+        let (signature, _) = qp_keys::sign(self.variant, &pri_key, &message)?;
+        account.config().assemble_multisig_witness(&[MsigSignature {
+            signer_index: 0,
+            signature,
+        }])
     }
 
     /// Raw SPHINCS+ sign

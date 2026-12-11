@@ -29,7 +29,7 @@ system, on desktop, Android and iOS alike.
 | `derive_spx_keys` | Account N's public and private key, from the seed |
 | `sign`, `verify` | A raw SPHINCS+ signature, and its check |
 | `sign_message`, `verify_message` | A signature over any message, and its check. It carries the label `constants::SIGNED_MESSAGE_CONTEXT` as its SPHINCS+ context, so it can never authorise a transaction |
-| `ckb_sign` | A single-sig witness lock for CKB's quantum-resistant lock script |
+| `ckb_sign` | Deprecated: sign with `sign`, then build the witness lock with `qr-lock-kit`'s `MultisigConfig::assemble_multisig_witness` |
 | `SpxVariant` | The 12 parameter sets, with their seed, seed phrase, key and signature sizes |
 | `SecureVec`, `SecureString` | Bytes and text that are wiped from memory when dropped |
 | `encrypt`, `decrypt` | Encrypts a seed for storage under a password or a key (AES-256-GCM) |

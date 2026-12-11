@@ -233,6 +233,11 @@ fn verify_with_context(
 /// the whole witness lock of a single-sig account, `header` (the lock's
 /// `[S, R, M, N]` bytes), the parameter id with the signed flag, the public
 /// key, then the signature.
+#[deprecated(
+    since = "1.1.0",
+    note = "sign with `sign`, then build the witness lock with qr-lock-kit's \
+            `MultisigConfig::assemble_multisig_witness`"
+)]
 pub fn ckb_sign(
     variant: SpxVariant,
     private_key: &[u8],

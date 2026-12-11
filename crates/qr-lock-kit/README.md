@@ -38,7 +38,7 @@ Otherwise Cargo picks `ckb-mock-tx-types` 1.1, which forces `ckb-types` up to 1.
 | `MultisigConfig::header_bytes` | The 4-byte header that starts every witness lock |
 | `MultisigConfig::max_witness_lock_size` | The largest witness lock, for estimating fees |
 | `MultisigConfig::can_submit` | Whether the collected signatures are enough |
-| `MultisigConfig::assemble_multisig_witness` | The multisig witness lock, from the collected signatures |
+| `MultisigConfig::assemble_multisig_witness` | The witness lock, from the collected signatures: a multisig's, or a single-sig account's from its one signature |
 | `Signer`, `MsigSignature` | A multisig signer, and one signer's signature |
 | `SingleSigConvention` | Which of the two single-sig address formats an account uses |
 | `SphincsPlusAccount` | An account to store: its number, config, and lock args |
@@ -80,8 +80,8 @@ let lock = account.lock_script(false); // `true` for mainnet
 ```rust
 use ckb_mock_tx_types::MockInput;
 use ckb_types::core::TransactionView;
-use qp_keys::{ckb_sign, SpxVariant};
-use qr_lock_kit::{compute_signing_message, MultisigConfig};
+use qp_keys::{sign, SpxVariant};
+use qr_lock_kit::{compute_signing_message, MsigSignature, MultisigConfig};
 
 /// The witness lock for `tx`, which spends cells of the single-sig `account`.
 fn witness_lock(
@@ -94,7 +94,8 @@ fn witness_lock(
     // `0` is the position of an input locked by `account`; this example
     // assumes it's the first input.
     let message = compute_signing_message(tx, input_cells, 0)?;
-    ckb_sign(variant, private_key, message.as_bytes(), account.header_bytes())
+    let (signature, _) = sign(variant, private_key, message.as_bytes())?;
+    account.assemble_multisig_witness(&[MsigSignature { signer_index: 0, signature }])
 }
 ```
 

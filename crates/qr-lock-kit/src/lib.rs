@@ -807,4 +807,55 @@ mod tests {
             ]
         );
     }
+
+    /// The witness lock assembled for a single-sig account should be, for
+    /// every parameter set and both address formats, the account's header,
+    /// that set's signed flag, the public key, then the signature.
+    ///
+    /// This is the layout the lock script reads a single-sig witness in;
+    /// anything else is refused by the chain, and the account's coins could
+    /// not move. The header and flags are written out from the lock script's
+    /// rules: `80, R, 1, 1` with R being 1 for the standard format and 0 for
+    /// V1, and the set's number, 48 to 59, doubled plus one to say a
+    /// signature follows. The key and signature are placeholders of the right
+    /// sizes: whether a signature is valid is `qp-keys`' to test.
+    #[test]
+    fn single_sig_witness_lock_is_header_flag_key_then_signature() {
+        let signed_flags = [
+            (SpxVariant::Sha2128F, 97),
+            (SpxVariant::Sha2128S, 99),
+            (SpxVariant::Sha2192F, 101),
+            (SpxVariant::Sha2192S, 103),
+            (SpxVariant::Sha2256F, 105),
+            (SpxVariant::Sha2256S, 107),
+            (SpxVariant::Shake128F, 109),
+            (SpxVariant::Shake128S, 111),
+            (SpxVariant::Shake192F, 113),
+            (SpxVariant::Shake192S, 115),
+            (SpxVariant::Shake256F, 117),
+            (SpxVariant::Shake256S, 119),
+        ];
+        let headers = [
+            (SingleSigConvention::Standard, [0x80, 1, 1, 1]),
+            (SingleSigConvention::V1, [0x80, 0, 1, 1]),
+        ];
+        for (variant, flag) in signed_flags {
+            for (convention, header) in headers {
+                let public_key = vec![7; variant.public_key_len()];
+                let signature = vec![9; variant.signature_len()];
+                let account =
+                    MultisigConfig::new_singlesig(variant, public_key.clone(), convention);
+
+                let lock = account
+                    .assemble_multisig_witness(&[MsigSignature {
+                        signer_index: 0,
+                        signature: signature.clone(),
+                    }])
+                    .unwrap();
+
+                let expected = [&header[..], &[flag], &public_key, &signature].concat();
+                assert_eq!(lock, expected, "{variant} {convention}");
+            }
+        }
+    }
 }
