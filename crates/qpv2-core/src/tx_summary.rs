@@ -333,15 +333,15 @@ pub fn pre_sign_check(
     for (i, mock_input) in input_cells.iter().enumerate() {
         if mock_input.output.lock() != *sender_lock {
             return Err(format!(
-                "Input {} isn't this account's coin, so the transaction was not signed. The \
-                 node may have reported it wrongly.",
+                "Input {} isn't this account's coin, so the transaction was refused. The node \
+                 may have reported it wrongly.",
                 i
             ));
         }
         if !is_plain_or_dao(&mock_input.output, &mock_input.data) {
             return Err(format!(
                 "Input {} carries a token or data, which this wallet never spends, so the \
-                 transaction was not signed. The node may have reported it as plain CKB.",
+                 transaction was refused. The node may have reported it as plain CKB.",
                 i
             ));
         }
@@ -352,7 +352,7 @@ pub fn pre_sign_check(
     if summary.fee > expected {
         return Err(format!(
             "Contradicting fee info: expected {} at {} shannons per 1000 bytes, but the \
-             transaction gives {}. Not signed: the node may have reported your coins' \
+             transaction gives {}. Refused: the node may have reported your coins' \
              amounts wrongly.",
             ckb_amount(expected),
             fee_rate,
