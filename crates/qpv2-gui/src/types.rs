@@ -65,7 +65,8 @@ impl TransactionKind {
 }
 
 /// Result type for transaction building (unsigned tx, input cells, the
-/// headers a DAO withdrawal needs or none, lock_args).
+/// headers a DAO withdrawal needs or none, lock_args, and the fee rate it was
+/// built with, which the transaction is checked against before signing).
 pub(crate) type TxBuildResult = Result<
     (
         TransactionKind,
@@ -73,6 +74,7 @@ pub(crate) type TxBuildResult = Result<
         Vec<ckb_mock_tx_types::MockInput>,
         Vec<ckb_types::core::HeaderView>,
         String,
+        u64,
     ),
     String,
 >;

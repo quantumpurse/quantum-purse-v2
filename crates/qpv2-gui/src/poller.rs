@@ -23,8 +23,45 @@ impl App {
         };
 
         match rx.try_recv() {
-            Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args))) => {
+            Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args, fee_rate))) => {
                 self.transaction_build_rx = None;
+                // Before any way of signing runs: a node that lied about the
+                // coins while it was built can make it pay a huge fee or
+                // spend a token as plain CKB (see `pre_sign_check`).
+                let checked = (|| -> Result<(), String> {
+                    let account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.lock_args() == lock_args)
+                        .ok_or_else(|| "Account not found.".to_string())?;
+                    let is_mainnet = self.qp_client.is_mainnet();
+                    let sender_lock = account.config().lock_script(is_mainnet);
+                    let summary = qpv2_core::types::summarize_transaction(
+                        &unsigned_tx,
+                        &input_cells,
+                        &headers,
+                        &sender_lock,
+                        is_mainnet,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "What the transaction does can't be shown, so it was not signed: {}",
+                            e
+                        )
+                    })?;
+                    qpv2_core::types::pre_sign_check(
+                        &unsigned_tx,
+                        &input_cells,
+                        &sender_lock,
+                        &summary,
+                        fee_rate,
+                    )
+                })();
+                if let Err(e) = checked {
+                    tracing::error!("{}", e);
+                    self.tx_status = TransactionStatus::Error(e);
+                    return;
+                }
                 self.tx_status = TransactionStatus::AwaitingSignature;
 
                 match &self.auth_method {

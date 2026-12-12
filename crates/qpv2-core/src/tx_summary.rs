@@ -3,7 +3,7 @@
 //! show it for every transaction they build or open, single-sig or
 //! multisig, before the user approves it.
 
-use crate::utilities::address_of;
+use crate::utilities::{address_of, is_plain_or_dao};
 use ckb_mock_tx_types::MockInput;
 use ckb_types::{
     core::{Capacity, HeaderView, TransactionView},
@@ -316,6 +316,52 @@ fn accumulated_rate(header: &HeaderView) -> u64 {
     u64::from_le_bytes(rate)
 }
 
+/// A node might lie to the wallet about how much its coins hold, raising the
+/// fee, or hide a token or data on them. Using `input_cells`, which must be
+/// the coins fetched for signing, it refuses the transaction when:
+///
+/// - an input isn't `sender_lock`'s plain or Nervos DAO coin, or
+/// - input capacity + DAO interest − output capacity is more than the fee
+///   rate × the transaction's size ÷ 1000, rounded up.
+pub fn pre_sign_check(
+    tx: &TransactionView,
+    input_cells: &[MockInput],
+    sender_lock: &Script,
+    summary: &TxSummary,
+    fee_rate: u64,
+) -> Result<(), String> {
+    for (i, mock_input) in input_cells.iter().enumerate() {
+        if mock_input.output.lock() != *sender_lock {
+            return Err(format!(
+                "Input {} isn't this account's coin, so the transaction was not signed. The \
+                 node may have reported it wrongly.",
+                i
+            ));
+        }
+        if !is_plain_or_dao(&mock_input.output, &mock_input.data) {
+            return Err(format!(
+                "Input {} carries a token or data, which this wallet never spends, so the \
+                 transaction was not signed. The node may have reported it as plain CKB.",
+                i
+            ));
+        }
+    }
+
+    let size = tx.data().as_reader().serialized_size_in_block() as u64;
+    let expected = fee_rate.saturating_mul(size).div_ceil(1000);
+    if summary.fee > expected {
+        return Err(format!(
+            "Contradicting fee info: expected {} at {} shannons per 1000 bytes, but the \
+             transaction gives {}. Not signed: the node may have reported your coins' \
+             amounts wrongly.",
+            ckb_amount(expected),
+            fee_rate,
+            ckb_amount(summary.fee)
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +406,136 @@ mod tests {
             warned[0].value.contains("0.50000001 CKB"),
             "{}",
             warned[0].value
+        );
+    }
+
+    // ── pre_sign_check ──
+
+    use ckb_sdk::constants::DAO_TYPE_HASH;
+    use ckb_types::{
+        bytes::Bytes,
+        core::{ScriptHashType, TransactionBuilder},
+        packed::{CellInput, CellOutput, OutPoint},
+    };
+
+    /// A lock script made of `fill`, standing for one account.
+    fn lock(fill: u8) -> Script {
+        Script::new_builder()
+            .code_hash([fill; 32].pack())
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![fill; 32]).pack())
+            .build()
+    }
+
+    /// A 300 CKB coin of `owner`, with `type_script` and `data`.
+    fn coin(owner: Script, type_script: Option<Script>, data: Vec<u8>) -> (CellOutput, Vec<u8>) {
+        let output = CellOutput::new_builder()
+            .capacity(300 * 100_000_000u64)
+            .lock(owner)
+            .type_(type_script.pack())
+            .build();
+        (output, data)
+    }
+
+    /// A transaction spending `coin`, sending 100 CKB to someone else with
+    /// change back, and that coin as fetched for signing.
+    fn spending(coin: (CellOutput, Vec<u8>)) -> (TransactionView, Vec<MockInput>) {
+        let (output, data) = coin;
+        let input = CellInput::new(OutPoint::new([1u8; 32].pack(), 0), 0);
+        let tx = TransactionBuilder::default()
+            .input(input.clone())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(100 * 100_000_000u64)
+                    .lock(lock(2))
+                    .build(),
+            )
+            .output_data(Bytes::new().pack())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(199 * 100_000_000u64)
+                    .lock(lock(1))
+                    .build(),
+            )
+            .output_data(Bytes::new().pack())
+            .witness(Bytes::from(vec![0u8; 100]).pack())
+            .build();
+        let input_cells = vec![MockInput {
+            input,
+            output,
+            data: Bytes::from(data),
+            header: None,
+        }];
+        (tx, input_cells)
+    }
+
+    /// The Nervos DAO's type script.
+    fn dao() -> Script {
+        Script::new_builder()
+            .code_hash(DAO_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .build()
+    }
+
+    /// A built transaction should be refused when its fee is more than its
+    /// fee rate gives for its size, and pass at exactly that.
+    ///
+    /// A node that lies about the coins while the wallet builds can leave the
+    /// outputs too small, and the difference becomes fee: the transaction is
+    /// still valid and the chain takes it. The fee rate is the user's own, so
+    /// the fee it gives is the most they agreed to pay. 1234 shannons per
+    /// 1000 bytes makes the rounding matter: the most allowed is rounded up.
+    #[test]
+    fn built_transaction_is_refused_when_its_fee_is_more_than_its_rate_gives() {
+        let account = lock(1);
+        let (tx, input_cells) = spending(coin(account.clone(), None, vec![]));
+        let size = tx.data().as_reader().serialized_size_in_block() as u64;
+        let most = (1234 * size).div_ceil(1000);
+        let fee = |fee| TxSummary { fee, ..paying(0) };
+
+        let at_most = pre_sign_check(&tx, &input_cells, &account, &fee(most), 1234);
+        let over = pre_sign_check(&tx, &input_cells, &account, &fee(most + 1), 1234);
+
+        assert_eq!(at_most, Ok(()));
+        assert!(over.is_err());
+    }
+
+    /// A built transaction should be refused when it spends a coin that isn't
+    /// the account's, or that carries a token or data; the account's plain
+    /// and Nervos DAO coins pass.
+    ///
+    /// A node that hides a coin's token or data gets it spent as plain CKB,
+    /// and the token or data is gone, with a normal fee. Only the coins
+    /// fetched for signing, the ones the signature covers, show what is really
+    /// spent.
+    #[test]
+    fn built_transaction_is_refused_when_it_spends_a_coin_it_should_not() {
+        let account = lock(1);
+        let token = Script::new_builder()
+            .code_hash([9u8; 32].pack())
+            .hash_type(ScriptHashType::Type)
+            .build();
+        let check = |coin| {
+            let (tx, input_cells) = spending(coin);
+            pre_sign_check(&tx, &input_cells, &account, &paying(0), 1000)
+        };
+
+        assert_eq!(check(coin(account.clone(), None, vec![])), Ok(()));
+        assert_eq!(
+            check(coin(account.clone(), Some(dao()), vec![0; 8])),
+            Ok(())
+        );
+        assert!(
+            check(coin(lock(3), None, vec![])).is_err(),
+            "someone else's coin"
+        );
+        assert!(
+            check(coin(account.clone(), Some(token), vec![1; 16])).is_err(),
+            "a token"
+        );
+        assert!(
+            check(coin(account.clone(), None, vec![1; 4])).is_err(),
+            "data"
         );
     }
 }

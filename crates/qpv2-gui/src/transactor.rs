@@ -324,6 +324,7 @@ impl App {
                     // Only completing a DAO withdrawal needs headers.
                     Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -437,6 +438,7 @@ impl App {
                     // Only completing a DAO withdrawal needs headers.
                     Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -513,6 +515,7 @@ impl App {
                     // Only completing a DAO withdrawal needs headers.
                     Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -587,6 +590,7 @@ impl App {
                     input_cells,
                     headers,
                     lock_args,
+                    fee_rate,
                 ))
             })();
 

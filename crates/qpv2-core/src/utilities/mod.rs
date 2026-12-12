@@ -10,10 +10,30 @@ pub(crate) use qp_keys::{entropy_to_seed_phrase, seed_phrase_to_entropy};
 pub use qr_lock_kit::{compute_signing_message, get_ckb_tx_message_all};
 
 use crate::SecureString;
-use ckb_sdk::{Address, AddressPayload, NetworkType};
-use ckb_types::packed::Script;
+use ckb_sdk::{constants::DAO_TYPE_HASH, Address, AddressPayload, NetworkType};
+use ckb_types::{
+    core::ScriptHashType,
+    packed::{CellOutput, Script},
+    prelude::*,
+};
 #[cfg(test)]
 mod tests;
+
+/// Whether a cell is plain (no type script, no data) or a Nervos DAO cell
+/// (the DAO's type script and 8 bytes of data): the only kinds this wallet
+/// spends or creates.
+pub(crate) fn is_plain_or_dao(output: &CellOutput, data: &[u8]) -> bool {
+    match output.type_().to_opt() {
+        None => data.is_empty(),
+        Some(type_script) => {
+            let dao = Script::new_builder()
+                .code_hash(DAO_TYPE_HASH.pack())
+                .hash_type(ScriptHashType::Type)
+                .build();
+            type_script == dao && data.len() == 8
+        }
+    }
+}
 
 /// A lock script as its full CKB address.
 ///

@@ -1185,6 +1185,7 @@ fn write_signing_request(
     account: &qpv2_core::types::SphincsPlusAccount,
     metadata: qpv2_core::types::SigningMetadata,
     needs_headers: bool,
+    fee_rate: u64,
     path: &str,
 ) -> Result<(), String> {
     eprintln!("Fetching input cells...");
@@ -1211,6 +1212,15 @@ fn write_signing_request(
         &headers,
     )
     .map_err(|e| format!("Failed to build signing request: {}", e))?;
+    // The co-signers don't know the fee rate it was built with, so this is
+    // the one place the fee can be held to it.
+    qpv2_core::types::pre_sign_check(
+        unsigned_tx,
+        &input_cells,
+        &account.config().lock_script(qp_client.is_mainnet()),
+        request.summary(),
+        fee_rate,
+    )?;
 
     let message = request.signing_message().to_string();
     save_multisig_tx(path, &qpv2_core::types::PartiallySignedTx::new(request))?;
@@ -1241,6 +1251,7 @@ fn confirm_and_sign(
     qp_client: &ckb_node::QpClient,
     unsigned_tx: ckb_types::core::TransactionView,
     needs_headers: bool,
+    fee_rate: u64,
     purpose: &str,
 ) -> Result<ckb_types::core::TransactionView, String> {
     eprintln!("Fetching input cells...");
@@ -1257,11 +1268,12 @@ fn confirm_and_sign(
     };
 
     let is_mainnet = qp_client.is_mainnet();
+    let sender_lock = account.config().lock_script(is_mainnet);
     let summary = qpv2_core::types::summarize_transaction(
         &unsigned_tx,
         &input_cells,
         &headers,
-        &account.config().lock_script(is_mainnet),
+        &sender_lock,
         is_mainnet,
     )
     .map_err(|e| {
@@ -1270,6 +1282,7 @@ fn confirm_and_sign(
             e
         )
     })?;
+    qpv2_core::types::pre_sign_check(&unsigned_tx, &input_cells, &sender_lock, &summary, fee_rate)?;
     print_tx_summary(is_mainnet, &summary.lines_for("this account"));
     // Asked before the unlock, which may be a fingerprint prompt that opens
     // at once: a finger already on the sensor would approve the transaction
@@ -1535,7 +1548,15 @@ fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
             amount_ckb: Some(amount.to_string()),
             tx_type: "DAO deposit".to_string(),
         };
-        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
+        );
     }
 
     let signed_tx = confirm_and_sign(
@@ -1544,6 +1565,7 @@ fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
         &qp_client,
         unsigned_tx,
         false,
+        fee_rate,
         "deposit into Nervos DAO",
     )?;
 
@@ -1584,7 +1606,15 @@ fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), St
             amount_ckb: None,
             tx_type: "DAO prepare".to_string(),
         };
-        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
+        );
     }
 
     let signed_tx = confirm_and_sign(
@@ -1593,6 +1623,7 @@ fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), St
         &qp_client,
         unsigned_tx,
         false,
+        fee_rate,
         "request a DAO withdrawal",
     )?;
 
@@ -1633,7 +1664,15 @@ fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), S
             amount_ckb: None,
             tx_type: "DAO withdraw".to_string(),
         };
-        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, true, path);
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            true,
+            fee_rate,
+            path,
+        );
     }
 
     // The interest a withdrawal pays out comes from its two headers.
@@ -1643,6 +1682,7 @@ fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), S
         &qp_client,
         unsigned_tx,
         true,
+        fee_rate,
         "complete the DAO withdrawal",
     )?;
 
@@ -1703,7 +1743,15 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
             amount_ckb: Some(amount.to_string()),
             tx_type: "Transfer".to_string(),
         };
-        return write_signing_request(&qp_client, &unsigned_tx, &account, metadata, false, path);
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
+        );
     }
 
     let signed_tx = confirm_and_sign(
@@ -1712,6 +1760,7 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
         &qp_client,
         unsigned_tx,
         false,
+        fee_rate,
         "sign and send the transfer",
     )?;
 

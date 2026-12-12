@@ -5,12 +5,11 @@
 //! `tx_summary.rs`.
 
 use crate::types::{summarize_transaction, MultisigConfig, Signer, TxSummary};
-use crate::utilities::compute_signing_message;
+use crate::utilities::{compute_signing_message, is_plain_or_dao};
 use ckb_mock_tx_types::{MockInput, ReprMockInput};
-use ckb_sdk::constants::DAO_TYPE_HASH;
 use ckb_types::{
-    core::{HeaderView, ScriptHashType, TransactionView},
-    packed::{Byte32, CellOutput, Script},
+    core::{HeaderView, TransactionView},
+    packed::Byte32,
     prelude::*,
     H256,
 };
@@ -266,21 +265,6 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
     }
 }
 
-/// Whether a cell is plain (no type script, no data) or a Nervos DAO cell
-/// (the DAO's type script and 8 bytes of data).
-fn is_plain_or_dao(output: &CellOutput, data: &[u8]) -> bool {
-    match output.type_().to_opt() {
-        None => data.is_empty(),
-        Some(type_script) => {
-            let dao = Script::new_builder()
-                .code_hash(DAO_TYPE_HASH.pack())
-                .hash_type(ScriptHashType::Type)
-                .build();
-            type_script == dao && data.len() == 8
-        }
-    }
-}
-
 impl From<SigningRequest> for ReprSigningRequest {
     fn from(request: SigningRequest) -> Self {
         ReprSigningRequest {
@@ -400,9 +384,10 @@ mod tests {
     mod signing_request {
         use super::*;
         use crate::constants::{CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE};
+        use ckb_sdk::constants::DAO_TYPE_HASH;
         use ckb_types::{
             bytes::Bytes,
-            core::{EpochNumberWithFraction, HeaderBuilder, TransactionBuilder},
+            core::{EpochNumberWithFraction, HeaderBuilder, ScriptHashType, TransactionBuilder},
             packed::{CellInput, CellOutput, OutPoint, Script, WitnessArgs},
         };
 
