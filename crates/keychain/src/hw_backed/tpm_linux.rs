@@ -7,15 +7,18 @@
 //! (Private + Public) are persisted to disk alongside the wallet files.
 //!
 //! On unlock, the SRK is recreated, the blobs are loaded with
-//! `TPM2_Load`, and `TPM2_Unseal` returns the 32 bytes. The key never
-//! leaves the TPM in plaintext except during the unseal operation, and
-//! the sealed blob is useless on another machine.
+//! `TPM2_Load`, and `TPM2_Unseal` returns the 32 bytes. The sealed blob
+//! is useless on another machine.
 //!
 //! A PIN is required for both seal and unseal. The PIN is expanded through
 //! HKDF to a 32-byte value (see `utils`), which is set as the TPM
 //! object's authValue during `TPM2_Create` and verified on-chip during
 //! `TPM2_Unseal`. Failed PIN attempts count toward the TPM's dictionary
 //! attack lockout.
+//!
+//! Sealing and unsealing run in a session salted with the SRK, with
+//! parameter encryption both ways, so the key and the PIN-derived value
+//! cross the CPU-TPM bus encrypted (see `execute_with_salted_session`).
 //!
 //! Requires `/dev/tpmrm0` (kernel resource manager).
 
@@ -25,8 +28,9 @@ use qpv2_core::SecureVec;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tss_esapi::{
-    attributes::ObjectAttributesBuilder,
-    handles::KeyHandle,
+    attributes::{ObjectAttributesBuilder, SessionAttributesBuilder},
+    constants::SessionType,
+    handles::{KeyHandle, SessionHandle},
     interface_types::{
         algorithm::{HashingAlgorithm, PublicAlgorithm},
         key_bits::RsaKeyBits,
@@ -35,11 +39,11 @@ use tss_esapi::{
     structures::{
         Auth, KeyedHashScheme, Private, Public, PublicBuilder, PublicKeyRsa,
         PublicKeyedHashParameters, PublicRsaParametersBuilder, RsaExponent, SensitiveData,
-        SymmetricDefinitionObject,
+        SymmetricDefinition, SymmetricDefinitionObject,
     },
     tcti_ldr::TctiNameConf,
     traits::{Marshall, UnMarshall},
-    Context,
+    Context, WrapperErrorKind,
 };
 
 const SEALED_BLOB_FILE: &str = "tpm_sealed_blob.bin";
@@ -119,6 +123,51 @@ fn create_srk(context: &mut Context) -> Result<KeyHandle, String> {
         .map_err(|e| format!("Failed to create SRK: {}.", e))
 }
 
+/// Runs `f` in an HMAC session salted with the SRK, with parameter
+/// encryption on the command and the response. The salt is sent encrypted to
+/// the SRK, whose private half never leaves the TPM, so someone recording the
+/// CPU-TPM bus can't derive the session key: the sealed key can't be read
+/// from the recording, nor the PIN guessed from it.
+///
+/// That holds only against today's computers. The salt is encrypted with
+/// RSA-2048, which a quantum computer can break, so a recording kept until
+/// then would give up the key and let the PIN be guessed.
+///
+/// `execute_with_nullauth_session` is unsalted: its encryption key comes only
+/// from the authorized object's auth value and nonces sent in the clear. That
+/// is no protection at all under the SRK's empty auth, and at unseal only as
+/// much as the PIN (TCG, CPU to TPM Bus Protection Guidance, Table 1). It
+/// stays for commands that carry no secret.
+fn execute_with_salted_session<T>(
+    context: &mut Context,
+    srk_handle: KeyHandle,
+    f: impl FnOnce(&mut Context) -> tss_esapi::Result<T>,
+) -> tss_esapi::Result<T> {
+    let session = context
+        .start_auth_session(
+            Some(srk_handle),
+            None,
+            None,
+            SessionType::Hmac,
+            SymmetricDefinition::AES_256_CFB,
+            HashingAlgorithm::Sha256,
+        )?
+        .ok_or(tss_esapi::Error::WrapperError(
+            WrapperErrorKind::WrongValueFromTpm,
+        ))?;
+    let (attributes, mask) = SessionAttributesBuilder::new()
+        .with_decrypt(true)
+        .with_encrypt(true)
+        .build();
+    let result = context
+        .tr_sess_set_attributes(session, attributes, mask)
+        .and_then(|()| context.execute_with_session(Some(session), f));
+    context
+        .flush_context(SessionHandle::from(session).into())
+        .ok();
+    result
+}
+
 pub fn store_key(wallet_id: u32, key: &[u8]) -> Result<(), String> {
     if key.len() != KEY_LEN {
         return Err(format!("Expected {KEY_LEN}-byte key, got {}.", key.len()));
@@ -153,18 +202,17 @@ fn seal_to_srk(
     let sensitive = SensitiveData::try_from(key.to_vec())
         .map_err(|e| format!("Invalid sensitive data: {}.", e))?;
 
-    let result = context
-        .execute_with_nullauth_session(|ctx| {
-            ctx.create(
-                srk_handle,
-                sealed_object_template(),
-                Some(auth),
-                Some(sensitive),
-                None,
-                None,
-            )
-        })
-        .map_err(|e| format!("Failed to seal key: {}.", e))?;
+    let result = execute_with_salted_session(context, srk_handle, |ctx| {
+        ctx.create(
+            srk_handle,
+            sealed_object_template(),
+            Some(auth),
+            Some(sensitive),
+            None,
+            None,
+        )
+    })
+    .map_err(|e| format!("Failed to seal key: {}.", e))?;
 
     let private_bytes: Vec<u8> = result.out_private.to_vec();
     let public_bytes = result
@@ -211,9 +259,9 @@ fn load_and_unseal(
         .tr_set_auth(loaded.into(), auth)
         .map_err(|e| format!("Failed to set auth: {}.", e))?;
 
-    let unseal_result = context
-        .execute_with_nullauth_session(|ctx| ctx.unseal(loaded.into()))
-        .map_err(|e| format!("Failed to unseal key: {}.", e));
+    let unseal_result =
+        execute_with_salted_session(context, srk_handle, |ctx| ctx.unseal(loaded.into()))
+            .map_err(|e| format!("Failed to unseal key: {}.", e));
     context.flush_context(loaded.into()).ok();
     let recovered = unseal_result?;
 
