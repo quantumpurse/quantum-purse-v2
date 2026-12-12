@@ -63,6 +63,20 @@ pub fn fetch_input_cells(
             NodeManagerError::RpcError(format!("Input transaction {} has no data.", tx_hash))
         })?;
 
+        // A node can return any transaction it likes; only one has this hash.
+        // Checked here, the coins every caller reads are the real ones, even
+        // where something other than these coins is signed, as on a Trezor.
+        let recomputed: H256 = ckb_types::packed::Transaction::from(prev_tx_view.inner.clone())
+            .calc_tx_hash()
+            .unpack();
+        if recomputed != tx_hash {
+            return Err(NodeManagerError::RpcError(format!(
+                "The node returned a different transaction for input transaction {}: its \
+                 contents hash to {}. Refusing to use it.",
+                tx_hash, recomputed
+            )));
+        }
+
         let output = prev_tx_view
             .inner
             .outputs
