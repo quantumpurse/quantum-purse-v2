@@ -7,13 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.0.0-rc.8] - 2026-12-13
 
 ### Upgrading from RC7
+Your funds stay safe as long as you keep your seed phrase: keys and addresses don't change. What changes is how accounts are saved, how multisig transactions pass between signers, and how a multisig orders its signers: by the index each is given, where RC7 sorted them alphabetically by public key.
+
 - RC7 was a pre-release, and this release doesn't convert its data.
 - A wallet with accounts saved by RC7 doesn't open, and multisig requests and responses made by RC7 can't be opened.
-- The encrypted seed, wallet names, unlock methods, transaction history and node settings still work, and re-importing a seed phrase gives the same addresses.
-- Before upgrading, finish or abandon every RC7 multisig transaction, back up each seed phrase, and note each multisig's signers in order, threshold and required first signers.
-- After upgrading, export any seed phrase not backed up with `qp wallet export <name>`, then delete the old wallet with `qp wallet delete <name>`.
-- Import the seed phrase again with the same SPHINCS+ variant (and `--v1` if it came from Quantum Purse v1), add the same accounts, and re-create each multisig with the same signers, order and settings.
-- Create Trezor wallets again and re-add their accounts from the device.
+- The encrypted seed, wallet names, unlock methods, transaction history and node settings still work, and accounts added again get the same addresses.
+- Before upgrading, finish or abandon every RC7 multisig transaction, back up each seed phrase, and note each multisig's signers' public keys in alphabetical order, threshold and required first signers.
+- For extra safety, you can also move the funds out of each multisig account to a single-sig account on RC7, with the co-signers signing, and move them back once the multisig is re-created.
+- After upgrading, close the app and delete `accounts.json` and `multisig_accounts.json` from the wallet's folder, `quantum-purse/wallets/<wallet id>/` in the system data folder (`~/Library/Application Support` on macOS, `~/.local/share` on Linux, `%APPDATA%` on Windows).
+- Then open the wallet, add as many accounts as before, and re-create each multisig with the same signers in that alphabetical order and the same settings; the seed and unlock method stay as they were.
+- Exporting the seed phrase with `qp wallet export <name>`, deleting the wallet and importing the phrase again also works, but sets up its unlock method anew.
 
 ### Added
 - Signers pass one multisig transaction file around, sign it and merge copies, following the BIP 174 (PSBT) pattern.
