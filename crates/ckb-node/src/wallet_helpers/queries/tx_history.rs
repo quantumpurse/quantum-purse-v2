@@ -1,9 +1,8 @@
 //! Transaction history queries for QuantumPurse lock scripts.
 
-use crate::client::QpClient;
+use crate::client::{Pager, QpClient};
 use crate::error::NodeManagerError;
 use crate::wallet_helpers::utils::build_qr_lock_script;
-use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::rpc::ckb_indexer::{Order, ScriptType, SearchKey, SearchKeyFilter, Tx};
 
 /// Queries all transactions for a Quantum Resistant lock script via the indexer.
@@ -43,11 +42,12 @@ pub fn fetch_recent_transactions(
     // Paginate through results (newest first).
     let page_size = 100;
     let mut all_txs = Vec::new();
-    let mut cursor: Option<JsonBytes> = None;
+    let mut pager = Pager::new(|cursor| {
+        qp_client.get_transactions(search_key.clone(), Order::Desc, page_size, cursor)
+    });
 
     loop {
-        let page =
-            qp_client.get_transactions(search_key.clone(), Order::Desc, page_size, cursor)?;
+        let page = pager.next_page()?;
         let is_last = page.objects.len() < page_size as usize;
         all_txs.extend(page.objects);
 
@@ -61,7 +61,6 @@ pub fn fetch_recent_transactions(
         if is_last {
             break;
         }
-        cursor = Some(page.last_cursor);
     }
 
     Ok(all_txs)

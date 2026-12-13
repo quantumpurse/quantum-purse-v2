@@ -46,11 +46,13 @@ pub(crate) fn send_error(e: ckb_sdk::RpcError) -> NodeManagerError {
 mod dao_rate;
 mod full;
 mod light;
+mod pagination;
 
 pub(crate) use dao_rate::check_accumulated_rate;
 use dao_rate::RateCheckedHeaderDepResolver;
 pub use full::FullNodeClient;
 pub(crate) use light::LightClient;
+pub(crate) use pagination::Pager;
 
 /// Total-request timeout for every JSON-RPC call.
 ///

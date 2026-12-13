@@ -9,6 +9,7 @@
 //! is identical.
 
 use std::any::Any;
+use std::collections::HashSet;
 
 use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::rpc::ckb_indexer::{
@@ -17,10 +18,10 @@ use ckb_sdk::rpc::ckb_indexer::{
 use ckb_sdk::rpc::{CkbRpcClient, ResponseFormatGetter};
 use ckb_sdk::traits::{
     CellCollector, CellQueryOptions, DefaultCellCollector, DefaultHeaderDepResolver,
-    DefaultTransactionDependencyProvider, HeaderDepResolver, LiveCell,
+    DefaultTransactionDependencyProvider, HeaderDepResolver, LiveCell, QueryOrder,
     TransactionDependencyProvider,
 };
-use ckb_types::H256;
+use ckb_types::{prelude::*, H256};
 
 use crate::config::NetworkType;
 use crate::error::NodeManagerError;
@@ -282,10 +283,49 @@ impl UnifiedClient for FullNodeClient {
     }
 
     fn collect_cells(&self, query: &CellQueryOptions) -> Result<Vec<LiveCell>, NodeManagerError> {
-        let mut collector = self.timed_cell_collector();
-        let (cells, _) = collector
-            .collect_live_cells(query, false)
+        // ckb-sdk's `DefaultCellCollector` pages until the node sends an empty
+        // page, so a node that never does would keep it asking forever. This
+        // is the same collection, with `Pager` bounding the pages.
+        self.timed_cell_collector()
+            .check_ckb_chain()
             .map_err(|e| NodeManagerError::RpcError(e.to_string()))?;
+        let max_mature_number = ckb_sdk::util::get_max_mature_number(&self.client)
+            .map_err(NodeManagerError::RpcError)?;
+        let search_key = SearchKey::from(query.clone());
+        let order = match query.order {
+            QueryOrder::Asc => Order::Asc,
+            QueryOrder::Desc => Order::Desc,
+        };
+
+        let page_size: u32 = 100;
+        let mut pager = super::Pager::new(|cursor| {
+            self.client
+                .get_cells(search_key.clone(), order.clone(), page_size.into(), cursor)
+                .map_err(|e| NodeManagerError::RpcError(e.to_string()))
+        });
+        let mut seen = HashSet::new();
+        let mut cells = Vec::new();
+        let mut total_capacity: u64 = 0;
+        loop {
+            let page = pager.next_page()?;
+            if page.objects.is_empty() {
+                break;
+            }
+            for cell in page.objects {
+                let cell = LiveCell::from(cell);
+                if !query.match_cell(&cell, max_mature_number)
+                    || !seen.insert(cell.out_point.clone())
+                {
+                    continue;
+                }
+                let capacity: u64 = cell.output.capacity().unpack();
+                total_capacity = total_capacity.saturating_add(capacity);
+                cells.push(cell);
+                if total_capacity >= query.min_total_capacity {
+                    return Ok(cells);
+                }
+            }
+        }
         Ok(cells)
     }
 
