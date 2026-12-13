@@ -77,6 +77,11 @@ jobs:
         toolchain: stable
         targets: ${{ matrix.target }}
 
+    # rust-toolchain.toml pins the Rust version, so cargo builds with that one
+    # rather than the stable one above, and the target must be added to it.
+    - name: Add the build target to the pinned toolchain
+      run: rustup target add ${{ matrix.target }}
+
     - name: Install system dependencies (Linux)
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libtss2-dev libudev-dev
@@ -113,6 +118,10 @@ jobs:
       with:
         toolchain: stable
         targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+    # As in the CLI job: cargo builds with the version rust-toolchain.toml pins.
+    - name: Add the build targets to the pinned toolchain
+      run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
     - name: Build for Apple Silicon
       run: cargo build --release --locked --target aarch64-apple-darwin
