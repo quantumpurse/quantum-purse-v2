@@ -303,7 +303,11 @@ jobs:
   build-gui-linux:
     name: Build Linux GUI
     needs: create-release
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the vendored light client's RocksDB uses
+    # uint64_t without including <cstdint>, which newer GCC releases no longer
+    # pull in for it. An older Ubuntu also keeps the binaries running on older
+    # Linux systems, since they need a glibc no newer than the one built with.
+    runs-on: ubuntu-24.04
     steps:
     - name: Checkout code
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
