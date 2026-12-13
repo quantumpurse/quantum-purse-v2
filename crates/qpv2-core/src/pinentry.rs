@@ -142,11 +142,32 @@ pub fn prompt_seed_phrase(variant: crate::types::SpxVariant) -> Result<SecureStr
     ))
 }
 
-/// Open a password dialog with a confirmation field. pinentry's
-/// `SETREPEAT` makes the binary itself enforce match — we receive a
-/// single `SecretString` only after both fields agree. `mismatch_error`
-/// is what the dialog shows in-place when they don't.
+/// Asks for a new password or PIN and its confirmation, and returns it once
+/// the two match. `mismatch_error` is shown when they don't.
+///
+/// On macOS and Linux one dialog asks for both, through pinentry's
+/// `SETREPEAT`. pinentry-w32 ignores `SETREPEAT` and returns the first entry
+/// as if it were confirmed, and the pinentry crate doesn't check that the
+/// dialog asked twice, so on Windows two dialogs ask and the entries are
+/// compared here. A typo would otherwise lock the wallet under a value the
+/// user never meant.
 pub fn prompt_password_with_confirmation(
+    description: &str,
+    prompt: &str,
+    confirm_prompt: &str,
+    mismatch_error: &str,
+) -> Result<SecureString, String> {
+    if cfg!(target_os = "windows") {
+        confirm_in_two_dialogs(description, prompt, confirm_prompt, mismatch_error)
+    } else {
+        confirm_in_one_dialog(description, prompt, confirm_prompt, mismatch_error)
+    }
+}
+
+/// One dialog with a confirmation field: pinentry's `SETREPEAT` makes the
+/// binary itself enforce the match, and `mismatch_error` is what it shows
+/// in-place when the fields differ.
+fn confirm_in_one_dialog(
     description: &str,
     prompt: &str,
     confirm_prompt: &str,
@@ -167,6 +188,42 @@ pub fn prompt_password_with_confirmation(
     Ok(SecureString::from_string(
         secret.expose_secret().to_string(),
     ))
+}
+
+/// This is because the pinentry-w32 binary ignores `SETREPEAT` and returns the first entry
+/// as if it were confirmed. The pinentry crate doesn't check that the dialog asked twice,
+/// so on Windows two dialogs ask and the entries are compared here.
+fn confirm_in_two_dialogs(
+    description: &str,
+    prompt: &str,
+    confirm_prompt: &str,
+    mismatch_error: &str,
+) -> Result<SecureString, String> {
+    let path = pinentry_path()?;
+    let ask = |description: &str, prompt: &str, ok: &str, error: Option<&str>| {
+        let mut input = PassphraseInput::with_binary(&path)
+            .ok_or_else(|| format!("{} not executable at {}", PINENTRY_NAME, path.display()))?;
+        input
+            .with_title("Quantum Purse")
+            .with_description(description)
+            .with_prompt(prompt)
+            .with_ok(ok)
+            .with_cancel("Cancel");
+        if let Some(error) = error {
+            input.with_error(error);
+        }
+        input.interact().map_err(map_err)
+    };
+
+    let mut error = None;
+    loop {
+        let first = ask(description, prompt, "Next", error)?;
+        let second = ask("Enter it again to confirm.", confirm_prompt, "Create", None)?;
+        if first.expose_secret() == second.expose_secret() {
+            return Ok(SecureString::from_string(first.expose_secret().to_string()));
+        }
+        error = Some(mismatch_error);
+    }
 }
 
 /// Display a seed phrase in a one-button pinentry dialog.
