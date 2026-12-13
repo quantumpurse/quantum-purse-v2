@@ -86,6 +86,9 @@ case "$TARGET" in
 		fi
 		;;
 	gui)
+		if [ -n "$PROFILE_PATH" ]; then
+			./crates/qpv2-gui/scripts/validate-profile.sh "$PROFILE_PATH"
+		fi
 		if [ "$RELEASE" = true ]; then
 			./crates/qpv2-gui/scripts/bundle-macos.sh --release --profile "$PROFILE_PATH"
 			if [ "$SIGN" = true ]; then

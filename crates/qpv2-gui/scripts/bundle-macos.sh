@@ -52,10 +52,10 @@ CARGO_FLAGS="$CARGO_FLAGS $LOCKED_FLAG"
 TARGET_DIR="$PROJECT_ROOT/target/$BUILD_TYPE"
 APP_BUNDLE="$TARGET_DIR/$APP_NAME.app"
 
-# Validate the provisioning profile.
-if [ -n "$PROFILE_PATH" ]; then
-	"$SCRIPT_DIR/validate-profile.sh" "$PROFILE_PATH"
-fi
+# The profile is only embedded here. Its check (validate-profile.sh) is the
+# caller's: it needs the signing certificate, which the release's build
+# machine deliberately doesn't have. build.sh runs it locally, and the
+# release workflow's sign job runs it there.
 
 # ── Build pinentry ────────────────────────────────────────────────
 
