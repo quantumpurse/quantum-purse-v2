@@ -43,9 +43,12 @@ pub(crate) fn send_error(e: ckb_sdk::RpcError) -> NodeManagerError {
     }
 }
 
+mod dao_rate;
 mod full;
 mod light;
 
+pub(crate) use dao_rate::check_accumulated_rate;
+use dao_rate::RateCheckedHeaderDepResolver;
 pub use full::FullNodeClient;
 pub(crate) use light::LightClient;
 
@@ -409,9 +412,12 @@ impl QpClient {
     }
 
     /// Returns a fresh ckb-sdk `HeaderDepResolver` bound to the active backend,
-    /// for tx builders that consume `&dyn HeaderDepResolver`.
+    /// for tx builders that consume `&dyn HeaderDepResolver`. It refuses a
+    /// header with a zero DAO rate (see [`check_accumulated_rate`]).
     pub fn header_dep_resolver(&self) -> Box<dyn HeaderDepResolver> {
-        self.unified_client.header_dep_resolver()
+        Box::new(RateCheckedHeaderDepResolver(
+            self.unified_client.header_dep_resolver(),
+        ))
     }
 
     /// Returns a fresh ckb-sdk `TransactionDependencyProvider` bound to the

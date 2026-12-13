@@ -3,7 +3,7 @@
 //! show it for every transaction they build or open, single-sig or
 //! multisig, before the user approves it.
 
-use crate::utilities::{address_of, is_plain_or_dao};
+use crate::utilities::{accumulated_rate, address_of, is_plain_or_dao};
 use ckb_mock_tx_types::MockInput;
 use ckb_types::{
     core::{Capacity, HeaderView, TransactionView},
@@ -306,14 +306,6 @@ fn withdrawal_interest(
     maximum.checked_sub(capacity).ok_or_else(|| {
         "The withdrawal request's header has a lower rate than the deposit's.".to_string()
     })
-}
-
-/// A header's accumulated rate: bytes 8 to 16 of its 32-byte DAO field.
-fn accumulated_rate(header: &HeaderView) -> u64 {
-    let dao: [u8; 32] = header.dao().unpack();
-    let mut rate = [0u8; 8];
-    rate.copy_from_slice(&dao[8..16]);
-    u64::from_le_bytes(rate)
 }
 
 /// A node might lie to the wallet about how much its coins hold, raising the

@@ -7,6 +7,10 @@ license = "MIT"
 
 [dependencies]
 qpv2-core = { path = "../qpv2-core" }
+# Both are needed to implement ckb-sdk's async `HeaderDepResolver` trait,
+# and both are already in the build through ckb-sdk.
+anyhow = "1.0.102"
+async-trait = "0.1"
 ckb-jsonrpc-types = { workspace = true }
 ckb-sdk = { workspace = true, features = ["native-tls-vendored"] }
 ckb-types = { workspace = true }

@@ -1187,6 +1187,8 @@ dependencies = [
 name = "ckb-node"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "byteorder",
  "ckb-jsonrpc-types",
  "ckb-mock-tx-types",

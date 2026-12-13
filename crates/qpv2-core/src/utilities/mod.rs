@@ -12,12 +12,21 @@ pub use qr_lock_kit::{compute_signing_message, get_ckb_tx_message_all};
 use crate::SecureString;
 use ckb_sdk::{constants::DAO_TYPE_HASH, Address, AddressPayload, NetworkType};
 use ckb_types::{
-    core::ScriptHashType,
+    core::{HeaderView, ScriptHashType},
     packed::{CellOutput, Script},
     prelude::*,
 };
 #[cfg(test)]
 mod tests;
+
+/// A header's Nervos DAO accumulated rate: bytes 8 to 16 of its 32-byte DAO
+/// field.
+pub fn accumulated_rate(header: &HeaderView) -> u64 {
+    let dao: [u8; 32] = header.dao().unpack();
+    let mut rate = [0u8; 8];
+    rate.copy_from_slice(&dao[8..16]);
+    u64::from_le_bytes(rate)
+}
 
 /// Whether a cell is plain (no type script, no data) or a Nervos DAO cell
 /// (the DAO's type script and 8 bytes of data): the only kinds this wallet
