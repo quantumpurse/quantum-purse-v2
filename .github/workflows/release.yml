@@ -140,8 +140,15 @@ jobs:
 
   # ── GUI bundles ───────────────────────────────────────────────────
 
+  # The macOS app is built and signed in two jobs, so on two machines.
+  # Building runs the build script of every dependency, and none of that code
+  # may share a machine with the Developer ID key: it could sign its own
+  # software with it, or plant a program that a later step hands the key to.
+  # The build job has no signing secrets; the sign job runs only this repo's
+  # scripts and Apple's tools, on a fresh machine the build job can't touch.
+
   build-gui-macos:
-    name: Build macOS GUI (.app signed + notarized)
+    name: Build macOS GUI (.app, unsigned)
     needs: create-release
     runs-on: macos-latest
     steps:
@@ -158,6 +165,54 @@ jobs:
 
     - name: Install build dependencies
       run: brew install automake gettext
+
+    # The provisioning profile isn't a signing secret: it ships inside the app.
+    - name: Bundle app
+      env:
+        APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+      run: |
+        if [ -z "$APPLE_PROVISIONING_PROFILE_BASE64" ]; then
+          echo "ERROR: APPLE_PROVISIONING_PROFILE_BASE64 is not configured."
+          echo "       Without it the app ships without Touch ID support."
+          exit 1
+        fi
+        PROFILE_PATH="$RUNNER_TEMP/qpv2.provisionprofile"
+        echo "$APPLE_PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PROFILE_PATH"
+        crates/qpv2-gui/scripts/bundle-macos.sh --release --locked --profile "$PROFILE_PATH"
+
+    # A tarball keeps the bundle's file permissions and links intact.
+    - name: Pack unsigned app
+      run: |
+        cd target/release
+        tar -czf qpv2-unsigned.tar.gz qpv2.app
+
+    - name: Hand the unsigned app to the sign job
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # https://github.com/actions/upload-artifact/commit/cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: qpv2-macos-unsigned
+        path: target/release/qpv2-unsigned.tar.gz
+        if-no-files-found: error
+        retention-days: 1
+
+  sign-gui-macos:
+    name: Sign macOS GUI (.app signed + notarized)
+    needs: [create-release, build-gui-macos]
+    runs-on: macos-latest
+    steps:
+    # Only this repo's own scripts are needed here, so no submodules.
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # https://github.com/actions/checkout/commit/11d5960a326750d5838078e36cf38b85af677262
+
+    - name: Receive the unsigned app
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # https://github.com/actions/download-artifact/commit/9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: qpv2-macos-unsigned
+        path: ${{ runner.temp }}
+
+    - name: Unpack unsigned app
+      run: |
+        mkdir -p target/release
+        tar -xzf "$RUNNER_TEMP/qpv2-unsigned.tar.gz" -C target/release
 
     - name: Import Developer ID certificate
       env:
@@ -177,21 +232,16 @@ jobs:
         security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
         security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-    - name: Bundle app
+    - name: Validate provisioning profile
       env:
         APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
       run: |
-        if [ -z "$APPLE_PROVISIONING_PROFILE_BASE64" ]; then
-          echo "ERROR: APPLE_PROVISIONING_PROFILE_BASE64 is not configured."
-          echo "       Without it the app ships without Touch ID support."
-          exit 1
-        fi
         PROFILE_PATH="$RUNNER_TEMP/qpv2.provisionprofile"
         echo "$APPLE_PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PROFILE_PATH"
         # Expiry, profile type, App ID, entitlements and certificate match.
-        # None of these are caught by codesign or notarization.
+        # None of these are caught by codesign or notarization. It runs here
+        # because the certificate match needs the certificate in the keychain.
         crates/qpv2-gui/scripts/validate-profile.sh "$PROFILE_PATH"
-        crates/qpv2-gui/scripts/bundle-macos.sh --release --locked --profile "$PROFILE_PATH"
 
     - name: Sign app
       run: |
