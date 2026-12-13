@@ -25,5 +25,5 @@ ckb-types = "1"
 ckb-jsonrpc-types = "=1.2.1"
 ckb-sdk = "5.1.0"
 ckb-gen-types = { version = "1", default-features = false }
-ckb-hash = { version = "1", default-features = false, features = ["ckb-contract"] }
+ckb-hash = "1"
 ckb-mock-tx-types = "1"
