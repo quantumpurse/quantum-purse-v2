@@ -1,4 +1,6 @@
 pub mod errors;
+#[cfg(any(test, feature = "test-store"))]
+pub mod test;
 pub mod wallets;
 
 use super::types::{CipherPayload, SphincsPlusAccount, WalletInfo};
@@ -8,7 +10,28 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// In a test build, the folder of the running test's throwaway store, never
+/// the user's real one: see [`test`]. A test build is this crate's own
+/// tests, or another crate's tests that turn on the `test-store` feature.
+#[cfg(any(test, feature = "test-store"))]
 pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
+    Ok(test::current_dir())
+}
+
+#[cfg(not(any(test, feature = "test-store")))]
+pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
+    user_data_dir()
+}
+
+/// The user's real data folder, created if missing, and kept reachable by
+/// its owner only.
+///
+/// A test build compiles this but never calls it, and no test can: it is
+/// private to this module. It stays compiled there, marked as unused on
+/// purpose, because compiling it out would leave the `dirs` dependency with
+/// no user in that build, which cargo reports as an unused dependency.
+#[cfg_attr(any(test, feature = "test-store"), allow(dead_code))]
+fn user_data_dir() -> Result<PathBuf, KeyVaultDBError> {
     let base = dirs::data_dir().ok_or_else(|| {
         KeyVaultDBError::DatabaseError("Cannot determine platform data directory".to_string())
     })?;
@@ -17,6 +40,24 @@ pub fn get_data_dir() -> Result<PathBuf, KeyVaultDBError> {
 
     if !data_dir.exists() {
         fs::create_dir_all(&data_dir)?;
+    }
+
+    // The wallets' files inside are created readable by every user, so this
+    // folder is what keeps other users on the same machine out of them,
+    // whatever the folders above it allow. A folder that an earlier version
+    // left open to others is closed here too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&data_dir)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                KeyVaultDBError::IoError(format!(
+                    "Could not make {} private to its owner: {}",
+                    data_dir.display(),
+                    e
+                ))
+            })?;
+        }
     }
 
     Ok(data_dir)
@@ -88,19 +129,32 @@ fn load_singlesig(wallet_id: u32) -> Result<HashMap<String, SphincsPlusAccount>,
     Ok(accounts)
 }
 
+/// Refuses an account number that isn't the next one. Accounts are numbered
+/// in the order they're saved, and a single-sig account's number is also the
+/// key it derives, so a wrong number would sign with a key that doesn't match
+/// its address.
+fn check_next_index(given: u32, expected: usize) -> Result<(), KeyVaultDBError> {
+    if given as usize != expected {
+        return Err(KeyVaultDBError::DatabaseError(format!(
+            "An account numbered {} can't be saved: the expected account number is {}.",
+            given, expected
+        )));
+    }
+    Ok(())
+}
+
 pub fn add_singlesig_account(
     wallet_id: u32,
-    mut account: SphincsPlusAccount,
+    account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_singlesig(wallet_id)?;
-    if accounts.contains_key(&account.lock_args) {
+    if accounts.contains_key(account.lock_args()) {
         return Err(KeyVaultDBError::DatabaseError(
             "Account already exists.".to_string(),
         ));
     }
-    let count = accounts.len();
-    account.index = count as u32;
-    accounts.insert(account.lock_args.clone(), account);
+    check_next_index(account.index(), accounts.len())?;
+    accounts.insert(account.lock_args().to_string(), account);
     let path = get_singlesig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;
     let mut file = File::create(path)?;
@@ -135,7 +189,7 @@ pub fn clear_singlesig_accounts(wallet_id: u32) -> Result<(), KeyVaultDBError> {
 pub fn get_singlesig_accounts(wallet_id: u32) -> Result<Vec<SphincsPlusAccount>, KeyVaultDBError> {
     let accounts = load_singlesig(wallet_id)?;
     let mut account_list: Vec<SphincsPlusAccount> = accounts.into_values().collect();
-    account_list.sort_by_key(|a| a.index);
+    account_list.sort_by_key(|a| a.index());
     Ok(account_list)
 }
 
@@ -161,17 +215,16 @@ fn load_multisig(wallet_id: u32) -> Result<HashMap<String, SphincsPlusAccount>, 
 
 pub fn add_multisig_account(
     wallet_id: u32,
-    mut account: SphincsPlusAccount,
+    account: SphincsPlusAccount,
 ) -> Result<(), KeyVaultDBError> {
     let mut accounts = load_multisig(wallet_id)?;
-    if accounts.contains_key(&account.lock_args) {
+    if accounts.contains_key(account.lock_args()) {
         return Err(KeyVaultDBError::DatabaseError(
             "Multisig account already exists.".to_string(),
         ));
     }
-    let count = accounts.len();
-    account.index = count as u32;
-    accounts.insert(account.lock_args.clone(), account);
+    check_next_index(account.index(), accounts.len())?;
+    accounts.insert(account.lock_args().to_string(), account);
     let path = get_multisig_path(wallet_id)?;
     let json = serde_json::to_string_pretty(&accounts)?;
     let mut file = File::create(path)?;
@@ -190,7 +243,7 @@ pub fn get_multisig_account(
 pub fn get_multisig_accounts(wallet_id: u32) -> Result<Vec<SphincsPlusAccount>, KeyVaultDBError> {
     let accounts = load_multisig(wallet_id)?;
     let mut account_list: Vec<SphincsPlusAccount> = accounts.into_values().collect();
-    account_list.sort_by_key(|a| a.index);
+    account_list.sort_by_key(|a| a.index());
     Ok(account_list)
 }
 

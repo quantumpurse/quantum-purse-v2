@@ -6,7 +6,9 @@ use std::fmt::Display;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::types::{DaoQueryEvent, NodeStatus, NodeStatusUpdate, TxHistoryEvent, TxKind, TxRecord};
+use crate::types::{
+    DaoQueryEvent, NodeStatus, NodeStatusUpdate, QrLockDepWarmup, TxHistoryEvent, TxKind, TxRecord,
+};
 use crate::App;
 
 /// Initial backoff between retry attempts on a transient RPC failure.
@@ -97,8 +99,11 @@ impl App {
 
         let is_mainnet = self.qp_client.is_mainnet();
         let qp_client = self.qp_client.clone();
-        let all_lock_args: Vec<String> =
-            self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let all_lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
 
         let (tx, rx) = mpsc::channel();
         self.dao_cells_query_rx = Some(rx);
@@ -117,9 +122,7 @@ impl App {
                 };
 
                 let (deposited, prepared) =
-                    match ckb_node::wallet_helpers::queries::categorize_dao_cells(
-                        &qp_client, &address,
-                    ) {
+                    match ckb_node::queries::categorize_dao_cells(&qp_client, &address) {
                         Ok(v) => v,
                         Err(e) => {
                             let msg = format!("Failed to query DAO cells: {}", e);
@@ -215,6 +218,31 @@ impl App {
         });
     }
 
+    /// Asks the light client to fetch the lock script's code cell into its
+    /// store, in a background thread: on mainnet it first asks the public
+    /// RPC where the cell sits now, which can take up to the RPC timeout.
+    /// Starts an attempt only when the warm-up is idle, or waiting to retry
+    /// and the wait is over.
+    pub(crate) fn fetch_qr_lock_dep(&mut self) {
+        let time_to_fetch = match &self.lc_qr_dep_warmup {
+            QrLockDepWarmup::Idle => true,
+            QrLockDepWarmup::RetryAt(at) => std::time::Instant::now() >= *at,
+            QrLockDepWarmup::Running(_) | QrLockDepWarmup::Done => false,
+        };
+        if !time_to_fetch {
+            return;
+        }
+
+        let qp_client = self.qp_client.clone();
+        let (tx, rx) = mpsc::channel();
+        self.lc_qr_dep_warmup = QrLockDepWarmup::Running(rx);
+
+        std::thread::spawn(move || {
+            let result = ckb_node::lc::fetch_qr_lock_dep(&qp_client).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
     /// Fetch recent transaction history for all accounts in a background thread.
     ///
     /// When `incremental` is false (cold start), clears existing records and fetches. When true,
@@ -241,8 +269,11 @@ impl App {
         };
 
         let qp_client = self.qp_client.clone();
-        let all_lock_args: Vec<String> =
-            self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let all_lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
 
         let (sender, rx) = mpsc::channel();
         self.tx_history_rx = Some(rx);
@@ -313,7 +344,7 @@ impl App {
                         after_block.map_or("none".to_string(), |b| b.to_string())
                     ),
                     || {
-                        ckb_node::wallet_helpers::queries::fetch_recent_transactions(
+                        ckb_node::queries::fetch_recent_transactions(
                             &qp_client,
                             lock_args,
                             after_block,
@@ -547,7 +578,7 @@ impl App {
                                     ckb_node::NetworkType::Mainnet
                                 );
                                 external_recipient =
-                                    Some(crate::utils::script_to_address(&packed, is_mainnet));
+                                    Some(qpv2_core::utilities::address_of(&packed, is_mainnet));
                             }
                         }
                     }
@@ -679,8 +710,11 @@ impl App {
             return;
         }
 
-        let lock_args_list: Vec<String> =
-            self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let lock_args_list: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
         if lock_args_list.is_empty() {
             return;
         }
@@ -699,16 +733,14 @@ impl App {
 
         std::thread::spawn(move || {
             for lock_args in lock_args_list {
-                let total = ckb_node::wallet_helpers::queries::fetch_quantum_lock_balance(
-                    &qp_client, &lock_args,
-                )
-                .map_err(|e| e.to_string());
+                let total = ckb_node::queries::fetch_quantum_lock_balance(&qp_client, &lock_args)
+                    .map_err(|e| e.to_string());
 
                 // Independent RPC call: keep its error distinct from `total` so a
                 // transient failure here doesn't get masked as a real zero balance.
                 let spendable = (|| -> Result<u64, String> {
                     let address = crate::utils::lock_args_to_address(&lock_args, is_mainnet)?;
-                    ckb_node::wallet_helpers::queries::spendable_capacity(&qp_client, &address)
+                    ckb_node::queries::spendable_capacity(&qp_client, &address)
                         .map_err(|e| e.to_string())
                 })();
 
@@ -801,7 +833,7 @@ impl App {
                 Err(_) => cached.tracked_scripts,
             };
 
-            // Sync state — `Ok(None)` outside FullNode (legit).
+            // Sync state — `Ok(None)` for the light client (legit).
             let sync_state = match qp_client.sync_state() {
                 Ok(v) => v,
                 Err(_) => cached.sync_state,
@@ -893,9 +925,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.qr_adoption_rx = Some(rx);
         std::thread::spawn(move || {
-            let result =
-                ckb_node::wallet_helpers::queries::fetch_qr_adoption_series(network, WEEKS)
-                    .map_err(|e| e.to_string());
+            let result = ckb_node::queries::fetch_qr_adoption_series(network, WEEKS)
+                .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
     }

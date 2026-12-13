@@ -300,9 +300,7 @@ impl UnifiedClient for LightClient {
         &self,
         tx: ckb_jsonrpc_types::Transaction,
     ) -> Result<H256, NodeManagerError> {
-        self.client
-            .send_transaction(tx)
-            .map_err(|e| NodeManagerError::RpcError(e.to_string()))
+        self.client.send_transaction(tx).map_err(super::send_error)
     }
 
     fn get_transaction(&self, hash: H256) -> Result<Option<TransactionStatus>, NodeManagerError> {
@@ -390,7 +388,8 @@ impl UnifiedClient for LightClient {
     fn collect_cells(&self, query: &CellQueryOptions) -> Result<Vec<LiveCell>, NodeManagerError> {
         // Translate ckb-sdk's `CellQueryOptions` into a light-client indexer
         // `SearchKey`. Then page through `get_cells` until either the total
-        // capacity reaches `query.min_total_capacity` or the indexer runs out.
+        // capacity reaches `query.min_total_capacity` or the indexer runs out,
+        // with `Pager` stopping a node that never runs out.
         //
         // `CellQueryOptions::maturity` and `query.limit` are not honored —
         // neither current call site (spendable, dao_cells) sets them, and
@@ -425,20 +424,16 @@ impl UnifiedClient for LightClient {
         };
 
         let page_size: u32 = 100;
-        let mut after: Option<JsonBytes> = None;
+        let mut pager = super::Pager::new(|after| {
+            self.client
+                .get_cells(search_key.clone(), Order::Asc, page_size.into(), after)
+                .map_err(|e| NodeManagerError::RpcError(e.to_string()))
+        });
         let mut collected: Vec<LiveCell> = Vec::new();
         let mut total_capacity: u64 = 0;
 
         loop {
-            let page = self
-                .client
-                .get_cells(
-                    search_key.clone(),
-                    Order::Asc,
-                    page_size.into(),
-                    after.clone(),
-                )
-                .map_err(|e| NodeManagerError::RpcError(e.to_string()))?;
+            let page = pager.next_page()?;
 
             if page.objects.is_empty() {
                 break;
@@ -469,7 +464,6 @@ impl UnifiedClient for LightClient {
             if page.last_cursor.is_empty() {
                 break;
             }
-            after = Some(page.last_cursor);
         }
 
         Ok(collected)

@@ -5,7 +5,7 @@
 # Info.plist. Run sign.sh afterwards for code signing.
 #
 # Usage:
-#   ./crates/qpv2-gui/scripts/bundle-macos.sh [--release] [--profile <path>]
+#   ./crates/qpv2-gui/scripts/bundle-macos.sh [--release] [--locked] [--profile <path>]
 
 set -euo pipefail
 
@@ -23,6 +23,7 @@ RESET=$'\033[0m'
 # Parse arguments.
 BUILD_TYPE="debug"
 CARGO_FLAGS=""
+LOCKED_FLAG=""
 PROFILE_PATH=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -31,17 +32,22 @@ while [[ $# -gt 0 ]]; do
 			CARGO_FLAGS="--release"
 			shift
 			;;
+		--locked)
+			LOCKED_FLAG="--locked"
+			shift
+			;;
 		--profile)
 			PROFILE_PATH="$2"
 			shift 2
 			;;
 		*)
 			echo "Unknown argument: $1"
-			echo "Usage: $0 [--release] [--profile <path>]"
+			echo "Usage: $0 [--release] [--locked] [--profile <path>]"
 			exit 1
 			;;
 	esac
 done
+CARGO_FLAGS="$CARGO_FLAGS $LOCKED_FLAG"
 
 TARGET_DIR="$PROJECT_ROOT/target/$BUILD_TYPE"
 APP_BUNDLE="$TARGET_DIR/$APP_NAME.app"
@@ -75,12 +81,16 @@ cargo clean -p qpv2-gui $CARGO_FLAGS
 rm -rf "$TARGET_DIR/pinentry-mac.app"
 cargo build -p qpv2-gui $CARGO_FLAGS
 
+# The two vendored projects are built from inside their own folders. rustup
+# picks the Rust version from the folder cargo runs in, so this builds each
+# with the version its own rust-toolchain file pins, the one its authors
+# test with. Pointing cargo at them from here with --manifest-path built
+# them with this project's Rust instead.
 LIGHT_CLIENT_NAME="ckb-light-client"
 LIGHT_CLIENT_SRC="$PROJECT_ROOT/vendor/ckb-light-client"
 LIGHT_CLIENT_BIN="$LIGHT_CLIENT_SRC/target/$BUILD_TYPE/$LIGHT_CLIENT_NAME"
 echo "==> Building $LIGHT_CLIENT_NAME ($BUILD_TYPE)..."
-cargo build -p $LIGHT_CLIENT_NAME $CARGO_FLAGS \
-    --manifest-path "$LIGHT_CLIENT_SRC/Cargo.toml"
+(cd "$LIGHT_CLIENT_SRC" && cargo build -p $LIGHT_CLIENT_NAME $CARGO_FLAGS)
 
 if [ ! -f "$LIGHT_CLIENT_BIN" ]; then
     echo "ERROR: $LIGHT_CLIENT_NAME binary not found at $LIGHT_CLIENT_BIN"
@@ -91,8 +101,7 @@ FULL_NODE_NAME="ckb"
 FULL_NODE_SRC="$PROJECT_ROOT/vendor/ckb"
 FULL_NODE_BIN="$FULL_NODE_SRC/target/$BUILD_TYPE/$FULL_NODE_NAME"
 echo "==> Building $FULL_NODE_NAME ($BUILD_TYPE)..."
-cargo build -p $FULL_NODE_NAME $CARGO_FLAGS \
-    --manifest-path "$FULL_NODE_SRC/Cargo.toml"
+(cd "$FULL_NODE_SRC" && cargo build -p $FULL_NODE_NAME $CARGO_FLAGS)
 
 if [ ! -f "$FULL_NODE_BIN" ]; then
     echo "ERROR: $FULL_NODE_NAME binary not found at $FULL_NODE_BIN"

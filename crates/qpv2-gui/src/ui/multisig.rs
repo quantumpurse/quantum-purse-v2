@@ -3,9 +3,10 @@
 use eframe::egui;
 
 use super::accounts::{header_cell, table_rule};
+use super::new_multisig_modal::NEW_SIGNER_VARIANT;
 use super::utils::truncate_middle;
 use super::utils::{
-    accent_button, badge, ckb_split, ghost_button, panel_frame, row_hover, section_header,
+    accent_button, address_qr_thumb, badge, ckb_split, panel_frame, row_hover, section_header,
     SectionCounter,
 };
 use crate::types::{display_font, label_font, Status};
@@ -66,39 +67,33 @@ impl App {
                     .accounts
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.config.signers.len() > 1)
+                    .filter(|(_, a)| a.config().signers().len() > 1)
                     .map(|(i, a)| {
                         let address = match crate::utils::lock_args_to_address(
-                            &a.lock_args,
+                            a.lock_args(),
                             self.qp_client.is_mainnet(),
                         ) {
                             Ok(addr) => addr.to_string(),
-                            Err(_) => format!("0x{}", a.lock_args),
+                            Err(_) => format!("0x{}", a.lock_args()),
                         };
-                        // A signer is "local" when the account's initiating
-                        // single-sig key in this wallet carries the same pubkey.
-                        let local_pubkey = a
-                            .initiating_signer_lock_args
-                            .as_ref()
-                            .and_then(|la| {
-                                self.accounts
-                                    .iter()
-                                    .find(|x| x.lock_args == *la && x.config.is_single_sig())
-                            })
-                            .map(|x| &x.config.signers[0].pubkey);
                         let signers = a
-                            .config
-                            .signers
+                            .config()
+                            .signers()
                             .iter()
-                            .enumerate()
-                            .map(|(si, s)| {
-                                let pk_hex = hex::encode(&s.pubkey);
-                                let is_local = local_pubkey == Some(&s.pubkey);
+                            .map(|s| {
+                                let pk_hex = hex::encode(s.pubkey());
+                                // A signer is "local" when one of this wallet's
+                                // single-sig accounts carries the same pubkey.
+                                let is_local = self.accounts.iter().any(|x| {
+                                    x.config().is_single_sig()
+                                        && x.config().signers()[0].pubkey() == s.pubkey()
+                                });
                                 SignerLine {
+                                    // Counted from 1 on screen.
                                     text: format!(
                                         "S{} {} {}",
-                                        si,
-                                        s.variant,
+                                        usize::from(s.index()) + 1,
+                                        s.variant(),
                                         truncate_middle(&pk_hex, 20, 20)
                                     ),
                                     is_local,
@@ -107,9 +102,13 @@ impl App {
                             .collect();
                         MultisigRow {
                             index: i,
-                            config: format!("{}/{}", a.config.threshold, a.config.signers.len()),
+                            config: format!(
+                                "{}/{}",
+                                a.config().threshold(),
+                                a.config().signers().len()
+                            ),
                             address,
-                            balance: self.spendable_balances.get(&a.lock_args).copied(),
+                            balance: self.spendable_balances.get(a.lock_args()).copied(),
                             signers,
                         }
                     })
@@ -140,11 +139,16 @@ impl App {
                         let btn =
                             accent_button(&self.colors, "NEW MULTISIG", egui::vec2(btn_w, 24.0));
                         if ui.add(btn).clicked() {
-                            self.multisig_local_signer_idx = 0;
-                            self.multisig_threshold = 2;
+                            self.multisig_threshold = 1;
                             self.multisig_required_first_n = 0;
-                            self.multisig_co_signers = vec![];
-                            self.multisig_modal_open = true;
+                            // A multisig needs at least two signers, your
+                            // own key and one more, so two rows are there
+                            // to fill in.
+                            self.multisig_signers = vec![
+                                (String::new(), NEW_SIGNER_VARIANT),
+                                (String::new(), NEW_SIGNER_VARIANT),
+                            ];
+                            self.new_multisig_modal_open = true;
                         }
                     });
                     ui.add_space(10.0);
@@ -162,8 +166,9 @@ impl App {
                     }
                 });
 
-                // Co-signer signing flow: paste / verify / sign panels.
-                self.show_sign_request_ui(ui, &mut sec);
+                // The multisig transaction file the signers pass around:
+                // open, sign, merge, save, send.
+                self.show_multisig_tx_review(ui, &mut sec);
 
                 ui.add_space(20.0);
             });
@@ -238,7 +243,6 @@ impl App {
                                 .sense(egui::Sense::click());
                                 let resp = ui
                                     .add(label)
-                                    .on_hover_text(&row.address)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
@@ -285,15 +289,20 @@ impl App {
                             },
                         );
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(6.0);
-                            let copy_btn =
-                                ghost_button(&self.colors, "COPY", egui::vec2(52.0, 20.0));
-                            if ui.add(copy_btn).on_hover_text("Copy address").clicked() {
-                                ui.ctx().copy_text(row.address.clone());
-                                self.status = Status::Info("Address copied!".to_string());
-                            }
-                        });
+                        // The QR thumbnail is centred on the whole block, not
+                        // this line alone, so it's laid out over the block's
+                        // rect, which reaches down past this line.
+                        let mut qr_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center))
+                                .id_salt(("multisig-qr", row.index)),
+                        );
+                        qr_ui.add_space(6.0);
+                        if address_qr_thumb(&mut qr_ui, &self.colors, &row.address).clicked() {
+                            ui.ctx().copy_text(row.address.clone());
+                            self.status = Status::Info("Address copied!".to_string());
+                        }
                     },
                 );
 

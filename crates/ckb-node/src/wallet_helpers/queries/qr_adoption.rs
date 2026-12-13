@@ -1,5 +1,6 @@
 //! Network-wide adoption series for the Quantum Resistant lock script.
 
+use crate::client::Pager;
 use crate::config::{NetworkType, NodeConfig, NodeType};
 use crate::error::NodeManagerError;
 use crate::wallet_helpers::utils::build_qr_lock_script;
@@ -29,8 +30,6 @@ pub fn fetch_qr_adoption_series(
     weeks: u64,
 ) -> Result<Vec<(u64, u64)>, NodeManagerError> {
     const WEEK_MS: u64 = 7 * 24 * 3_600 * 1_000;
-    const PAGE: u32 = 500;
-    const MAX_PAGES: usize = 200;
     /// Lookback for measuring the average block interval.
     const INTERVAL_WINDOW: u64 = 100_000;
 
@@ -61,39 +60,32 @@ pub fn fetch_qr_adoption_series(
     // Page every live cell under the QR lock, keeping (creation_block,
     // capacity).
     let script = build_qr_lock_script(network, "")?;
+    let search_key = SearchKey {
+        script,
+        script_type: ScriptType::Lock,
+        script_search_mode: None, // defaults to prefix
+        filter: None,
+        with_data: Some(false),
+        group_by_transaction: None,
+    };
+    let page_size: u32 = 100;
     let mut cells: Vec<(u64, u64)> = Vec::new();
-    let mut cursor: Option<ckb_jsonrpc_types::JsonBytes> = None;
-    let mut complete = false;
-    for _ in 0..MAX_PAGES {
-        let search_key = SearchKey {
-            script: script.clone(),
-            script_type: ScriptType::Lock,
-            script_search_mode: None, // defaults to prefix
-            filter: None,
-            with_data: Some(false),
-            group_by_transaction: None,
-        };
-        let result = rpc
-            .get_cells(search_key, Order::Asc, PAGE.into(), cursor)
-            .map_err(|e| NodeManagerError::RpcError(format!("get_cells: {}", e)))?;
+    let mut pager = Pager::new(|cursor| {
+        rpc.get_cells(search_key.clone(), Order::Asc, page_size.into(), cursor)
+            .map_err(|e| NodeManagerError::RpcError(format!("get_cells: {}", e)))
+    });
+    loop {
+        // Stopping at the page cap is an error, not a partial total: an
+        // under-reported TVL displayed (and cached) as fact is worse than
+        // no update.
+        let result = pager.next_page()?;
         let n = result.objects.len();
         for cell in result.objects {
             cells.push((cell.block_number.value(), cell.output.capacity.value()));
         }
-        cursor = Some(result.last_cursor);
-        if n < PAGE as usize {
-            complete = true;
+        if n < page_size as usize {
             break;
         }
-    }
-    if !complete {
-        // Refuse to present a truncated scan as the authoritative
-        // total — an under-reported TVL displayed (and cached) as fact
-        // is worse than no update.
-        return Err(NodeManagerError::RpcError(format!(
-            "live-cell scan truncated at {} cells; raise the page cap",
-            cells.len()
-        )));
     }
     cells.sort_unstable_by_key(|&(block, _)| block);
 

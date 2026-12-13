@@ -24,7 +24,7 @@ impl App {
     ///
     /// Runs on a worker thread: a locked device holds the connect open until
     /// the user has typed their PIN, and every address needs an on-device
-    /// confirmation after that, so the screen it was started from (the setup
+    /// confirmation after that, so the screen it was started from (the Welcome
     /// screen or the New Wallet dialog) has to keep painting to tell the user
     /// what the device is waiting for. `poll_trezor_wallet_setup`
     /// picks up the result and creates the wallet. No-op while an import is
@@ -56,9 +56,12 @@ impl App {
 
                 let mut accounts = Vec::with_capacity(account_count as usize);
                 for i in 0..account_count {
-                    let account = device.get_account(i, variant, is_mainnet).map_err(|e| {
-                        format!("Failed to import account {} from Trezor: {}", i, e)
-                    })?;
+                    let account =
+                        device
+                            .get_account(None, i, variant, is_mainnet)
+                            .map_err(|e| {
+                                format!("Failed to import account {} from Trezor: {}", i, e)
+                            })?;
                     accounts.push(account);
                 }
                 Ok((model, variant, accounts))
@@ -130,8 +133,10 @@ impl App {
                 return;
             }
         };
-        let next_index = match KeyVault::get_singlesig_lock_args(self.wallet_id) {
-            Ok(existing) => existing.len() as u32,
+        // The first account also tells the wallet's Trezor from another: the
+        // device must derive the same one before its next account is taken.
+        let (first, next_index) = match KeyVault::get_singlesig_accounts(self.wallet_id) {
+            Ok(existing) => (existing.first().cloned(), existing.len() as u32),
             Err(e) => {
                 let msg = format!("Failed to read the wallet's accounts: {}", e);
                 tracing::error!("{}", msg);
@@ -149,7 +154,7 @@ impl App {
                 let mut device = trezor_connect::open(&mut trezor_connect::PinentryPairing)
                     .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
                 device
-                    .get_account(next_index, variant, is_mainnet)
+                    .get_account(first.as_ref(), next_index, variant, is_mainnet)
                     .map_err(|e| {
                         format!("Failed to import account {} from Trezor: {}", next_index, e)
                     })
@@ -171,20 +176,18 @@ impl App {
             return;
         }
 
-        self.balances.insert(account.lock_args.clone(), Some(0));
+        self.balances
+            .insert(account.lock_args().to_string(), Some(0));
         self.spendable_balances
-            .insert(account.lock_args.clone(), Some(0));
-        // A wallet's first account may hold history: `qpv2-cli init --trezor`
+            .insert(account.lock_args().to_string(), Some(0));
+        // A wallet's first account may hold history: `qp wallet create --trezor`
         // makes the wallet empty, and this makes its first account.
         let start = if self.accounts.is_empty() {
             StartingBlock::Detect
         } else {
             StartingBlock::Tip
         };
-        self.register_lock_scripts_with_light_client(
-            std::slice::from_ref(&account.lock_args),
-            start,
-        );
+        self.register_lock_scripts_with_light_client(&[account.lock_args().to_string()], start);
         self.accounts.push(account);
         self.refresh_wallet_cache();
         self.status = Status::Info("New Trezor account imported!".to_string());
@@ -201,10 +204,7 @@ impl App {
         self.trezor_connect_rx.is_some()
             || self.trezor_reconnect_rx.is_some()
             || self.trezor_new_account_rx.is_some()
-            // Signing shares its channel with the other auth methods, so it
-            // only implies device work on a device-backed wallet.
-            || (matches!(self.auth_method, Some(AuthMethod::Trezor { .. }))
-                && self.transaction_send_rx.is_some())
+            || self.trezor_sign_rx.is_some()
     }
 
     /// Refresh the Trezor link status if the cadence is due.
@@ -235,7 +235,7 @@ impl App {
         });
     }
 
-    /// Re-establish a Trezor session on demand: the same connect the setup
+    /// Re-establish a Trezor session on demand: the same connect the Welcome
     /// screen's button performs — PIN and pairing included — but it creates no
     /// wallet. Success only proves the device is reachable, so the handle is
     /// dropped immediately and the link status refreshed.

@@ -15,11 +15,30 @@ use ctap_hid_fido2::fidokey::make_credential::Extension as Mext;
 use ctap_hid_fido2::fidokey::GetAssertionArgsBuilder;
 use ctap_hid_fido2::fidokey::MakeCredentialArgsBuilder;
 use ctap_hid_fido2::public_key_credential_user_entity::PublicKeyCredentialUserEntity;
-use ctap_hid_fido2::{get_fidokey_devices, FidoKeyHidFactory, HidInfo, LibCfg};
+use ctap_hid_fido2::{get_fidokey_devices, FidoKeyHid, FidoKeyHidFactory, HidInfo, LibCfg};
 use qpv2_core::{utilities, SecureString, SecureVec};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
 use zeroize::Zeroize;
 
 const RP_ID: &str = "quantumpurse.org";
+
+/// The open USB connection to the security key while a request waits on the
+/// user, kept where [`cancel`] can reach it from another thread; empty
+/// between requests. One at a time: a second request would reach the key
+/// while it waits for the first one's touch, so callers send them one by one.
+static USB_CONNECTION: Mutex<Option<Arc<FidoKeyHid>>> = Mutex::new(None);
+
+/// How long a request may wait on the user before it is cancelled. The
+/// library stops listening on its own after at least 50 s and then misreports
+/// the key's "still waiting" status as `CTAP1_ERR_INVALID_PARAMETER`, so this
+/// stays under that. It leaves time for a PIN entered on the key's own screen.
+const USER_WAIT_LIMIT: Duration = Duration::from_secs(45);
+
+const NOT_TOUCHED_IN_TIME: &str =
+    "Security key wasn't touched in time. Retry and touch it when it blinks.";
 
 /// Fixed 32-byte salt for hmac-secret. Derived conceptually from
 /// "quantum-purse-v2/fido2/hmac-salt/v1" but hardcoded to avoid
@@ -54,6 +73,26 @@ pub fn list_devices() -> Vec<HidInfo> {
     get_fidokey_devices()
 }
 
+/// What the user is told when no security key is plugged in.
+const NO_KEY: &str = "No FIDO2 security key detected. Is your device connected and unlocked?";
+
+/// Fails, with the message a request to an absent key would give, when no
+/// security key is plugged in. Lets a caller say so before it asks the user
+/// for anything else.
+///
+/// The scan panics if hidapi can't start. A caller is on its own thread
+/// here, which for the app is the one that draws its window, so the panic
+/// is caught and reported as an error instead of ending the process.
+pub fn ensure_connected() -> Result<(), String> {
+    let keys = std::panic::catch_unwind(get_fidokey_devices).map_err(|_| {
+        "Could not scan USB for a FIDO2 security key: the USB layer failed to start.".to_string()
+    })?;
+    if keys.is_empty() {
+        return Err(NO_KEY.to_string());
+    }
+    Ok(())
+}
+
 /// Makes the app's first USB scan, from the main thread. Call once at startup.
 ///
 /// On macOS, hidapi (C) ties its global device manager to the event loop of
@@ -81,6 +120,19 @@ fn lib_cfg() -> LibCfg {
     cfg
 }
 
+/// Opens the one connected key. More than one is refused by counting them
+/// here, not by reading the library's error text, so the message survives a
+/// rewording there.
+fn open_security_key() -> Result<FidoKeyHid, String> {
+    if get_fidokey_devices().len() > 1 {
+        return Err(
+            "More than one security key is plugged in. Unplug all but this wallet's key."
+                .to_string(),
+        );
+    }
+    FidoKeyHidFactory::create(&lib_cfg()).map_err(map_err)
+}
+
 /// Keys only have to accept names this long; longer ones may be refused.
 const LABEL_MAX_BYTES: usize = 64;
 
@@ -93,8 +145,7 @@ const LABEL_MAX_BYTES: usize = 64;
 /// token flow the library lacks, and the PIN path is the one proven to work.
 /// On-device is used only where it is the key's sole method, as on a Trezor.
 pub fn needs_host_pin() -> Result<bool, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
     let info = device.get_info().map_err(map_err)?;
     // Present and enabled is `Some(true)`; present but off is `Some(false)`.
     let option = |name: &InfoOption| {
@@ -128,8 +179,7 @@ pub fn needs_host_pin() -> Result<bool, String> {
 ///
 /// Returns the credential ID to persist in `meta.json`.
 pub fn register(verification: &Verification, label: &str) -> Result<Fido2Credential, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
 
     let challenge = rand_challenge()?;
 
@@ -145,9 +195,9 @@ pub fn register(verification: &Verification, label: &str) -> Result<Fido2Credent
         Verification::OnDevice => builder.build(),
     };
 
-    let attestation = device
-        .make_credential_with_args(&args)
-        .map_err(|e| map_err_for(verification, e))?;
+    let attestation = run_cancellable_request(device, verification, |device| {
+        device.make_credential_with_args(&args)
+    })?;
 
     Ok(Fido2Credential {
         credential_id: attestation.credential_descriptor.id,
@@ -172,8 +222,7 @@ pub fn authenticate(
     credential_id: &[u8],
     verification: &Verification,
 ) -> Result<SecureVec, String> {
-    let cfg = lib_cfg();
-    let device = FidoKeyHidFactory::create(&cfg).map_err(map_err)?;
+    let device = open_security_key()?;
 
     let challenge = rand_challenge()?;
 
@@ -185,9 +234,9 @@ pub fn authenticate(
         Verification::OnDevice => builder.build(),
     };
 
-    let assertions = device
-        .get_assertion_with_args(&args)
-        .map_err(|e| map_err_for(verification, e))?;
+    let assertions = run_cancellable_request(device, verification, |device| {
+        device.get_assertion_with_args(&args)
+    })?;
     let assertion = assertions
         .into_iter()
         .next()
@@ -217,6 +266,73 @@ pub fn authenticate(
     Ok(secure)
 }
 
+/// True while a request waits on the user, for a touch or for the key's own
+/// screen, keypad or sensor, so [`cancel`] can stop it. A caller shows its
+/// Cancel only then; the PIN dialog before it has its own.
+pub fn cancellable() -> bool {
+    usb_connection().is_some()
+}
+
+/// Stops the request that is waiting on the user, if any: the key stops
+/// blinking and answers the request with `CTAP2_ERR_KEEPALIVE_CANCEL`, which
+/// its thread reports as "Cancelled.". Returns once the cancel has been sent.
+pub fn cancel() -> Result<(), String> {
+    let Some(device) = usb_connection().clone() else {
+        return Ok(());
+    };
+    // CTAPHID_CANCEL on the request's channel. The library names it after
+    // its selection command, but it cancels whatever request is pending.
+    device
+        .cancel_selection()
+        .map_err(|e| format!("Could not cancel the security key's request: {}", e))
+}
+
+/// Runs `request`, which waits on the user, where [`cancel`] can stop it, and
+/// cancels it at [`USER_WAIT_LIMIT`].
+fn run_cancellable_request<T, E: std::fmt::Display>(
+    device: FidoKeyHid,
+    verification: &Verification,
+    request: impl FnOnce(&FidoKeyHid) -> Result<T, E>,
+) -> Result<T, String> {
+    let device = Arc::new(device);
+    // The timer cancels the request at the limit; the request ending drops
+    // `done`, which wakes the timer early so it exits without cancelling.
+    let (done, wait) = mpsc::channel::<()>();
+    let timer_device = Arc::clone(&device);
+    let timer = thread::Builder::new()
+        .name("fido2-wait-limit".to_string())
+        .spawn(move || {
+            let expired = matches!(
+                wait.recv_timeout(USER_WAIT_LIMIT),
+                Err(RecvTimeoutError::Timeout)
+            );
+            if expired {
+                let _ = timer_device.cancel_selection();
+            }
+            expired
+        })
+        .map_err(|e| format!("Failed to start the security key's timer: {}", e))?;
+
+    *usb_connection() = Some(Arc::clone(&device));
+    let result = request(&device);
+    *usb_connection() = None;
+    drop(done);
+    let timed_out = timer.join().unwrap_or(false);
+
+    result.map_err(|e| {
+        if timed_out {
+            NOT_TOUCHED_IN_TIME.to_string()
+        } else {
+            map_err_for(verification, e)
+        }
+    })
+}
+
+fn usb_connection() -> MutexGuard<'static, Option<Arc<FidoKeyHid>>> {
+    // A panic while this was locked leaves nothing half-written in it.
+    USB_CONNECTION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rand_challenge() -> Result<[u8; 32], String> {
     let bytes = utilities::get_random_bytes(32).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 32];
@@ -239,12 +355,16 @@ fn map_err_for(verification: &Verification, e: impl std::fmt::Display) -> String
 }
 
 /// Error translation table.
-const ERR_MSGS: [(&str, &str); 5] = [
+const ERR_MSGS: [(&str, &str); 7] = [
     (
         "CTAP2_ERR_OPERATION_DENIED",
         "The security key wasn't touched in time, or the request was declined on it. \
          Try again and touch it when it blinks.",
     ),
+    // Some keys stop waiting on their own before `USER_WAIT_LIMIT`.
+    ("CTAP2_ERR_USER_ACTION_TIMEOUT", NOT_TOUCHED_IN_TIME),
+    // The key's answer to a request stopped by `cancel`.
+    ("CTAP2_ERR_KEEPALIVE_CANCEL", "Cancelled."),
     ("CTAP2_ERR_PIN_INVALID", "Wrong PIN."),
     // Three wrong PINs in a row: the key refuses PINs until it is power-cycled.
     (
@@ -269,10 +389,8 @@ fn map_err(e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
     if let Some((_, said)) = ERR_MSGS.iter().find(|(code, _)| msg.contains(code)) {
         said.to_string()
-    } else if msg.contains("Multiple FIDO devices") {
-        "More than one security key is plugged in. Unplug all but this wallet's key.".to_string()
     } else if msg.contains("not found") || msg.contains("No device") {
-        "No FIDO2 security key detected. Is your device connected and unlocked?".to_string()
+        NO_KEY.to_string()
     } else {
         format!("FIDO2 error: {}", msg)
     }

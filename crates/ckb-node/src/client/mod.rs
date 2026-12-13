@@ -32,11 +32,27 @@ use ckb_types::H256;
 use crate::config::{NetworkType, NodeConfig, NodeType};
 use crate::error::NodeManagerError;
 
+/// Maps the error of a `send_transaction` call. An error reply is the
+/// node's answer, usually a refusal; any other failure left the
+/// transaction's fate uncertain, since the node may have received it before
+/// the answer was lost.
+pub(crate) fn send_error(e: ckb_sdk::RpcError) -> NodeManagerError {
+    match e {
+        ckb_sdk::RpcError::Rpc(_) => NodeManagerError::RpcError(e.to_string()),
+        _ => NodeManagerError::NoAck(e.to_string()),
+    }
+}
+
+mod dao_rate;
 mod full;
 mod light;
+mod pagination;
 
+pub(crate) use dao_rate::check_accumulated_rate;
+use dao_rate::RateCheckedHeaderDepResolver;
 pub use full::FullNodeClient;
 pub(crate) use light::LightClient;
+pub(crate) use pagination::Pager;
 
 /// Total-request timeout for every JSON-RPC call.
 ///
@@ -80,6 +96,16 @@ pub(crate) fn timed_light_rpc_client(
 pub(crate) fn timed_ckb_async_rpc_client(url: &str) -> ckb_sdk::rpc::CkbRpcAsyncClient {
     ckb_sdk::rpc::CkbRpcAsyncClient::with_builder(url, |b| b.timeout(RPC_TIMEOUT))
         .expect("ckb rpc url, e.g. \"http://127.0.0.1:8114\"")
+}
+
+/// Builds a plain HTTP client with [`RPC_TIMEOUT`] applied, for calls
+/// ckb-sdk's clients don't cover, such as batch requests. reqwest's own
+/// default waits 30 seconds.
+fn timed_http_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(RPC_TIMEOUT)
+        .build()
+        .expect("an HTTP client with only a timeout set")
 }
 
 /// Unified RPC interface for wallet operations.
@@ -261,7 +287,7 @@ impl QpClient {
             })
             .collect();
 
-        let resp = reqwest::blocking::Client::new()
+        let resp = timed_http_client()
             .post(&self.config().rpc_url)
             .json(&batch)
             .send()
@@ -388,9 +414,12 @@ impl QpClient {
     }
 
     /// Returns a fresh ckb-sdk `HeaderDepResolver` bound to the active backend,
-    /// for tx builders that consume `&dyn HeaderDepResolver`.
+    /// for tx builders that consume `&dyn HeaderDepResolver`. It refuses a
+    /// header with a zero DAO rate (see [`check_accumulated_rate`]).
     pub fn header_dep_resolver(&self) -> Box<dyn HeaderDepResolver> {
-        self.unified_client.header_dep_resolver()
+        Box::new(RateCheckedHeaderDepResolver(
+            self.unified_client.header_dep_resolver(),
+        ))
     }
 
     /// Returns a fresh ckb-sdk `TransactionDependencyProvider` bound to the
@@ -460,13 +489,10 @@ impl QpClient {
     }
 
     /// Full node IBD progress and phase (header sync / block download /
-    /// verifying / synced). `Ok(None)` for `LightClient` (no analogue)
-    /// and `PublicRpc` (remote endpoint's sync isn't *our* sync, same
-    /// policy as `peer_count`). `Some(_)` only for `FullNode`.
+    /// verifying / synced), for `FullNode` and for the remote node behind
+    /// `PublicRpc`, which can refuse the query. `Ok(None)` for `LightClient`
+    /// (no analogue).
     pub fn sync_state(&self) -> Result<Option<ckb_jsonrpc_types::SyncState>, NodeManagerError> {
-        if self.config.node_type != NodeType::FullNode {
-            return Ok(None);
-        }
         let Some(full) = self
             .unified_client
             .as_any()

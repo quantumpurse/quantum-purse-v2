@@ -92,7 +92,7 @@ impl App {
             credential_id,
             key,
         } = setup;
-        let wallet_id = match qpv2_core::db::wallets::next_wallet_id() {
+        let wallet_id = match Self::new_wallet_id() {
             Ok(id) => id,
             Err(e) => {
                 let msg = e.to_string();
@@ -109,7 +109,7 @@ impl App {
 
         let vault = KeyVault::new(variant, wallet_id);
         if let Err(e) =
-            vault.generate_master_seed(AuthKey::CryptoKey(key), auth_method, &wallet_name)
+            vault.generate_master_seed(AuthKey::CryptoKey(key), auth_method, &wallet_name, false)
         {
             let msg = format!("Failed to create wallet: {}", e);
             tracing::error!("{}", msg);
@@ -119,7 +119,7 @@ impl App {
 
         // The wallet exists now, so it opens even if this fails: empty, for
         // NEW ACCOUNT to retry.
-        let first_account = vault.gen_singlesig_account(AuthKey::CryptoKey(key_for_account));
+        let first_account = vault.gen_singlesig_account(AuthKey::CryptoKey(key_for_account), None);
 
         self.finalize_wallet_setup(
             AuthMethod::Fido2 { credential_id },
@@ -215,7 +215,7 @@ impl App {
             credential_id,
             key,
         } = setup;
-        let wallet_id = match qpv2_core::db::wallets::next_wallet_id() {
+        let wallet_id = match Self::new_wallet_id() {
             Ok(id) => id,
             Err(e) => {
                 let msg = e.to_string();
@@ -237,6 +237,7 @@ impl App {
             auth_method,
             &wallet_name,
             single_sig_convention,
+            false,
         ) {
             let msg = format!("Failed to import wallet: {}", e);
             tracing::error!("{}", msg);
@@ -246,11 +247,10 @@ impl App {
 
         // The wallet exists now, so it opens even if this fails: empty, for
         // NEW ACCOUNT to retry.
-        let first_account = vault.gen_singlesig_account(AuthKey::CryptoKey(key_for_account));
+        let first_account = vault.gen_singlesig_account(AuthKey::CryptoKey(key_for_account), None);
 
-        // The other import buttons clear this at the click; this one keeps
-        // it for a retry until the wallet exists.
-        self.import_from_v1 = false;
+        // The form's v1 choice is kept for a retry until the wallet exists;
+        // the wipe in `finalize_wallet_setup` clears it now.
         self.finalize_wallet_setup(
             AuthMethod::Fido2 { credential_id },
             "Wallet imported with FIDO2 security key!",
@@ -321,16 +321,17 @@ impl App {
             }
         };
         let vault = KeyVault::new(variant, self.wallet_id);
-        match vault.gen_singlesig_account(auth) {
+        match vault.gen_singlesig_account(auth, None) {
             Ok(account) => {
                 tracing::info!(
                     "Account created (wallet_id={}, lock_args={}...)",
                     self.wallet_id,
-                    &account.lock_args[..8.min(account.lock_args.len())]
+                    &account.lock_args()[..8.min(account.lock_args().len())]
                 );
-                self.balances.insert(account.lock_args.clone(), Some(0));
+                self.balances
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.spendable_balances
-                    .insert(account.lock_args.clone(), Some(0));
+                    .insert(account.lock_args().to_string(), Some(0));
                 // A wallet's first account may hold history: an import whose
                 // first account failed opens empty, and this makes it.
                 let start = if self.accounts.is_empty() {
@@ -339,7 +340,7 @@ impl App {
                     StartingBlock::Tip
                 };
                 self.register_lock_scripts_with_light_client(
-                    std::slice::from_ref(&account.lock_args),
+                    &[account.lock_args().to_string()],
                     start,
                 );
                 self.accounts.push(account);
@@ -390,7 +391,7 @@ impl App {
         self.fido2_connect_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_cosign_rx.is_some()
+            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
     }
 

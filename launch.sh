@@ -15,9 +15,9 @@ RELEASE="${2:-}"
 case "$TARGET" in
 	cli)
 		if [[ "$RELEASE" == "--release" ]]; then
-			./target/release/qpv2-cli "${@:3}"
+			./target/release/qp "${@:3}"
 		else
-			./target/debug/qpv2-cli "${@:3}"
+			./target/debug/qp "${@:3}"
 		fi
 		;;
 	gui)

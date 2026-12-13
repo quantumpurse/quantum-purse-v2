@@ -1,10 +1,15 @@
 //! Transaction building, signing, and sending.
 
-use crate::types::{SignedTx, Status, TransactionKind, TransactionStatus};
+use crate::multisig_tx::DEFAULT_FILE_NAME;
+use crate::types::{
+    DaoView, ReviewTx, SignedTx, Status, SubmissionResult, TransactionKind, TransactionStatus,
+};
+use crate::utils::{save_with_dialog, UnsavedFile};
 use crate::wallet::{get_fido2_dek, spawn_fido2_job};
 use crate::App;
 use ckb_node::{NodeType, QpClient};
-use qpv2_core::types::{AuthKey, SphincsPlusAccount};
+use ckb_types::core::{HeaderView, TransactionView};
+use qpv2_core::types::{AuthKey, PartiallySignedTx, SphincsPlusAccount, SummaryLine};
 use qpv2_core::KeyVault;
 use std::sync::mpsc;
 
@@ -17,11 +22,16 @@ use std::sync::mpsc;
 /// `Ok(())` for non-LightClient backends (full nodes / public RPC have
 /// every cell); `Ok(())` for LightClient when the dep is already in the
 /// store. Otherwise returns a user-facing message ready for `App.status`.
+///
+/// Called on the build worker, never the UI thread: on mainnet it may
+/// first ask the public RPC where the lock's code cell sits now. The
+/// builder that follows names the same cell, so this must run right before
+/// every build.
 fn check_qr_lock_dep_ready(qp_client: &QpClient) -> Result<(), String> {
     if qp_client.config().node_type != NodeType::LightClient {
         return Ok(());
     }
-    match ckb_node::wallet_helpers::lc::fetch_qr_lock_dep(qp_client) {
+    match ckb_node::lc::fetch_qr_lock_dep(qp_client) {
         Ok(true) => Ok(()),
         Ok(false) => Err(
             "Light client hasn't fetched the lock-script cell dep yet. Try again in a moment."
@@ -31,17 +41,47 @@ fn check_qr_lock_dep_ready(qp_client: &QpClient) -> Result<(), String> {
     }
 }
 
-/// Signs `unsigned_tx` for `account` with the wallet key `auth`. A single-sig
-/// transaction comes back ready to broadcast; a multisig one comes back with
-/// this wallet's signature and the request to send its co-signers. Touches no
+/// What a single-sig transaction does, decoded from the transaction itself,
+/// in the words a co-signer reads, with the account called "this account".
+///
+/// The multisig path doesn't need this: the file it produces contains the summary in itself.
+fn single_sig_summary(
+    tx: &TransactionView,
+    input_cells: &[ckb_mock_tx_types::MockInput],
+    headers: &[HeaderView],
+    account: &SphincsPlusAccount,
+    is_mainnet: bool,
+) -> Result<Vec<SummaryLine>, String> {
+    qpv2_core::types::summarize_transaction(
+        tx,
+        input_cells,
+        headers,
+        &account.config().lock_script(is_mainnet),
+        is_mainnet,
+    )
+    .map(|summary| summary.lines_for("this account"))
+    .map_err(|e| {
+        format!(
+            "The transaction was signed, but what it does can't be shown, so it won't be sent: {}",
+            e
+        )
+    })
+}
+
+/// Signs `unsigned_tx` for `account`, unlocking the wallet with `unlock` for
+/// each signature. A single-sig transaction comes back with what it does, for
+/// the user to read before sending it; a multisig one comes back as the file
+/// its signers pass around, with this wallet's signatures in it. Touches no
 /// UI state, so it can run on a worker.
+#[allow(clippy::too_many_arguments)]
 fn sign_transaction(
     vault: &KeyVault,
-    auth: AuthKey,
+    mut unlock: impl FnMut(&str) -> Result<AuthKey, String>,
     account: &SphincsPlusAccount,
     kind: TransactionKind,
     unsigned_tx: ckb_types::core::TransactionView,
-    input_cells: &[(ckb_types::packed::CellOutput, ckb_types::bytes::Bytes)],
+    input_cells: &[ckb_mock_tx_types::MockInput],
+    headers: &[ckb_types::core::HeaderView],
     is_mainnet: bool,
 ) -> Result<SignedTx, String> {
     tracing::info!(
@@ -50,41 +90,37 @@ fn sign_transaction(
         vault.wallet_id
     );
 
-    let message = ckb_node::compute_signing_message(&unsigned_tx, input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-    if account.config.is_single_sig() {
+    if account.config().is_single_sig() {
         // ── Single-sig: sign and fill the witness ──
+        let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, input_cells, 0)
+            .map_err(|e| format!("Failed to compute tx message: {}", e))?;
+        let auth = unlock("sign the TX")?;
         let signature = vault
-            .ckb_sign(auth, account.lock_args.clone(), message.to_vec())
+            .ckb_sign(
+                auth,
+                None,
+                account.lock_args().to_string(),
+                message.as_bytes().to_vec(),
+            )
             .map_err(|e| format!("Signing failed: {}", e))?;
-        let signed_tx = ckb_node::fill_witness(unsigned_tx, 0, signature)
+        let tx = ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature)
             .map_err(|e| format!("Failed to fill witness: {}", e))?;
-        return Ok(SignedTx::SingleSig(signed_tx));
+        let summary = single_sig_summary(&tx, input_cells, headers, account, is_mainnet)?;
+        return Ok(SignedTx::SingleSig { tx, summary });
     }
 
-    // ── Multisig: sign locally (one of M), then build the co-signer request ──
-    let local_lock_args = account
-        .initiating_signer_lock_args
-        .clone()
-        .ok_or_else(|| "Multisig account has no local signer recorded.".to_string())?;
-    let (raw_sig, pubkey) = vault
-        .raw_sign(auth, local_lock_args, message.to_vec())
-        .map_err(|e| format!("Signing failed: {}", e))?;
-    let signer_index = account
-        .config
-        .signers
-        .iter()
-        .position(|s| s.pubkey == pubkey && s.variant == vault.variant)
-        .ok_or_else(|| "Local signer pubkey not found in multisig config.".to_string())?;
-
-    let from_addr = crate::utils::lock_args_to_address(&account.lock_args, is_mainnet)
+    // ── Multisig: the transaction goes into the file its signers pass
+    // around, checked before anything is signed, then signed with the keys
+    // of this wallet it needs. When it needs none of them, as when every
+    // place this wallet could fill is another signer's, it goes out unsigned
+    // for the others. ──
+    let from_addr = crate::utils::lock_args_to_address(account.lock_args(), is_mainnet)
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("0x{}", account.lock_args));
-    let request = ckb_node::build_signing_request(
+        .unwrap_or_else(|_| format!("0x{}", account.lock_args()));
+    let request = qpv2_core::types::SigningRequest::new(
         &unsigned_tx,
         input_cells,
-        &account.config,
+        account.config(),
         0,
         is_mainnet,
         qpv2_core::types::SigningMetadata {
@@ -93,28 +129,48 @@ fn sign_transaction(
             amount_ckb: None,
             tx_type: kind.label().to_string(),
         },
+        headers,
     )
     .map_err(|e| format!("Failed to build signing request: {}", e))?;
 
+    let mut tx = PartiallySignedTx::new(request);
+    if tx.can_sign(vault.wallet_id)? {
+        tx.sign(vault, None, &mut unlock)?;
+    }
     tracing::info!(
-        "Multisig: local signer {} signed, awaiting {} more signature(s).",
-        signer_index,
-        account.config.threshold as usize - 1
+        "Multisig: this wallet made {} of {} signatures.",
+        tx.signatures().len(),
+        account.config().threshold()
     );
-    Ok(SignedTx::Multisig {
-        request: Box::new(request),
-        unsigned_tx,
-        signature: (signer_index, raw_sig),
-    })
+    Ok(SignedTx::Multisig(Box::new(tx)))
 }
 
 impl App {
+    /// The error to show instead of building a transaction while the node is
+    /// on another chain than the wallet is set to. Building there would look
+    /// for the account's cells on the wrong chain and fail with a balance
+    /// error that hides the real cause. `None` when the networks agree.
+    pub(crate) fn node_network_mismatch(&self) -> Option<String> {
+        let detected = self.node_status.mismatched_network.as_ref()?;
+        Some(format!(
+            "Network mismatch: the wallet is set to {} but the node is on {}.",
+            self.qp_client.config().network,
+            detected
+        ))
+    }
+
     /// Kick off a transfer: validate inputs, then build the unsigned tx in a background thread.
     pub(crate) fn transfer_async(&mut self) {
         // Claim the tx slot for this screen BEFORE any validation:
         // pre-flight errors must display under the flow that caused
         // them, and the status log is gated on this kind.
         self.active_tx_kind = Some(TransactionKind::Transfer);
+
+        if let Some(msg) = self.node_network_mismatch() {
+            tracing::error!("{}", msg);
+            self.tx_status = TransactionStatus::Error(msg);
+            return;
+        }
 
         // Validate inputs
         if self.accounts.is_empty() {
@@ -125,7 +181,7 @@ impl App {
 
         // validate from account
         let from_idx = self.transfer_from_account.min(self.accounts.len() - 1);
-        let lock_args = self.accounts[from_idx].lock_args.clone();
+        let lock_args = self.accounts[from_idx].lock_args().to_string();
 
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
@@ -192,7 +248,7 @@ impl App {
         };
 
         let account = &self.accounts[from_idx];
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         let send_all = self.transfer_all;
 
@@ -237,7 +293,7 @@ impl App {
             let result = (|| -> Result<_, String> {
                 check_qr_lock_dep_ready(&qp_client)?;
 
-                let builder = ckb_node::QpTransferBuilder::new(&qp_client)
+                let builder = ckb_node::tx_builder::QpTransferBuilder::new(&qp_client)
                     .with_placeholder_lock_size(max_witness_lock_size);
 
                 let unsigned_tx = if send_all {
@@ -258,17 +314,17 @@ impl App {
                 };
 
                 // Fetch input cells for CKB_TX_MESSAGE_ALL
-                let input_cells = ckb_node::wallet_helpers::tx_builder::fetch_input_cells(
-                    &qp_client,
-                    &unsigned_tx,
-                )
-                .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+                let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
+                    .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
                 Ok((
                     TransactionKind::Transfer,
                     unsigned_tx,
                     input_cells,
+                    // Only completing a DAO withdrawal needs headers.
+                    Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -283,6 +339,12 @@ impl App {
         // them, and the status log is gated on this kind.
         self.active_tx_kind = Some(TransactionKind::DaoDeposit);
 
+        if let Some(msg) = self.node_network_mismatch() {
+            tracing::error!("{}", msg);
+            self.tx_status = TransactionStatus::Error(msg);
+            return;
+        }
+
         if self.accounts.is_empty() {
             tracing::error!("No accounts available.");
             self.tx_status = TransactionStatus::Error("No accounts available.".to_string());
@@ -290,7 +352,7 @@ impl App {
         }
 
         let from_idx = self.dao_deposit_from_account.min(self.accounts.len() - 1);
-        let lock_args = self.accounts[from_idx].lock_args.clone();
+        let lock_args = self.accounts[from_idx].lock_args().to_string();
 
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
@@ -313,7 +375,7 @@ impl App {
         };
 
         let account = &self.accounts[from_idx];
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         let deposit_all = self.dao_deposit_all;
 
@@ -352,7 +414,7 @@ impl App {
             let result = (|| -> Result<_, String> {
                 check_qr_lock_dep_ready(&qp_client)?;
 
-                let builder = ckb_node::QpDaoDepositBuilder::new(&qp_client)
+                let builder = ckb_node::tx_builder::QpDaoDepositBuilder::new(&qp_client)
                     .with_placeholder_lock_size(max_witness_lock_size);
 
                 let unsigned_tx = if deposit_all {
@@ -366,17 +428,17 @@ impl App {
                         .map_err(|e| format!("Failed to build DAO deposit: {}", e))?
                 };
 
-                let input_cells = ckb_node::wallet_helpers::tx_builder::fetch_input_cells(
-                    &qp_client,
-                    &unsigned_tx,
-                )
-                .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+                let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
+                    .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
                 Ok((
                     TransactionKind::DaoDeposit,
                     unsigned_tx,
                     input_cells,
+                    // Only completing a DAO withdrawal needs headers.
+                    Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -395,6 +457,12 @@ impl App {
         // them, and the status log is gated on this kind.
         self.active_tx_kind = Some(TransactionKind::DaoPrepare);
 
+        if let Some(msg) = self.node_network_mismatch() {
+            tracing::error!("{}", msg);
+            self.tx_status = TransactionStatus::Error(msg);
+            return;
+        }
+
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
             Ok(a) => a,
@@ -408,14 +476,14 @@ impl App {
 
         let fee_rate: u64 = self.dao_deposit_fee_rate.trim().parse().unwrap_or(1000);
 
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a,
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
                 return;
             }
         };
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         tracing::info!("DAO prepare started: wallet_id={}", self.wallet_id);
         self.tx_status = TransactionStatus::Building;
@@ -428,7 +496,7 @@ impl App {
             let result = (|| -> Result<_, String> {
                 check_qr_lock_dep_ready(&qp_client)?;
 
-                let unsigned_tx = ckb_node::QpDaoPrepareBuilder::new(&qp_client)
+                let unsigned_tx = ckb_node::tx_builder::QpDaoPrepareBuilder::new(&qp_client)
                     .with_placeholder_lock_size(max_witness_lock_size)
                     .build_unsigned_dao_request_withdraw(
                         &from_address,
@@ -437,17 +505,17 @@ impl App {
                     )
                     .map_err(|e| format!("Failed to build DAO prepare: {}", e))?;
 
-                let input_cells = ckb_node::wallet_helpers::tx_builder::fetch_input_cells(
-                    &qp_client,
-                    &unsigned_tx,
-                )
-                .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+                let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
+                    .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
 
                 Ok((
                     TransactionKind::DaoPrepare,
                     unsigned_tx,
                     input_cells,
+                    // Only completing a DAO withdrawal needs headers.
+                    Vec::new(),
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -466,6 +534,12 @@ impl App {
         // them, and the status log is gated on this kind.
         self.active_tx_kind = Some(TransactionKind::DaoWithdraw);
 
+        if let Some(msg) = self.node_network_mismatch() {
+            tracing::error!("{}", msg);
+            self.tx_status = TransactionStatus::Error(msg);
+            return;
+        }
+
         let is_mainnet = self.qp_client.is_mainnet();
         let from_address = match crate::utils::lock_args_to_address(&lock_args, is_mainnet) {
             Ok(a) => a,
@@ -479,14 +553,14 @@ impl App {
 
         let fee_rate: u64 = self.dao_deposit_fee_rate.trim().parse().unwrap_or(1000);
 
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a,
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
                 return;
             }
         };
-        let max_witness_lock_size = account.config.max_witness_lock_size();
+        let max_witness_lock_size = account.config().max_witness_lock_size();
 
         tracing::info!("DAO withdraw started: wallet_id={}", self.wallet_id);
         self.tx_status = TransactionStatus::Building;
@@ -499,22 +573,24 @@ impl App {
             let result = (|| -> Result<_, String> {
                 check_qr_lock_dep_ready(&qp_client)?;
 
-                let unsigned_tx = ckb_node::QpDaoWithdrawBuilder::new(&qp_client)
+                let unsigned_tx = ckb_node::tx_builder::QpDaoWithdrawBuilder::new(&qp_client)
                     .with_placeholder_lock_size(max_witness_lock_size)
                     .build_unsigned_dao_withdraw(&from_address, vec![prepared_out_point], fee_rate)
                     .map_err(|e| format!("Failed to build DAO withdraw: {}", e))?;
 
-                let input_cells = ckb_node::wallet_helpers::tx_builder::fetch_input_cells(
-                    &qp_client,
-                    &unsigned_tx,
-                )
-                .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+                let input_cells = ckb_node::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
+                    .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+
+                let headers = ckb_node::tx_builder::fetch_header_deps(&qp_client, &unsigned_tx)
+                    .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?;
 
                 Ok((
                     TransactionKind::DaoWithdraw,
                     unsigned_tx,
                     input_cells,
+                    headers,
                     lock_args,
+                    fee_rate,
                 ))
             })();
 
@@ -522,23 +598,26 @@ impl App {
         });
     }
 
-    /// Ask Trezor device to sign and broadcast it.
+    /// Asks the Trezor to sign the transaction; `poll_trezor_sign` acts on the
+    /// signed one.
     ///
     /// Unlike the software paths, the device recomputes the signing message
-    /// itself, so `input_cells` is unused here; instead the full previous
-    /// transactions are streamed to the device for its trustless capacity
-    /// check. The whole round-trip (fetch previous txs, on-device confirmation
-    /// and signing, broadcast) runs on a worker thread so the UI stays
-    /// responsive while the user confirms on the device. This handles single-sig
-    /// accounts only, since the firmware cannot co-sign a multisig group.
-    pub(crate) fn delegate_trezor_sign_and_send(
+    /// itself; the full previous transactions are streamed to it for its
+    /// trustless capacity check. `input_cells` and `headers` only decode what
+    /// the signed transaction does, for the user to read. The round-trip
+    /// (fetch previous txs, on-device confirmation and signing) runs on a
+    /// worker thread so the UI stays responsive while the user confirms on the
+    /// device. This handles single-sig accounts only, since the firmware
+    /// cannot co-sign a multisig group.
+    pub(crate) fn sign_with_trezor(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
-        _input_cells: Vec<(ckb_types::packed::CellOutput, ckb_types::bytes::Bytes)>,
+        input_cells: Vec<ckb_mock_tx_types::MockInput>,
+        headers: Vec<HeaderView>,
         lock_args: String,
     ) {
-        let account = match self.accounts.iter().find(|a| a.lock_args == lock_args) {
+        let account = match self.accounts.iter().find(|a| a.lock_args() == lock_args) {
             Some(a) => a.clone(),
             None => {
                 self.tx_status = TransactionStatus::Error("Account not found.".to_string());
@@ -546,16 +625,16 @@ impl App {
             }
         };
 
-        if !account.config.is_single_sig() {
+        if !account.config().is_single_sig() {
             self.tx_status = TransactionStatus::Error(
                 "Signing a multisig transaction on a Trezor is not supported yet.".to_string(),
             );
             return;
         }
 
-        let variant = account.config.signers[0].variant;
-        let account_index = account.index;
-        let signing_lock_size = account.config.max_witness_lock_size();
+        let variant = account.config().signers()[0].variant();
+        let account_index = account.index();
+        let signing_lock_size = account.config().max_witness_lock_size();
         let is_mainnet = self.qp_client.is_mainnet();
         let qp_client = self.qp_client.clone();
 
@@ -565,21 +644,18 @@ impl App {
             variant
         );
 
-        // Poller set AwaitingSignature; the worker does fetch → sign → send and
-        // reports over the shared send channel, finalized by poll_transaction_send.
-        let (tx_send, rx_send) = mpsc::channel();
-        self.transaction_send_rx = Some(rx_send);
+        // Poller set AwaitingSignature; the worker does fetch → sign and
+        // reports the signed transaction to `poll_trezor_sign`.
+        let (tx_sign, rx_sign) = mpsc::channel();
+        self.trezor_sign_rx = Some(rx_sign);
 
         std::thread::spawn(move || {
-            let result = (|| -> Result<String, String> {
+            let signed = (|| -> Result<SignedTx, String> {
                 let sign_group: Vec<u32> = (0..unsigned_tx.inputs().len() as u32).collect();
 
                 let signing_context =
-                    ckb_node::wallet_helpers::tx_builder::fetch_hardware_signing_context(
-                        &qp_client,
-                        &unsigned_tx,
-                    )
-                    .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
+                    ckb_node::tx_builder::fetch_hardware_signing_context(&qp_client, &unsigned_tx)
+                        .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
 
                 let mut device = trezor_connect::open(&mut trezor_connect::PinentryPairing)
                     .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
@@ -598,39 +674,26 @@ impl App {
                     )
                     .map_err(|e| format!("Trezor signing failed: {}", e))?;
 
-                let signed_tx = ckb_node::fill_witness(unsigned_tx, 0, signed.witness_lock)
+                let tx = ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signed.witness_lock)
                     .map_err(|e| format!("Failed to fill witness: {}", e))?;
-
-                ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-                    .map(|hash| format!("{:#x}", hash))
-                    .map_err(|e| format!("Failed to send transaction: {}", e))
+                let summary =
+                    single_sig_summary(&tx, &input_cells, &headers, &account, is_mainnet)?;
+                Ok(SignedTx::SingleSig { tx, summary })
             })();
-            let _ = tx_send.send((kind, result));
+            let _ = tx_sign.send((kind, signed));
         });
     }
 
-    /// Signs and sends a transaction on a password or Touch ID wallet: asks
-    /// for the key now, signs, then acts on the signed transaction.
-    pub(crate) fn sign_and_broadcast(
+    /// Signs a transaction on a password or Touch ID wallet: asks for the key
+    /// as it signs, once per signature, then acts on the signed transaction.
+    pub(crate) fn sign_with_password_or_keychain(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
-        input_cells: Vec<(ckb_types::packed::CellOutput, ckb_types::bytes::Bytes)>,
+        input_cells: Vec<ckb_mock_tx_types::MockInput>,
+        headers: Vec<ckb_types::core::HeaderView>,
         lock_args: String,
     ) {
-        // The caller sets AwaitingSignature before calling in, so this
-        // must return to Idle: cancelling the pinentry dialog is an
-        // ordinary outcome and would otherwise leave the UI reporting
-        // that it is still waiting for a signature.
-        let auth = match self.resolve_auth_key("sign and send the TX") {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::error!("{}", e);
-                self.tx_status = TransactionStatus::Idle;
-                self.status = Status::Error(e);
-                return;
-            }
-        };
         let (account, vault) = match self.find_signing_account(&lock_args) {
             Ok(found) => found,
             Err(e) => {
@@ -640,15 +703,17 @@ impl App {
             }
         };
         let is_mainnet = self.qp_client.is_mainnet();
-        match sign_transaction(
+        let signed = sign_transaction(
             &vault,
-            auth,
+            |purpose| self.resolve_auth_key(purpose),
             &account,
             kind,
             unsigned_tx,
             &input_cells,
+            &headers,
             is_mainnet,
-        ) {
+        );
+        match signed {
             Ok(signed) => self.forward_signed_tx(kind, signed),
             Err(e) => {
                 tracing::error!("{}", e);
@@ -657,15 +722,16 @@ impl App {
         }
     }
 
-    /// Signs and sends a transaction on a FIDO2 wallet. The security key and
-    /// the signing run in the background, so the window stays live while the
-    /// key waits for a touch; `poll_fido2_sign` acts on the signed transaction.
-    /// Failures show in the transaction log, as Trezor signing's do.
-    pub(crate) fn sign_and_broadcast_with_fido2(
+    /// Signs a transaction on a FIDO2 wallet. The security key and the signing
+    /// run in the background, so the window stays live while the key waits for
+    /// a touch; `poll_fido2_sign` acts on the signed transaction. Failures show
+    /// in the transaction log, as Trezor signing's do.
+    pub(crate) fn sign_with_fido2(
         &mut self,
         kind: TransactionKind,
         unsigned_tx: ckb_types::core::TransactionView,
-        input_cells: Vec<(ckb_types::packed::CellOutput, ckb_types::bytes::Bytes)>,
+        input_cells: Vec<ckb_mock_tx_types::MockInput>,
+        headers: Vec<ckb_types::core::HeaderView>,
         lock_args: String,
     ) {
         let credential_id = match self.get_fido2_credential() {
@@ -686,17 +752,16 @@ impl App {
         };
         let is_mainnet = self.qp_client.is_mainnet();
         let job = move || {
-            let signed = get_fido2_dek(&credential_id, "sign and send the TX").and_then(|auth| {
-                sign_transaction(
-                    &vault,
-                    auth,
-                    &account,
-                    kind,
-                    unsigned_tx,
-                    &input_cells,
-                    is_mainnet,
-                )
-            });
+            let signed = sign_transaction(
+                &vault,
+                |purpose| get_fido2_dek(&credential_id, purpose),
+                &account,
+                kind,
+                unsigned_tx,
+                &input_cells,
+                &headers,
+                is_mainnet,
+            );
             (kind, signed)
         };
         match spawn_fido2_job(job) {
@@ -716,7 +781,7 @@ impl App {
         let account = self
             .accounts
             .iter()
-            .find(|a| a.lock_args == lock_args)
+            .find(|a| a.lock_args() == lock_args)
             .cloned()
             .ok_or_else(|| "Account not found.".to_string())?;
         let variant = KeyVault::get_spx_variant(self.wallet_id)
@@ -724,95 +789,218 @@ impl App {
         Ok((account, KeyVault::new(variant, self.wallet_id)))
     }
 
-    /// Acts on a signed transaction: broadcasts a single-sig one, or waits
-    /// for the co-signers of a multisig one.
+    /// Holds a signed transaction in the review dialog, on the screen it was
+    /// made on, until the user decides what to do with it. A multisig one
+    /// this wallet's keys completed is ready to send like any other; one
+    /// still missing signatures waits to be saved for the other signers.
     pub(crate) fn forward_signed_tx(&mut self, kind: TransactionKind, signed: SignedTx) {
-        match signed {
-            SignedTx::SingleSig(signed_tx) => {
-                tracing::info!("Transaction signed successfully, sending to network.");
-                self.tx_status = TransactionStatus::Sending;
-                let qp_client = self.qp_client.clone();
-                let (tx_send, rx_send) = mpsc::channel();
-                self.transaction_send_rx = Some(rx_send);
-
-                std::thread::spawn(move || {
-                    let result = ckb_node::wallet_helpers::tx_builder::send_transaction(
-                        &qp_client, &signed_tx,
-                    )
-                    .map(|hash| format!("{:#x}", hash))
-                    .map_err(|e| format!("Failed to send transaction: {}", e));
-                    let _ = tx_send.send((kind, result));
-                });
+        let (tx, summary) = match signed {
+            SignedTx::SingleSig { tx, summary } => (ReviewTx::Ready(Box::new(tx)), summary),
+            SignedTx::Multisig(tx) => {
+                let summary = tx.request().summary().lines_for("this multisig");
+                if !tx.is_complete() {
+                    (ReviewTx::NeedsSignatures(tx), summary)
+                } else {
+                    match tx.finish() {
+                        Ok(done) => (ReviewTx::Ready(Box::new(done)), summary),
+                        // Kept as a file to save, so the signatures just made
+                        // aren't lost with it.
+                        Err(e) => {
+                            let msg = format!(
+                                "Failed to finish the multisig transaction: {}. Save it as a \
+                                 file instead.",
+                                e
+                            );
+                            tracing::error!("{}", msg);
+                            self.status = Status::Error(msg);
+                            (ReviewTx::NeedsSignatures(tx), summary)
+                        }
+                    }
+                }
             }
-            SignedTx::Multisig {
-                request,
-                unsigned_tx,
-                signature,
-            } => {
-                self.tx_status = TransactionStatus::AwaitingCoSigners {
-                    kind,
-                    request,
-                    unsigned_tx,
-                    signatures: vec![signature],
-                    import_response_json: String::new(),
-                    step1_done: false,
-                };
+        };
+        tracing::info!("Transaction signed, waiting for the user to decide what to do with it.");
+        self.tx_status = TransactionStatus::Signed {
+            kind,
+            tx,
+            summary,
+            since: std::time::Instant::now(),
+        };
+    }
+
+    /// Sends the signed transaction, once the user chooses to broadcast it.
+    pub(crate) fn broadcast_signed(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::Ready(signed_tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let (kind, signed_tx) = (*kind, signed_tx.as_ref().clone());
+        self.tx_status = TransactionStatus::Sending;
+
+        tracing::info!("Sending the signed transaction to the network.");
+        let qp_client = self.qp_client.clone();
+        let (tx_send, rx_send) = mpsc::channel();
+        self.transaction_submission_rx = Some(rx_send);
+
+        std::thread::spawn(move || {
+            let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
+            let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
+        });
+    }
+
+    /// Saves the signed transaction where the user chooses, without sending
+    /// it. A cancelled Save dialog or a failed save keeps it signed and
+    /// waiting, so the user can try again or broadcast it instead.
+    pub(crate) fn download_signed_for_broadcast(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::Ready(tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let kind = *kind;
+        let saved = UnsavedFile::from_signed_tx(kind, tx).and_then(|file| save_with_dialog(&file));
+        match saved {
+            Ok(Some(path)) => {
+                tracing::info!("Signed transaction saved to {}, not sent.", path.display());
+                self.finish_review(kind);
+                self.status = Status::Info(format!(
+                    "Signed transaction saved to {}. It was not sent. Until it is, a new \
+                     transaction may spend the same coins, and only the first to reach the \
+                     network goes through.",
+                    path.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("{}", e);
+                self.status = Status::Error(e);
             }
         }
     }
 
-    /// Assemble the collected multisig signatures and broadcast.
-    /// Called from the co-signer coordination UI when M signatures are collected.
-    pub(crate) fn submit_multisig_transaction(&mut self) {
-        let (kind, request, unsigned_tx, signatures) =
-            match std::mem::replace(&mut self.tx_status, TransactionStatus::Idle) {
-                TransactionStatus::AwaitingCoSigners {
-                    kind,
-                    request,
-                    unsigned_tx,
-                    signatures,
-                    ..
-                } => (kind, request, unsigned_tx, signatures),
-                other => {
-                    self.tx_status = other;
-                    return;
-                }
-            };
+    /// Saves a multisig transaction that still needs other signers as the
+    /// file they pass around, where the user chooses. A cancelled Save dialog
+    /// or a failed save keeps it waiting, so the user can try again.
+    ///
+    /// not neccesaraly fully signed.
+    pub(crate) fn download_multisigned_step(&mut self) {
+        let TransactionStatus::Signed {
+            kind,
+            tx: ReviewTx::NeedsSignatures(tx),
+            ..
+        } = &self.tx_status
+        else {
+            return;
+        };
+        let kind = *kind;
+        let saved = UnsavedFile::from_multisig_tx(tx, DEFAULT_FILE_NAME)
+            .and_then(|file| save_with_dialog(&file));
+        match saved {
+            Ok(Some(path)) => {
+                tracing::info!("Multisig transaction saved to {}.", path.display());
+                self.finish_review(kind);
+                self.status = Status::Info(format!(
+                    "Saved to {}. Send it to the other signers; when their signatures come \
+                     back, open it on the Multisig tab.",
+                    path.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("{}", e);
+                self.status = Status::Error(e);
+            }
+        }
+    }
 
-        let witness_lock =
-            match ckb_node::assemble_multisig_witness(&request.multisig_config, &signatures) {
-                Ok(w) => w,
-                Err(e) => {
-                    let msg = format!("Failed to assemble witness: {}", e);
-                    tracing::error!("{}", msg);
-                    self.tx_status = TransactionStatus::Error(msg);
-                    return;
-                }
-            };
+    /// Drops the signed transaction without sending or saving it. The form
+    /// it came from stays filled in, to change and sign again.
+    pub(crate) fn discard_signed(&mut self) {
+        if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
+            tracing::info!("Signed transaction discarded, not sent.");
+            self.tx_status = TransactionStatus::Idle;
+            self.status = Status::Info("Transaction discarded. Nothing was sent.".to_string());
+        }
+    }
 
-        let signed_tx =
-            match ckb_node::fill_witness(unsigned_tx, request.script_group_index, witness_lock) {
-                Ok(tx) => tx,
-                Err(e) => {
-                    let msg = format!("Failed to fill witness: {}", e);
-                    tracing::error!("{}", msg);
-                    self.tx_status = TransactionStatus::Error(msg);
-                    return;
-                }
-            };
+    /// Closes the review once the transaction has left it, downloaded or
+    /// saved: done with, as after a send, so the same payment isn't made
+    /// again by accident.
+    fn finish_review(&mut self, kind: TransactionKind) {
+        self.tx_status = TransactionStatus::Idle;
+        self.clear_form(kind);
+        if self.dao_view == DaoView::Deposit {
+            self.dao_view = DaoView::Overview;
+        }
+    }
 
-        tracing::info!("Multisig transaction assembled, sending to network.");
-        self.tx_status = TransactionStatus::Sending;
+    /// Clears the form a finished transaction came from: sent, or saved to
+    /// send later.
+    pub(crate) fn clear_form(&mut self, kind: TransactionKind) {
+        match kind {
+            TransactionKind::Transfer => {
+                self.transfer_recipient.clear();
+                self.transfer_amount.clear();
+                self.transfer_all = false;
+            }
+            TransactionKind::DaoDeposit
+            | TransactionKind::DaoPrepare
+            | TransactionKind::DaoWithdraw => {
+                self.dao_deposit_amount.clear();
+                self.dao_deposit_all = false;
+            }
+            // The Multisig panel is this transaction's form: done with once
+            // it's sent or downloaded. Its file on disk is kept.
+            TransactionKind::Multisig => self.open_multisig_tx = None,
+        }
+    }
+
+    /// Looks up again a transaction whose send got no usable answer, once
+    /// its wait is over, and sends it again when the node doesn't have it.
+    /// The result comes back on the send channel, like a send's.
+    pub(crate) fn submit_uncertain(&mut self) {
+        let (kind, tx, retry_at) = match &self.tx_status {
+            TransactionStatus::Uncertain {
+                kind, tx, retry_at, ..
+            } => (*kind, tx, *retry_at),
+            _ => return,
+        };
+        if self.transaction_submission_rx.is_some() || std::time::Instant::now() < retry_at {
+            return;
+        }
+
+        let signed_tx = (**tx).clone();
         let qp_client = self.qp_client.clone();
         let (tx_send, rx_send) = mpsc::channel();
-        self.transaction_send_rx = Some(rx_send);
+        self.transaction_submission_rx = Some(rx_send);
 
         std::thread::spawn(move || {
-            let result =
-                ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-                    .map(|hash| format!("{:#x}", hash))
-                    .map_err(|e| format!("Failed to send transaction: {}", e));
-            let _ = tx_send.send((kind, result));
+            let outcome = ckb_node::tx_builder::resubmit(&qp_client, &signed_tx);
+            let _ = tx_send.send((kind, SubmissionResult::new(outcome, signed_tx)));
         });
+    }
+
+    /// Gives up on a transaction whose send got no usable answer, when the
+    /// user chooses to: sending is allowed again, and the hash is reported so
+    /// the user can look the transaction up first.
+    pub(crate) fn stop_checking_submission(&mut self) {
+        let TransactionStatus::Uncertain { hash, .. } = &self.tx_status else {
+            return;
+        };
+        let msg = format!(
+            "Stopped checking transaction 0x{}. It may still have been sent: look it up before sending again.",
+            hash
+        );
+        tracing::warn!("{}", msg);
+        // A lookup still running belongs to the abandoned check.
+        self.transaction_submission_rx = None;
+        self.tx_status = TransactionStatus::Error(msg);
     }
 }

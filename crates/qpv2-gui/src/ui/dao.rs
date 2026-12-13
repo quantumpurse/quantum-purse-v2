@@ -4,11 +4,13 @@
 use eframe::egui;
 
 use super::utils::{
-    badge, ckb_split, device_waiting_line, extract_ar, format_duration_ms, ghost_button,
-    panel_frame, pin_popup_above_modal, row_hover, section_header, truncate_middle,
-    FIDO2_WAITING_TEXT, TREZOR_WAITING_TEXT,
+    badge, ckb_split, device_waiting_line, extract_ar, fido2_waiting_line, format_duration_ms,
+    ghost_button, panel_frame, pin_popup_above_modal, row_hover, section_header, truncate_middle,
+    TREZOR_WAITING_TEXT,
 };
-use crate::types::{display_font, label_font, AppColors, DaoView, Status, TransactionStatus};
+use crate::types::{
+    display_font, label_font, AppColors, DaoView, Status, TransactionKind, TransactionStatus,
+};
 use crate::utils::{format_ckb, format_ckb_balance};
 use crate::App;
 
@@ -111,20 +113,11 @@ impl App {
                         );
                 });
 
-                // The in-flight transaction status, and — when a multisig
-                // DAO operation pauses for co-signatures — the same
-                // coordination panel the transfer screen uses. Without
-                // this the flow is alive but invisible from this tab.
-                // While the deposit dialog is open it reports its own
-                // progress, so the log would only repeat it behind it.
+                // The in-flight transaction status. While the deposit
+                // dialog is open it reports its own progress, so the log
+                // would only repeat it behind it.
                 if self.dao_view != DaoView::Deposit {
-                    self.draw_tx_status_log(ui, true);
-                }
-                if matches!(
-                    &self.tx_status,
-                    TransactionStatus::AwaitingCoSigners { kind, .. } if kind.is_dao()
-                ) {
-                    self.show_cosigner_panel(ui);
+                    self.draw_tx_status_log(ui, TransactionKind::is_dao);
                 }
 
                 ui.add_space(14.0);
@@ -199,7 +192,10 @@ impl App {
     /// header to the current tip. `None` until both headers are cached.
     /// The realized payout lands at a future epoch boundary, so callers
     /// present this value as an estimate ("~").
-    pub(crate) fn estimated_deposit_interest(&self, cell: &ckb_node::DepositedCell) -> Option<u64> {
+    pub(crate) fn estimated_deposit_interest(
+        &self,
+        cell: &ckb_node::queries::DepositedCell,
+    ) -> Option<u64> {
         let dep_h = self.deposit_headers.get(&cell.block_number)?;
         let tip_h = self.node_status.tip_header.as_ref()?;
         let growth = extract_ar(tip_h) / extract_ar(dep_h);
@@ -212,19 +208,23 @@ impl App {
             return;
         }
 
-        // A multisig deposit pauses for co-signatures; the coordination
-        // panel lives on the DAO screen behind this modal, so close the
-        // modal to reveal it.
-        if matches!(self.tx_status, TransactionStatus::AwaitingCoSigners { .. }) {
+        // A send that got no answer is checked with a way to stop, which
+        // lives on the DAO screen behind this modal, so close the modal to
+        // reveal it.
+        if matches!(self.tx_status, TransactionStatus::Uncertain { .. }) {
             self.dao_view = DaoView::Overview;
             return;
         }
 
-        // When DAO deposit transaction succeeds, close the modal and return.
-        if matches!(self.tx_status, TransactionStatus::Success(_)) {
-            self.dao_view = DaoView::Overview;
+        // A signed deposit waits in the review dialog instead. This form
+        // stays open behind it, unseen, and shows again if the deposit is
+        // dropped, so it can be changed and signed again.
+        if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
             return;
         }
+
+        // A finished deposit, sent or failed, closes this modal and reports
+        // in the status bar: see `report_finished_tx_status`.
 
         let is_busy = !matches!(
             self.tx_status,
@@ -294,7 +294,7 @@ impl App {
                         } else {
                             let idx =
                                 self.dao_deposit_from_account.min(self.accounts.len() - 1);
-                            let lock_args = &self.accounts[idx].lock_args;
+                            let lock_args = self.accounts[idx].lock_args();
                             let bal = self
                                 .spendable_balances
                                 .get(lock_args)
@@ -304,26 +304,35 @@ impl App {
                                 Some(b) => format_ckb_balance(b),
                                 None => "--".to_string(),
                             };
-                            let ms = if self.accounts[idx].config.signers.len() > 1 {
+                            let ms = if self.accounts[idx].config().signers().len() > 1 {
                                 " multisig"
                             } else {
                                 ""
                             };
                             format!("Account #{} ({}){}", idx, bal_str, ms)
                         };
+                        let selected_color = if self.accounts.is_empty() {
+                            self.colors.text_muted
+                        } else {
+                            self.colors.accent
+                        };
 
                         let prev_picked_from_account = self.dao_deposit_from_account;
                         let from_combo = egui::ComboBox::from_id_salt("dao_deposit_from")
-                            .selected_text(&from_text)
+                            .selected_text(
+                                egui::RichText::new(&from_text)
+                                    .size(12.0)
+                                    .color(selected_color),
+                            )
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
                                 for (i, account) in self.accounts.iter().enumerate() {
                                     let bal = self
                                         .spendable_balances
-                                        .get(&account.lock_args)
+                                        .get(account.lock_args())
                                         .and_then(|b| b.as_ref())
                                         .copied();
-                                    let ms = if account.config.signers.len() > 1 {
+                                    let ms = if account.config().signers().len() > 1 {
                                         " multisig"
                                     } else {
                                         ""
@@ -342,6 +351,9 @@ impl App {
                                 }
                             });
                         pin_popup_above_modal(ui, &from_combo.response);
+                        from_combo
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if self.dao_deposit_from_account != prev_picked_from_account
                             && self.dao_deposit_all
                         {
@@ -394,7 +406,7 @@ impl App {
                                             .min(self.accounts.len() - 1);
                                         if let Some(sh) = self
                                             .spendable_balances
-                                            .get(&self.accounts[idx].lock_args)
+                                            .get(self.accounts[idx].lock_args())
                                             .copied()
                                             .flatten()
                                         {
@@ -448,7 +460,9 @@ impl App {
                                     .font(egui::FontId::monospace(12.0))
                                     .interactive(!is_busy);
                             ui.add(fee_edit);
-                        });
+                        })
+                        .header_response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
 
                         ui.add_space(12.0);
 
@@ -513,52 +527,9 @@ impl App {
                         }
 
                         // ── Status messages ──
-                        let mut copied_hash: Option<String> = None;
+                        // Only the signing hint: a finished deposit closes
+                        // this modal and reports in the status bar.
                         match &self.tx_status {
-                            TransactionStatus::Success(tx_hash) => {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("[ OK ]")
-                                            .font(label_font(10.0))
-                                            .color(self.colors.accent2),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "SENT 0x{}…{}",
-                                            &tx_hash[..8],
-                                            &tx_hash[tx_hash.len() - 8..]
-                                        ))
-                                        .size(11.0)
-                                        .color(self.colors.text_muted),
-                                    );
-                                    if ui
-                                        .add(ghost_button(
-                                            &self.colors,
-                                            "COPY",
-                                            egui::vec2(48.0, 18.0),
-                                        ))
-                                        .clicked()
-                                    {
-                                        copied_hash = Some(format!("0x{}", tx_hash));
-                                    }
-                                });
-                            }
-                            TransactionStatus::Error(e) => {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("[ERR ]")
-                                            .font(label_font(10.0))
-                                            .color(self.colors.danger),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(e)
-                                            .size(11.5)
-                                            .color(self.colors.danger),
-                                    );
-                                });
-                            }
                             // A Trezor signs on its own screen, so say where
                             // to look. The page's log says the same, but this
                             // dialog covers it.
@@ -579,15 +550,9 @@ impl App {
                                 ) =>
                             {
                                 ui.add_space(8.0);
-                                device_waiting_line(ui, &self.colors, FIDO2_WAITING_TEXT);
+                                fido2_waiting_line(ui, &self.colors);
                             }
                             _ => {}
-                        }
-
-                        if let Some(hash) = copied_hash {
-                            ui.ctx().copy_text(hash);
-                            self.status =
-                                Status::Info("Transaction hash copied!".to_string());
                         }
 
                         ui.add_space(12.0);
@@ -647,7 +612,7 @@ impl App {
             |lock_args: &str, accounts: &[qpv2_core::types::SphincsPlusAccount]| -> usize {
                 accounts
                     .iter()
-                    .position(|a| a.lock_args == lock_args)
+                    .position(|a| a.lock_args() == lock_args)
                     .unwrap_or(0)
             };
 

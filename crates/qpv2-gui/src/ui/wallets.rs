@@ -6,10 +6,10 @@ use qpv2_core::types::{AuthMethod, SingleSigConvention};
 use qpv2_core::KeyVault;
 
 use super::accounts::{header_cell, table_rule};
-use super::utils::truncate_middle;
+use super::utils::truncate_middle_to;
 use super::utils::{
-    auth_badge_label, badge, breathing_dot, device_waiting_line, ghost_button, hold_button,
-    panel_frame, row_hover, section_header, FIDO2_WAITING_TEXT,
+    auth_badge_label, badge, breathing_dot, fido2_waiting_line, ghost_button, hold_button,
+    paint_hold_fill, panel_frame, row_hover, section_header,
 };
 use crate::types::{display_font, label_font, Status};
 use crate::App;
@@ -17,13 +17,24 @@ use crate::App;
 const COL_NAME: f32 = 210.0;
 const COL_VAR: f32 = 110.0;
 const COL_AUTH: f32 = 100.0;
+const COL_PASS: f32 = 84.0;
 const COL_ACCT: f32 = 56.0;
 const ROW_H: f32 = 32.0;
 /// Width reserved for the right-aligned SWITCH / DELETE actions.
 const ACTIONS_W: f32 = 160.0;
-/// Hold duration on DELETE before a wallet is removed — destructive,
+
+/// How many characters of a wallet's path fit in a PATH cell `width` wide,
+/// at about 6.5 points a character (10.5-point monospace, as the Settings
+/// tables measure it), less a 12-point margin in case the font runs wider.
+/// The path is cut in the middle to fit, so it never runs under the SWITCH
+/// and DELETE buttons; the hover shows it whole.
+fn path_chars(width: f32) -> usize {
+    ((width - 12.0) / 6.5) as usize
+}
+
+/// Hold duration on DELETE before the backup question opens — destructive,
 /// so a plain click must never be enough.
-const HOLD_SECS: f64 = 2.0;
+const HOLD_SECS: f64 = 5.0;
 
 impl App {
     pub(crate) fn show_wallets_tab(&mut self, ui: &mut egui::Ui) {
@@ -48,7 +59,7 @@ impl App {
                 ui.add_space(14.0);
 
                 // Targets are collected during the loop and applied after
-                // it: the handlers mutate `wallet_cache` (the Vec being
+                // it: the handlers mutate `openable_wallets` (the Vec being
                 // iterated) via `refresh_wallet_cache` / `switch_wallet`.
                 let mut delete_target: Option<u32> = None;
                 let mut rename_target: Option<(u32, String)> = None;
@@ -69,7 +80,10 @@ impl App {
                                     ui,
                                     &self.colors,
                                     "01",
-                                    &format!("Wallet Registry // {}", self.wallet_cache.len()),
+                                    &format!(
+                                        "Wallet Registry // {}",
+                                        self.openable_wallets.len() + self.unopenable_wallets.len()
+                                    ),
                                 );
                             },
                         );
@@ -88,26 +102,28 @@ impl App {
                         }
                         let create =
                             ghost_button(&self.colors, "NEW WALLET", egui::vec2(120.0, 24.0));
+                        // Off during a device task, as the wallet switcher's is:
+                        // the dialog's backdrop stops the mouse but not the
+                        // keyboard, and opening the form again would empty it
+                        // under a create that is still waiting on the device.
+                        // See `device_task_in_flight`.
                         if ui
-                            .add(create)
+                            .add_enabled(!self.device_task_in_flight(), create)
                             .on_hover_text(
                                 "Create a wallet, import a seed phrase, or connect a Trezor",
                             )
                             .clicked()
                         {
-                            self.wallet_modal = crate::types::WalletModal::Create;
-                            self.new_wallet_name.clear();
-                            self.new_wallet_variant = crate::types::DEFAULT_SPX_VARIANT;
-                            self.import_from_v1 = false;
+                            self.open_wallet_modal();
                         }
                     });
                     if self.fido2_export_rx.is_some() {
                         ui.add_space(8.0);
-                        device_waiting_line(ui, &self.colors, FIDO2_WAITING_TEXT);
+                        fido2_waiting_line(ui, &self.colors);
                     }
                     ui.add_space(10.0);
 
-                    if self.wallet_cache.is_empty() {
+                    if self.openable_wallets.is_empty() && self.unopenable_wallets.is_empty() {
                         ui.label(
                             egui::RichText::new("NO WALLETS REGISTERED — CREATE ONE TO BEGIN.")
                                 .font(label_font(9.5))
@@ -123,27 +139,29 @@ impl App {
                     }
                 });
 
+                // A completed hold only opens the backup question; the
+                // wallet is deleted once the user answers yes.
                 if let Some(id) = delete_target {
+                    self.pending_wallet_delete = Some(id);
+                }
+                if let Some(id) = self.confirm_delete_dialog(ui.ctx()) {
                     let _ = keychain::delete_key(id);
                     let lock_args = KeyVault::get_all_lock_args(id).unwrap_or_default();
-                    let _ = ckb_node::wallet_helpers::lc::clear_wallet_scripts(
-                        &self.qp_client,
-                        &lock_args,
-                    );
+                    let _ = ckb_node::lc::clear_wallet_scripts(&self.qp_client, &lock_args);
 
                     match KeyVault::remove_wallet(id) {
                         Ok(()) => {
                             if id == self.wallet_id {
                                 self.lock_wallet();
                                 self.refresh_wallet_cache();
-                                if let Some(first) = self.wallet_cache.first() {
+                                if let Some(first) = self.openable_wallets.first() {
                                     let fid = first.id;
                                     let fname = first.name.clone();
                                     self.switch_wallet(fid, &fname);
                                 } else {
                                     self.wallet_id = 0;
                                     self.wallet_name.clear();
-                                    self.screen = crate::types::Screen::Setup;
+                                    self.screen = crate::types::Screen::Welcome;
                                 }
                             } else {
                                 self.refresh_wallet_cache();
@@ -203,21 +221,23 @@ impl App {
                 header_cell(ui, &self.colors, COL_NAME, "NAME", false);
                 header_cell(ui, &self.colors, COL_VAR, "VARIANT", false);
                 header_cell(ui, &self.colors, COL_AUTH, "AUTH", false);
+                header_cell(ui, &self.colors, COL_PASS, "PASSPHRASE", false);
                 header_cell(ui, &self.colors, COL_ACCT, "ACCTS", false);
                 header_cell(ui, &self.colors, 120.0, "PATH", false);
             });
             ui.add_space(4.0);
             table_rule(ui, &self.colors);
 
-            for i in 0..self.wallet_cache.len() {
+            for i in 0..self.openable_wallets.len() {
                 // Snapshot the row fields so the cell closures don't hold a
-                // borrow of `wallet_cache` while mutating rename state.
-                let cw = &self.wallet_cache[i];
+                // borrow of `openable_wallets` while mutating rename state.
+                let cw = &self.openable_wallets[i];
                 let cw_id = cw.id;
                 let cw_name = cw.name.clone();
                 let cw_variant = format!("{}", cw.spx_variant);
                 let auth_label = auth_badge_label(&cw.auth_method);
                 let cw_is_v1 = cw.single_sig_convention == SingleSigConvention::V1;
+                let cw_is_passphrase = cw.is_passphrase;
                 let fixed_name = matches!(cw.auth_method, AuthMethod::Fido2 { .. });
                 let cw_acct_count = cw.account_count;
                 let cw_path = cw.path.clone();
@@ -335,6 +355,31 @@ impl App {
                         );
 
                         ui.allocate_ui_with_layout(
+                            egui::vec2(COL_PASS, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(COL_PASS);
+                                if cw_is_passphrase {
+                                    ui.label(
+                                        egui::RichText::new("YES")
+                                            .size(11.5)
+                                            .color(self.colors.warn),
+                                    )
+                                    .on_hover_text(
+                                        "This wallet's keys also come from a passphrase. \
+                                         Restoring it takes the seed phrase and the passphrase.",
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("NO")
+                                            .size(11.5)
+                                            .color(self.colors.text_muted),
+                                    );
+                                }
+                            },
+                        );
+
+                        ui.allocate_ui_with_layout(
                             egui::vec2(COL_ACCT, ROW_H),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
@@ -353,12 +398,23 @@ impl App {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_min_width(path_w);
-                                ui.add(egui::Label::new(
-                                    egui::RichText::new(truncate_middle(&cw_path, 14, 16))
-                                        .size(10.5)
-                                        .color(self.colors.text_muted),
-                                ))
-                                .on_hover_text(&cw_path);
+                                let label = egui::Label::new(
+                                    egui::RichText::new(truncate_middle_to(
+                                        &cw_path,
+                                        path_chars(path_w),
+                                    ))
+                                    .size(10.5)
+                                    .color(self.colors.text_muted),
+                                )
+                                .sense(egui::Sense::click());
+                                let resp = ui
+                                    .add(label)
+                                    .on_hover_text(&cw_path)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    ui.ctx().copy_text(cw_path.clone());
+                                    self.status = Status::Info("Path copied!".to_string());
+                                }
                             },
                         );
 
@@ -401,7 +457,99 @@ impl App {
 
                 table_rule(ui, &self.colors);
             }
+
+            for i in 0..self.unopenable_wallets.len() {
+                let id = self.unopenable_wallets[i].id;
+                let path = self.unopenable_wallets[i].path.clone();
+                self.unreadable_wallet_row(ui, id, &path, delete_target, switch_target);
+                table_rule(ui, &self.colors);
+            }
         });
+    }
+
+    /// A wallet whose data can't be read, listed so it doesn't look deleted:
+    /// its seed may still be recoverable from its folder. It has no name or
+    /// details to show. SWITCH tries to open it, which says why it can't be.
+    fn unreadable_wallet_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u32,
+        path: &str,
+        delete_target: &mut Option<u32>,
+        switch_target: &mut Option<(u32, String)>,
+    ) {
+        let full_w = ui.available_width();
+        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(full_w, ROW_H));
+        if ui.rect_contains_pointer(rect) {
+            row_hover(ui.painter(), rect, &self.colors);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(full_w, ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_space(6.0);
+                // Spans the name and detail columns, which it has no data for.
+                let details_w = COL_NAME + COL_VAR + COL_AUTH + COL_PASS + COL_ACCT;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(details_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(details_w);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new("(data cannot be read)")
+                                .size(11.5)
+                                .color(self.colors.warn),
+                        ))
+                        .on_hover_text(
+                            "This wallet's data can't be read, so it can't be opened. Its seed \
+                             may still be recoverable from its folder.",
+                        );
+                    },
+                );
+
+                let path_w = (ui.available_width() - ACTIONS_W).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(path_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(path_w);
+                        // Copyable here most of all: this folder may be what
+                        // the wallet's seed is recovered from.
+                        let label = egui::Label::new(
+                            egui::RichText::new(truncate_middle_to(path, path_chars(path_w)))
+                                .size(10.5)
+                                .color(self.colors.text_muted),
+                        )
+                        .sense(egui::Sense::click());
+                        let resp = ui
+                            .add(label)
+                            .on_hover_text(path)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            ui.ctx().copy_text(path.to_string());
+                            self.status = Status::Info("Path copied!".to_string());
+                        }
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // As for other rows: a device task waiting on the user
+                    // would be dropped by a switch. See `device_task_in_flight`.
+                    let paused = self.device_task_in_flight();
+                    ui.add_space(6.0);
+                    self.delete_hold_button(ui, id, delete_target);
+                    ui.add_space(4.0);
+                    let sw = ghost_button(&self.colors, "SWITCH", egui::vec2(64.0, 20.0));
+                    if ui
+                        .add_enabled(!paused, sw)
+                        .on_hover_text("Show why it can't be opened")
+                        .clicked()
+                    {
+                        *switch_target = Some((id, format!("#{}", id)));
+                    }
+                });
+            },
+        );
     }
 
     /// Ghost-style DELETE in semantic red that must be held for
@@ -414,17 +562,24 @@ impl App {
         delete_target: &mut Option<u32>,
     ) {
         let del_id = ui.id().with(("wallet-del-hold", wallet_id));
-        if hold_button(
-            ui,
-            del_id,
-            "DELETE",
-            self.colors.danger,
-            egui::vec2(64.0, 20.0),
-            HOLD_SECS,
-            Some("Hold to delete"),
-        )
-        .fired
-        {
+        // Off while the backup question is open: `hold_button` reads the
+        // pointer and keys directly, past the dialog's backdrop, so a hold
+        // there could otherwise swap the wallet the dialog asks about.
+        let hold = ui
+            .add_enabled_ui(self.pending_wallet_delete.is_none(), |ui| {
+                hold_button(
+                    ui,
+                    del_id,
+                    "DELETE",
+                    self.colors.danger,
+                    egui::vec2(64.0, 20.0),
+                    HOLD_SECS,
+                    Some("Hold to delete"),
+                )
+            })
+            .inner;
+        paint_hold_fill(ui, &hold, self.colors.danger);
+        if hold.fired {
             *delete_target = Some(wallet_id);
         }
     }
@@ -432,8 +587,110 @@ impl App {
 
 /// Width of the notice shown while a seed export is in flight.
 const SEED_EXPORT_NOTICE_W: f32 = 420.0;
+/// Width of the dialog that asks about the backup before a delete.
+const DELETE_CONFIRM_W: f32 = 420.0;
 
 impl App {
+    /// The last step before a wallet is deleted: while `pending_wallet_delete` is
+    /// set, ask whether the user has the wallet's seed phrase backed up.
+    /// Returns the wallet to delete once they answer yes. CANCEL, Escape or
+    /// a click outside closes the dialog without deleting.
+    fn confirm_delete_dialog(&mut self, ctx: &egui::Context) -> Option<u32> {
+        let id = self.pending_wallet_delete?;
+        let name = self
+            .openable_wallets
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.clone());
+        let unreadable = self.unopenable_wallets.iter().any(|w| w.id == id);
+        // Gone from both lists since the hold: nothing left to ask about.
+        if name.is_none() && !unreadable {
+            self.pending_wallet_delete = None;
+            return None;
+        }
+        let title = match &name {
+            Some(name) => format!("DELETE WALLET '{}'?", name),
+            None => format!("DELETE WALLET #{}?", id),
+        };
+
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::new("wallet_delete_confirm"))
+            .backdrop_color(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180))
+            .frame(
+                egui::Frame::new()
+                    .fill(self.colors.surface)
+                    .stroke(egui::Stroke::new(1.0, self.colors.border2))
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(DELETE_CONFIRM_W);
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(label_font(12.0))
+                        .color(self.colors.danger),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "This removes the wallet from this computer. After that, its funds \
+                         can be recovered only from its seed phrase.",
+                    )
+                    .size(12.0)
+                    .color(self.colors.text_muted),
+                );
+                if unreadable {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Its data can't be read. Deleting also removes the folder its \
+                             seed may still be recovered from.",
+                        )
+                        .size(12.0)
+                        .color(self.colors.warn),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Do you have its seed phrase backed up?")
+                        .size(12.0)
+                        .color(self.colors.text),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Laid out right to left: YES, DELETE sits rightmost.
+                    let yes = egui::Button::new(
+                        egui::RichText::new("YES, DELETE")
+                            .font(label_font(11.0))
+                            .color(self.colors.danger),
+                    )
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::new(1.0, self.colors.danger))
+                    .corner_radius(0.0)
+                    .min_size(egui::vec2(110.0, 24.0));
+                    if ui.add(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    ui.add_space(8.0);
+                    let cancel = ghost_button(&self.colors, "CANCEL", egui::vec2(90.0, 24.0));
+                    if ui.add(cancel).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+
+        match answer {
+            Some(true) => self.pending_wallet_delete.take(),
+            Some(false) => {
+                self.pending_wallet_delete = None;
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Drawn while a seed export pinentry dialog is in flight.
     pub(crate) fn show_seed_export_blocking_overlay(&self, ctx: &egui::Context) {
         if self.seed_export_dialog_done_rx.is_none() {

@@ -58,13 +58,16 @@ fi
 echo "==> Building $BINARY_NAME ($BUILD_TYPE)..."
 cargo build -p qpv2-gui $CARGO_FLAGS
 
+# The two vendored projects are built from inside their own folders. rustup
+# picks the Rust version from the folder cargo runs in, so this builds each
+# with the version its own rust-toolchain file pins, the one its authors
+# test with. Pointing cargo at them from here with --manifest-path built
+# them with this project's Rust instead.
 echo "==> Building ckb-light-client ($BUILD_TYPE)..."
-cargo build -p ckb-light-client $CARGO_FLAGS \
-	--manifest-path "$PROJECT_ROOT/vendor/ckb-light-client/Cargo.toml"
+(cd "$PROJECT_ROOT/vendor/ckb-light-client" && cargo build -p ckb-light-client $CARGO_FLAGS)
 
 echo "==> Building ckb ($BUILD_TYPE)..."
-cargo build -p ckb $CARGO_FLAGS \
-	--manifest-path "$PROJECT_ROOT/vendor/ckb/Cargo.toml"
+(cd "$PROJECT_ROOT/vendor/ckb" && cargo build -p ckb $CARGO_FLAGS)
 
 LIGHT_CLIENT_BIN="$PROJECT_ROOT/vendor/ckb-light-client/target/$BUILD_TYPE/ckb-light-client"
 FULL_NODE_BIN="$PROJECT_ROOT/vendor/ckb/target/$BUILD_TYPE/ckb"

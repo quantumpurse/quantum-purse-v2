@@ -4,27 +4,160 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - 2026-06-XX
+## [2.0.0-rc.8] - 2026-12-13
 
-First major release. Adds the GUI and expands the CLI with multi-wallet support, hardware-backed authentication, and on-chain operations.
+### Upgrading from RC7
+- RC7 was a pre-release, and this release doesn't convert its data.
+- A wallet with accounts saved by RC7 doesn't open, and multisig requests and responses made by RC7 can't be opened.
+- The encrypted seed, wallet names, unlock methods, transaction history and node settings still work, and re-importing a seed phrase gives the same addresses.
+- Before upgrading, finish or abandon every RC7 multisig transaction, back up each seed phrase, and note each multisig's signers in order, threshold and required first signers.
+- After upgrading, export any seed phrase not backed up with `qp wallet export <name>`, then delete the old wallet with `qp wallet delete <name>`.
+- Import the seed phrase again with the same SPHINCS+ variant (and `--v1` if it came from Quantum Purse v1), add the same accounts, and re-create each multisig with the same signers, order and settings.
+- Create Trezor wallets again and re-add their accounts from the device.
 
-### Added — GUI
-- Desktop wallet application for macOS, Windows, and Linux.
-- Dashboard showing total balance, per-account balances, spendable vs DAO-locked breakdown, and recent transactions.
-- Send CKB with account selection, amount input, fee rate, and "send all" option.
-- NervosDAO support: deposit, request withdrawal, and withdraw with interest estimation and APC display.
-- Choose between Public RPC, Light Client, or Full Node backends. Switch between Mainnet and Testnet. Settings persist across sessions.
-- Manage multiple wallets: create, rename, delete, switch, import/export mnemonic.
-- Unlock with Touch ID (macOS), TPM PIN (Windows and Linux), or FIDO2 hardware key.
-- Password and mnemonic entry handled in a separate secure process.
+### Added
+- Signers pass one multisig transaction file around, sign it and merge copies, following the BIP 174 (PSBT) pattern.
+- `qp multisig show|sign|merge|submit` shows a transaction's summary and who has signed, and signs, merges and sends it.
+- Wallets can have an optional passphrase, shown in wallet lists.
+- The Accounts and Multisig pages show each address as a QR code; click to copy, hover to enlarge.
+- Settings offers custom colours and a light, dark or system theme.
+- Every transfer and DAO transaction goes through a review step, which warns about fees above 0.5 CKB.
+- Security-key authentication can be cancelled and times out after 45 seconds.
 
-### Added — CLI
-- Multi-wallet support with `--wallet <name>` flag and auto-generated names.
-- Keychain and FIDO2 authentication.
-- Raw SPHINCS+ verification command.
-- Mnemonic import and export.
+### Changed
+- The CLI is now `qp` (it was `qpv2-cli`), with wallet commands grouped under `qp wallet` and a new `--version`.
+- `transfer` and `dao` build a multisig transaction file when used with a multisig account.
+- CLI results go to standard output, as bare values when piped, and prompts and progress go to standard error.
+- Creating or importing a wallet in the CLI also creates its first account.
+- Wallet creation and multisig setup in the GUI are redesigned.
+- Deleting a wallet asks whether its seed phrase is backed up, and the GUI needs a five-second hold to confirm.
+- The GUI shows a sync meter, and node selection moved to Settings.
+- Dependencies and the bundled node sources are updated.
+
+### Fixed
+- A transaction the node didn't acknowledge is checked by its hash and retried, never paid twice.
+- The GUI follows a remote node's actual network and blocks sending while it differs from the wallet's.
+- Mainnet transactions find the lock script's code by its Type ID, with a pinned fallback.
+- An unreadable wallet stays listed, and failing to open one shows an error instead of an empty wallet.
+- Touch ID wallets keep working when fingerprints are added or removed, with clearer lockout instructions.
+- `qp util verify` exits with a failure status on an invalid signature.
+- Password length and strength checks count characters, not bytes.
+
+### Removed
+- Separate multisig request and response files are replaced by the single transaction file.
+- The CLI's `account recover` and `ckb sign` commands are removed; `qp util sign` signs messages.
 
 ### Security
-- Hardware-backed credential storage on all platforms: Secure Enclave (macOS), TPM (Windows, Linux), FIDO2 hardware keys.
-- Passwords and mnemonics never enter the wallet process — handled by a dedicated pinentry dialog.
-- Private keys derived on-the-fly and never stored. Sensitive data zeroized on drop.
+- Before signing, each input is checked against its transaction hash, and a transaction that overpays, spends another account's coins, or spends coins carrying a token or data is refused.
+- Multisig files and signatures are checked before signing or sending, and a request for the other network is refused.
+- Message signatures use a fixed label, so they can never authorise a transaction.
+- Signing with saved accounts that don't match the wallet's keys is refused, and so is adding accounts from a Trezor with a different seed.
+- Trezor pairing requires entering the code, and a connection is refused when more than one Trezor is plugged in.
+- Linux TPM sessions that seal and unseal the key are encrypted with a TPM-protected salt.
+- New passwords and PINs are confirmed in two dialogs on Windows.
+- Seed exports go only to new, owner-only files, and app data is private to the user on macOS and Linux.
+- Importing a wallet or storing a key never overwrites an existing seed or key.
+- Node headers with a zero DAO rate are refused, node queries stop after 1,000 pages, and batch RPC calls time out.
+- The wallet always starts its bundled node and no longer runs a program named in the config file.
+- Release builds pin every workflow action, build with locked dependencies, and sign the macOS app on a separate machine from the build.
+- serde_json is updated to 1.0.157, which fixes a stack overflow on untrusted JSON.
+
+## [2.0.0-rc.7] - 2026-10-23
+
+### Added
+- The CLI creates Trezor wallets (`init --trezor`), adds their accounts (`account new --network`), and approves transfers and DAO transactions on the device.
+- FIDO2 keys that verify the user on the device are supported, and new credentials are named after the wallet.
+
+### Changed
+- FIDO2 wallets can no longer be renamed.
+- New TPM PINs must be at least six characters.
+- Linux TPM wallets derive their key from the PIN differently, so wallets sealed by earlier versions can't be unlocked.
+- Trezor wallets refuse multisig accounts, which the device can't sign.
+
+### Fixed
+- Testnet addresses and transactions use the lock script's required VM version.
+- New accounts get their own index instead of zero.
+- The window stays responsive during hardware-wallet operations and seed export, and can't be closed while the seed phrase dialog is open.
+- A macOS crash from repeated FIDO2 device scans is fixed.
+- A failed first-account creation no longer mixes the new wallet's unlock method into the open wallet.
+
+### Security
+- The node's genesis block is checked against the selected network before the connection is trusted.
+- Imported seed phrases with repeated component mnemonics are refused, since they could expose the seed.
+- FIDO2 responses must confirm that the device verified the user.
+
+## [2.0.0-rc.6] - 2026-08-18
+
+### Added
+- The GUI connects to a Trezor and signs on it, and CLI transfers can be signed on a Trezor; Trezor multisig isn't supported.
+- A v1 import option (`--v1` in the CLI) restores the addresses of the Quantum Purse v1 web wallet.
+
+### Changed
+- New single-sig accounts use the standard address convention, which gives different addresses than before for the same keys.
+- Windows keychain wallets use TPM sealing with a PIN instead of Windows Hello.
+
+### Fixed
+- Linux TPM wallet creation no longer fails before the wallet folder exists.
+- Fixed-amount transfers no longer pay slightly less than the requested fee rate.
+
+## [2.0.0-rc.5] - 2026-07-02
+
+### Fixed
+- macOS release builds call the renamed bundle script, and Windows builds find the bundled node programs and password dialog.
+
+## [2.0.0-rc.4] - 2026-06-30
+
+### Changed
+- macOS release builds are signed and notarized.
+
+## [2.0.0-rc.3] - 2026-06-20
+
+### Added
+- Multisig accounts can be created and signed for in the GUI and CLI, with co-signers exchanging requests and responses.
+- The CLI sends transfers and makes DAO deposits, withdrawal requests and withdrawals.
+- The redesigned GUI shows balance history charts.
+
+### Changed
+- Saved accounts now need a signer configuration, so account files from earlier versions don't load.
+
+### Fixed
+- Transfers between addresses on different networks are refused.
+
+## [2.0.0-rc.2] - 2026-05-31
+
+### Added
+- The wallet shows estimated DAO earnings, deposit age and withdrawal timing.
+- The annual percentage compensation (APC) is calculated from chain data instead of a fixed estimate.
+
+### Changed
+- The total includes compensation earned by DAO withdrawal requests, and DAO earnings are shown separately.
+- DAO rates and deposit headers come from the public RPC node even when using a light client or full node.
+
+### Fixed
+- Available balance is calculated from spendable cells instead of the total minus DAO deposits.
+- Cached balances are kept when a balance request fails, and brief HTTP errors no longer show alerts.
+
+## [2.0.0-rc.1] - 2026-05-26
+
+### Added
+- A desktop wallet shows account balances, DAO-locked balances and recent transactions.
+- Sending CKB supports account selection, adjustable fees and sending everything.
+- NervosDAO deposits, withdrawal requests and withdrawals with compensation are supported.
+- The wallet connects through a public RPC node, a light client or a full node.
+- Multiple wallets can be created and managed, with seed phrase import and export.
+- CLI commands create and recover accounts, sign and verify raw SPHINCS+ messages, and get and sign CKB transaction messages.
+- CLI wallets are chosen with `--wallet`, and can be listed and renamed.
+- Wallets unlock with a password, the platform's credential store or a compatible FIDO2 security key.
+
+### Security
+- Sensitive strings and bytes are wiped from memory when dropped.
+- Passwords and seed phrases are typed in a separate dialog process, never in the wallet.
+
+[2.0.0-rc.8]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.7...v2.0.0-rc.8
+[2.0.0-rc.7]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.6...v2.0.0-rc.7
+[2.0.0-rc.6]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.5...v2.0.0-rc.6
+[2.0.0-rc.5]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.4...v2.0.0-rc.5
+[2.0.0-rc.4]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.3...v2.0.0-rc.4
+[2.0.0-rc.3]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.2...v2.0.0-rc.3
+[2.0.0-rc.2]: https://github.com/quantumpurse/quantum-purse-v2/compare/v2.0.0-rc.1...v2.0.0-rc.2
+[2.0.0-rc.1]: https://github.com/quantumpurse/quantum-purse-v2/releases/tag/v2.0.0-rc.1

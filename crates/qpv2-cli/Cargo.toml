@@ -2,12 +2,12 @@
 name = "qpv2-cli"
 version = "0.1.0"
 edition = "2021"
-description = "A SPHINCS+ wallet for CKB blockchain."
+description = "Quantum Purse v2 in CLI."
 repository = "https://github.com/quantumpurse/quantum-purse-v2.git"
 license = "MIT"
 
 [[bin]]
-name = "qpv2-cli"
+name = "qp"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,10 +19,33 @@ clap = { version = "4.5.60", features = ["derive"] }
 rpassword = "7.4.0"
 hex = "0.4.3"
 serde_json = "1.0"
-ckb-sdk = { version = "5.0.0", features = ["native-tls-vendored"] }
-ckb-types = "=1.0.1"
-ckb-jsonrpc-types = "=1.0.2"
+ckb-sdk = { workspace = true, features = ["native-tls-vendored"] }
+ckb-types = { workspace = true }
+ckb-jsonrpc-types = { workspace = true }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-tracing-appender = "0.2"
 names = { version = "0.14.0", default-features = false }
+
+# A seed phrase saved to a file must be readable by its owner only. On Windows
+# that takes an access list given as the file is created, which Rust's own
+# file API can't pass, naming the account that runs the program. Same version
+# as the keychain's.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_Security_Authorization",
+	"Win32_Storage_FileSystem",
+	"Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The tests get the core's throwaway wallet store, and can't reach the real
+# one: with this feature on, a storage call without a store panics.
+qpv2-core = { path = "../qpv2-core", features = ["test-store"] }
+# The tests get the mock keychain, and can't reach the system's: with this
+# feature on, a keychain call without a mock panics.
+keychain = { path = "../keychain", features = ["test-keychain"] }
+# The multisig tests build a transaction file without a node, giving the
+# cells it spends by hand. Same version as the core's.
+ckb-mock-tx-types = { workspace = true }

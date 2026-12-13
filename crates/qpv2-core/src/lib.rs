@@ -5,23 +5,20 @@
 //! and the SPHINCS+ signature scheme for post-quantum transaction signing. The master seed is encrypted and stored
 //! locally in files, with access authenticated via password (Scrypt) or pre-derived key (e.g. passkey PRF + HKDF).
 
-use fips205::{
-    traits::{KeyGen, SerDes, Signer, Verifier},
-    *,
-};
-use hex::encode;
-use zeroize::Zeroize;
-
+mod bip174;
 pub mod constants;
-mod containers;
 pub mod db;
-mod macros;
+mod master_seed;
 pub mod pinentry;
+#[cfg(test)]
+mod tests;
+mod tx_summary;
 pub mod types;
 pub mod utilities;
 
-use crate::constants::KDF_PATH_PREFIX;
-pub use containers::{SecureString, SecureVec};
+// The secret containers live in `qp-keys`, with the cryptography that
+// makes and reads them.
+pub use qp_keys::{SecureString, SecureVec};
 use types::*;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -35,57 +32,6 @@ pub struct KeyVault {
 impl KeyVault {
     pub fn new(variant: SpxVariant, wallet_id: u32) -> Self {
         KeyVault { variant, wallet_id }
-    }
-
-    /// To derive SPHINCS+ key pair. One master seed can derive multiple child index-based SPHINCS+ key pairs on demand.
-    ///
-    /// **Parameters**:
-    /// - `seed: &[u8]` - The master seed from which the child sphincs+ key is derived. MUST carry at least N*3 bytes of entropy or panics.
-    /// - `index: u32` - The index of the child sphincs+ key to be derived.
-    ///
-    /// **Returns**:
-    /// - `Result<(SecureVec, SecureVec), String>` - The SPHINCS+ key pair on success, or an error message on failure.
-    ///
-    /// Warning: Proper zeroization of the input seed is the responsibility of the caller.
-    fn derive_spx_keys(&self, seed: &[u8], index: u32) -> Result<(SecureVec, SecureVec), String> {
-        match self.variant {
-            SpxVariant::Sha2128S => {
-                spx_keygen!(slh_dsa_sha2_128s::KG, slh_dsa_sha2_128s::N, seed, index)
-            }
-            SpxVariant::Sha2128F => {
-                spx_keygen!(slh_dsa_sha2_128f::KG, slh_dsa_sha2_128f::N, seed, index)
-            }
-            SpxVariant::Sha2192S => {
-                spx_keygen!(slh_dsa_sha2_192s::KG, slh_dsa_sha2_192s::N, seed, index)
-            }
-            SpxVariant::Sha2192F => {
-                spx_keygen!(slh_dsa_sha2_192f::KG, slh_dsa_sha2_192f::N, seed, index)
-            }
-            SpxVariant::Sha2256S => {
-                spx_keygen!(slh_dsa_sha2_256s::KG, slh_dsa_sha2_256s::N, seed, index)
-            }
-            SpxVariant::Sha2256F => {
-                spx_keygen!(slh_dsa_sha2_256f::KG, slh_dsa_sha2_256f::N, seed, index)
-            }
-            SpxVariant::Shake128S => {
-                spx_keygen!(slh_dsa_shake_128s::KG, slh_dsa_shake_128s::N, seed, index)
-            }
-            SpxVariant::Shake128F => {
-                spx_keygen!(slh_dsa_shake_128f::KG, slh_dsa_shake_128f::N, seed, index)
-            }
-            SpxVariant::Shake192S => {
-                spx_keygen!(slh_dsa_shake_192s::KG, slh_dsa_shake_192s::N, seed, index)
-            }
-            SpxVariant::Shake192F => {
-                spx_keygen!(slh_dsa_shake_192f::KG, slh_dsa_shake_192f::N, seed, index)
-            }
-            SpxVariant::Shake256S => {
-                spx_keygen!(slh_dsa_shake_256s::KG, slh_dsa_shake_256s::N, seed, index)
-            }
-            SpxVariant::Shake256F => {
-                spx_keygen!(slh_dsa_shake_256f::KG, slh_dsa_shake_256f::N, seed, index)
-            }
-        }
     }
 
     /// Validates an authentication key, returning an error if it is empty or uninitialized.
@@ -140,7 +86,7 @@ impl KeyVault {
     /// **Returns**:
     /// - `Result<SingleSigConvention, String>` - The single-sig convention recorded at wallet creation, or an error on failure.
     pub fn get_single_sig_convention(wallet_id: u32) -> Result<SingleSigConvention, String> {
-        Ok(Self::read_wallet_info(wallet_id)?.single_sig_convention)
+        Ok(Self::get_meta(wallet_id)?.single_sig_convention)
     }
 
     /// Retrieves all SPHINCS+ lock script arguments (processed public keys) from the database in the order they get inserted.
@@ -151,7 +97,7 @@ impl KeyVault {
         let accounts = db::get_singlesig_accounts(wallet_id).map_err(|e| e.to_string())?;
         let lock_args_array: Vec<String> = accounts
             .into_iter()
-            .map(|account| account.lock_args)
+            .map(|account| account.lock_args().to_string())
             .collect();
         Ok(lock_args_array)
     }
@@ -166,6 +112,49 @@ impl KeyVault {
         db::get_multisig_accounts(wallet_id).map_err(|e| e.to_string())
     }
 
+    /// Finds which of this wallet's single-sig accounts are signers of a
+    /// multisig. Returns each such signer with the account's lock args, in
+    /// index order: a wallet holding several of the keys gets one entry per
+    /// key, to sign with each. The GUI and the CLI both use it to sign and to
+    /// co-sign. Refuses a wallet holding none of the keys.
+    pub fn find_local_signers(
+        wallet_id: u32,
+        config: &MultisigConfig,
+    ) -> Result<Vec<LocalSigner>, String> {
+        let found = Self::local_signers(wallet_id, config)?;
+        if found.is_empty() {
+            return Err("No account in this wallet is a signer of this multisig.".to_string());
+        }
+        Ok(found)
+    }
+
+    /// The same as `find_local_signers`, but a wallet holding none of the
+    /// keys gives an empty list rather than an error: for asking whether
+    /// this wallet can sign, where "no" is an answer, not a failure.
+    pub fn local_signers(
+        wallet_id: u32,
+        config: &MultisigConfig,
+    ) -> Result<Vec<LocalSigner>, String> {
+        let accounts = Self::get_singlesig_accounts(wallet_id)?;
+        let found: Vec<LocalSigner> = config
+            .signers()
+            .iter()
+            .filter_map(|signer| {
+                accounts
+                    .iter()
+                    .find(|a| {
+                        let own = &a.config().signers()[0];
+                        own.pubkey() == signer.pubkey() && own.variant() == signer.variant()
+                    })
+                    .map(|a| LocalSigner {
+                        signer: signer.clone(),
+                        lock_args: a.lock_args().to_string(),
+                    })
+            })
+            .collect();
+        Ok(found)
+    }
+
     /// Retrieves all accounts (single-sig + multisig) combined.
     pub fn get_all_accounts(wallet_id: u32) -> Result<Vec<SphincsPlusAccount>, String> {
         let mut all = db::get_singlesig_accounts(wallet_id).map_err(|e| e.to_string())?;
@@ -177,7 +166,7 @@ impl KeyVault {
     pub fn get_all_lock_args(wallet_id: u32) -> Result<Vec<String>, String> {
         Ok(Self::get_all_accounts(wallet_id)?
             .into_iter()
-            .map(|a| a.lock_args)
+            .map(|a| a.lock_args().to_string())
             .collect())
     }
 
@@ -210,6 +199,7 @@ impl KeyVault {
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to encrypt the generated master seed.
     /// - `auth_method: AuthMethod` - The authentication method to record in wallet metadata.
+    /// - `is_passphrase: bool` - Whether the wallet's keys are derived with a passphrase, recorded in wallet metadata.
     ///
     /// **Returns**:
     /// - `Result<(), String>` - Ok on success, or an error on failure.
@@ -239,6 +229,7 @@ impl KeyVault {
         auth: AuthKey,
         auth_method: AuthMethod,
         name: &str,
+        is_passphrase: bool,
     ) -> Result<(), String> {
         Self::validate_auth(&auth)?;
         db::wallets::validate_wallet_name(name, None).map_err(|e| e.to_string())?;
@@ -277,6 +268,7 @@ impl KeyVault {
             spx_variant: self.variant,
             auth_method,
             single_sig_convention: SingleSigConvention::Standard,
+            is_passphrase,
         };
         db::set_wallet_info(self.wallet_id, wallet_info).map_err(|e| e.to_string())?;
 
@@ -287,63 +279,56 @@ impl KeyVault {
     ///
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to decrypt the master seed.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
     ///
     /// **Returns**:
     /// - `Result<String, String>` - The hex-encoded SPHINCS+ lock argument (processed SPHINCS+ public key) of the account on success, or an error on failure.
-    pub fn gen_singlesig_account(&self, auth: AuthKey) -> Result<SphincsPlusAccount, String> {
+    pub fn gen_singlesig_account(
+        &self,
+        auth: AuthKey,
+        passphrase: Option<&str>,
+    ) -> Result<SphincsPlusAccount, String> {
         Self::validate_auth(&auth)?;
 
-        // Get and decrypt the master seed
-        let payload = db::get_encrypted_seed(self.wallet_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!("Master seed not found");
-                "Master seed not found".to_string()
-            })?;
-        let seed = utilities::decrypt(&auth, payload)?;
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let index = Self::get_singlesig_lock_args(self.wallet_id)?.len() as u32;
+        let index = Self::get_singlesig_accounts(self.wallet_id)?.len() as u32;
         tracing::info!(
             "Deriving new account (wallet_id={}, index={})",
             self.wallet_id,
             index
         );
-        let (pub_key, _) = self.derive_spx_keys(&seed, index).map_err(|e| {
+        let (pub_key, _) = seed.derive_spx_keys(index).map_err(|e| {
             let msg = format!("Key derivation error: {}", e);
             tracing::error!("{}", msg);
             msg
         })?;
 
         let single_sig_convention = Self::get_single_sig_convention(self.wallet_id)?;
-        let config = MultisigConfig::single_sig(
+        let config = MultisigConfig::new_singlesig(
             self.variant,
             pub_key.as_ref().to_vec(),
             single_sig_convention,
         );
-        let lock_script_args = config.lock_script_args();
-
-        let account = SphincsPlusAccount {
-            index,
-            lock_args: encode(lock_script_args),
-            config,
-            initiating_signer_lock_args: None,
-        };
+        let account = SphincsPlusAccount::new(index, config);
 
         db::add_singlesig_account(self.wallet_id, account.clone()).map_err(|e| e.to_string())?;
 
         Ok(account)
     }
 
-    /// Creates a multisig account using an existing single-sig account as
-    /// the local signer, combined with external co-signers. All signers
-    /// are sorted by pubkey bytes to produce a deterministic address.
+    /// Creates a multisig account from its signers. Every signer comes with
+    /// its index, and the signers are placed in index order: that order is
+    /// hashed into the address, and the first R of it must always sign. Your
+    /// own key is one of the signers like any other; at least one signer must
+    /// be a key this wallet holds, or the wallet could never sign for the
+    /// account.
     ///
     /// **Parameters**:
-    /// - `wallet_id` - The wallet containing the single-sig account.
-    /// - `singlesig_lock_args` - Lock args of the single-sig account to use as local signer.
-    /// - `co_signers` - External signers (variant + pubkey) to include.
+    /// - `wallet_id` - The wallet that holds at least one of the signers' keys.
+    /// - `signers` - All signers (index + variant + pubkey), your own included.
     /// - `threshold` - Minimum signatures required to unlock (M).
-    /// - `required_first_n` - How many of the first N sorted signers must always sign (R).
+    /// - `required_first_n` - How many signers, from index 0, must always sign (R).
     ///
     /// **Returns**:
     /// - The new multisig account on success, or an error on failure.
@@ -353,48 +338,27 @@ impl KeyVault {
     /// funds this wallet can never spend.
     pub fn gen_multisig_account(
         wallet_id: u32,
-        singlesig_lock_args: &str,
-        co_signers: Vec<types::Signer>,
+        signers: Vec<types::Signer>,
         threshold: u8,
         required_first_n: u8,
     ) -> Result<SphincsPlusAccount, String> {
-        if let AuthMethod::Trezor { .. } = Self::read_wallet_info(wallet_id)?.auth_method {
+        if let AuthMethod::Trezor { .. } = Self::get_meta(wallet_id)?.auth_method {
             return Err(
                 "Creating a multisig account on a Trezor wallet is not supported yet.".to_string(),
             );
         }
 
-        let singlesig = db::get_singlesig_account(wallet_id, singlesig_lock_args)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!(
-                    "Single-sig account not found (lock_args={})",
-                    singlesig_lock_args
-                );
-                "Single-sig account not found.".to_string()
-            })?;
-
-        let local_signer = singlesig.config.signers[0].clone();
         tracing::info!(
-            "Creating multisig account (wallet_id={}, local_signer={}..., co_signers={})",
+            "Creating multisig account (wallet_id={}, signers={})",
             wallet_id,
-            &singlesig_lock_args[..8.min(singlesig_lock_args.len())],
-            co_signers.len()
+            signers.len()
         );
 
-        let mut signers = co_signers;
-        signers.push(local_signer);
-        signers.sort_by(|a, b| a.pubkey.cmp(&b.pubkey));
-
-        let config = MultisigConfig::new(required_first_n, threshold, signers)?;
-        let lock_script_args = config.lock_script_args();
-
-        let account = SphincsPlusAccount {
-            index: 0,
-            lock_args: encode(lock_script_args),
-            config,
-            initiating_signer_lock_args: Some(singlesig_lock_args.to_string()),
-        };
+        let config = MultisigConfig::new_multisig(required_first_n, threshold, signers)?;
+        // Refuses a multisig this wallet holds no key for.
+        Self::find_local_signers(wallet_id, &config)?;
+        let next = Self::get_multisig_accounts(wallet_id)?.len() as u32;
+        let account = SphincsPlusAccount::new(next, config);
 
         db::add_multisig_account(wallet_id, account.clone()).map_err(|e| e.to_string())?;
 
@@ -402,13 +366,14 @@ impl KeyVault {
     }
 
     /// Imports master seed from a mnemonic phrase, encrypts it, and stores it.
-    /// Overwrites the existing master seed.
+    /// Errors if the master seed already exists.
     ///
     /// **Parameters**:
     /// - `seed_phrase: SecureString` - The mnemonic phrase to import.
     ///   There're only 3 options accepted: 36, 54 or 72 words.
     /// - `auth: AuthKey` - The authentication key used to encrypt the translated master seed.
     /// - `auth_method: AuthMethod` - The authentication method to record in wallet metadata.
+    /// - `is_passphrase: bool` - Whether the wallet's keys are derived with a passphrase, recorded in wallet metadata.
     ///
     /// **Returns**:
     /// - `Result<(), String>` - Ok on success, or an error on failure.
@@ -443,16 +408,26 @@ impl KeyVault {
         auth_method: AuthMethod,
         name: &str,
         single_sig_convention: SingleSigConvention,
+        is_passphrase: bool,
     ) -> Result<(), String> {
         Self::validate_auth(&auth)?;
         db::wallets::validate_wallet_name(name, None).map_err(|e| e.to_string())?;
+
+        if Self::has_master_seed(self.wallet_id)? {
+            tracing::error!("Master seed already exists (wallet_id={})", self.wallet_id);
+            return Err("Master seed already exists".to_string());
+        }
 
         if seed_phrase.is_empty() || seed_phrase.is_uninitialized() {
             tracing::error!("Seed phrase cannot be empty or uninitialized");
             return Err("Seed phrase cannot be empty or uninitialized".to_string());
         }
 
-        let combined_entropy = utilities::seed_phrase_to_entropy(self.variant, &seed_phrase)?;
+        let combined_entropy = utilities::seed_phrase_to_entropy(self.variant, &seed_phrase)
+            .map_err(|e| {
+                tracing::error!("{}", e);
+                e
+            })?;
 
         tracing::info!(
             "Importing seed phrase (wallet_id={}, variant={}, name={})",
@@ -470,6 +445,7 @@ impl KeyVault {
             spx_variant: self.variant,
             auth_method,
             single_sig_convention,
+            is_passphrase,
         };
         db::set_wallet_info(self.wallet_id, wallet_info).map_err(|e| e.to_string())?;
 
@@ -498,13 +474,54 @@ impl KeyVault {
             })?;
 
         let entropy = utilities::decrypt(&auth, payload)?;
-        utilities::entropy_to_seed_phrase(self.variant, &entropy)
+        utilities::entropy_to_seed_phrase(self.variant, &entropy).map_err(|e| {
+            tracing::error!("{}", e);
+            e
+        })
+    }
+
+    /// Verify that the account is a single-sig account and return it for signing.
+    fn require_singlesig_account(
+        wallet_id: u32,
+        lock_args: &str,
+    ) -> Result<SphincsPlusAccount, String> {
+        let account = Self::get_account(wallet_id, lock_args)?.ok_or_else(|| {
+            tracing::error!("Account not found");
+            "Account not found".to_string()
+        })?;
+        if !account.config().is_single_sig() {
+            return Err(
+                "That's a multisig account. It's signed by its signers' own accounts.".to_string(),
+            );
+        }
+        Ok(account)
+    }
+
+    /// Verify that the account's public key matches the one derived from the master seed, and return the private key for signing.
+    fn derive_verified_private_key(
+        seed: &MasterSeed,
+        account: &SphincsPlusAccount,
+    ) -> Result<SecureVec, String> {
+        let (pub_key, pri_key) = seed.derive_spx_keys(account.index())?;
+        // `require_singlesig_account` allows only single-sig accounts, which have one signer by index 0.
+        if pub_key.as_ref() != account.config().signers()[0].pubkey() {
+            let msg = format!(
+                "Account {} in this wallet's account file doesn't come from the wallet's seed, \
+                 so it can't be signed for. The file may have been changed; restore the wallet \
+                 from its seed phrase.",
+                account.lock_args()
+            );
+            tracing::error!("{}", msg);
+            return Err(msg);
+        }
+        Ok(pri_key)
     }
 
     /// Sign and produce a valid signature for the CKB Blockchain Quantum Resistant Lock Script.
     ///
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to decrypt the private key.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
     /// - `lock_args: String` - The hex-encoded lock script's arguments corresponding to the SPHINCS+ public key of the account that signs.
     /// - `message: Vec<u8>` - The CKB transaction message all. For details check https://github.com/xxuejie/rfcs/blob/cighash-all/rfcs/0000-ckb-tx-message-all/0000-ckb-tx-message-all.md
     ///
@@ -513,6 +530,7 @@ impl KeyVault {
     pub fn ckb_sign(
         &self,
         auth: AuthKey,
+        passphrase: Option<&str>,
         lock_args: String,
         message: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
@@ -524,66 +542,27 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::get_account(self.wallet_id, &lock_args)?.ok_or_else(|| {
-            tracing::error!("Account not found");
-            "Account not found".to_string()
-        })?;
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
 
-        // Get and decrypt the master seed
-        let payload = db::get_encrypted_seed(self.wallet_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!("Master seed not found");
-                "Master seed not found".to_string()
-            })?;
-        let seed = utilities::decrypt(&auth, payload)?;
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = self.derive_spx_keys(&seed, account.index)?;
-        let config = &account.config;
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
 
-        match self.variant {
-            SpxVariant::Sha2128S => {
-                ckb_spx_sign!(slh_dsa_sha2_128s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2128F => {
-                ckb_spx_sign!(slh_dsa_sha2_128f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake128S => {
-                ckb_spx_sign!(slh_dsa_shake_128s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake128F => {
-                ckb_spx_sign!(slh_dsa_shake_128f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2192S => {
-                ckb_spx_sign!(slh_dsa_sha2_192s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2192F => {
-                ckb_spx_sign!(slh_dsa_sha2_192f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake192S => {
-                ckb_spx_sign!(slh_dsa_shake_192s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake192F => {
-                ckb_spx_sign!(slh_dsa_shake_192f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2256S => {
-                ckb_spx_sign!(slh_dsa_sha2_256s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Sha2256F => {
-                ckb_spx_sign!(slh_dsa_sha2_256f, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake256S => {
-                ckb_spx_sign!(slh_dsa_shake_256s, pri_key, &message, self.variant, config)
-            }
-            SpxVariant::Shake256F => {
-                ckb_spx_sign!(slh_dsa_shake_256f, pri_key, &message, self.variant, config)
-            }
-        }
+        // The signature comes from `qp-keys`; the witness lock around it, in
+        // the layout the lock script reads, from the account's config in
+        // `qr-lock-kit`. The config's public key is the one just checked
+        // against the key that signs.
+        let (signature, _) = qp_keys::sign(self.variant, &pri_key, &message)?;
+        account.config().assemble_multisig_witness(&[MsigSignature {
+            signer_index: 0,
+            signature,
+        }])
     }
 
     /// Raw SPHINCS+ sign
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to decrypt the private key.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
     /// - `lock_args: String` - The hex-encoded lock script's arguments corresponding to the SPHINCS+ public key of the account that signs.
     /// - `message: Vec<u8>` - The CKB transaction message all. For details check https://github.com/xxuejie/rfcs/blob/cighash-all/rfcs/0000-ckb-tx-message-all/0000-ckb-tx-message-all.md
     ///
@@ -592,6 +571,7 @@ impl KeyVault {
     pub fn raw_sign(
         &self,
         auth: AuthKey,
+        passphrase: Option<&str>,
         lock_args: String,
         message: Vec<u8>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -603,120 +583,81 @@ impl KeyVault {
             &lock_args[..8.min(lock_args.len())]
         );
 
-        let account = Self::get_account(self.wallet_id, &lock_args)?.ok_or_else(|| {
-            tracing::error!("Account not found");
-            "Account not found".to_string()
-        })?;
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
 
-        // Get and decrypt the master seed
-        let payload = db::get_encrypted_seed(self.wallet_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!("Master seed not found");
-                "Master seed not found".to_string()
-            })?;
-        let seed = utilities::decrypt(&auth, payload)?;
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
 
-        let (_, pri_key) = self.derive_spx_keys(&seed, account.index)?;
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
 
-        match self.variant {
-            SpxVariant::Sha2128S => {
-                raw_spx_sign!(slh_dsa_sha2_128s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2128F => {
-                raw_spx_sign!(slh_dsa_sha2_128f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake128S => {
-                raw_spx_sign!(slh_dsa_shake_128s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake128F => {
-                raw_spx_sign!(slh_dsa_shake_128f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2192S => {
-                raw_spx_sign!(slh_dsa_sha2_192s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2192F => {
-                raw_spx_sign!(slh_dsa_sha2_192f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake192S => {
-                raw_spx_sign!(slh_dsa_shake_192s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake192F => {
-                raw_spx_sign!(slh_dsa_shake_192f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2256S => {
-                raw_spx_sign!(slh_dsa_sha2_256s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Sha2256F => {
-                raw_spx_sign!(slh_dsa_sha2_256f, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake256S => {
-                raw_spx_sign!(slh_dsa_shake_256s, pri_key, &message, self.variant)
-            }
-            SpxVariant::Shake256F => {
-                raw_spx_sign!(slh_dsa_shake_256f, pri_key, &message, self.variant)
-            }
-        }
+        // Signing lives in `qp-keys`; the wallet supplies the key.
+        qp_keys::sign(self.variant, &pri_key, &message)
     }
 
-    /// Raw SPHINCS+ verify
-    /// **Parameters**:
-    /// - `public_key: &[u8]` - SPHINCS+ public key associated with the signature.
-    /// - `message: &[u8]` - The message from which the signature was created.
-    /// - `signature: &[u8]` - The SPHINCS+ signature to verify.
-    ///
-    /// **Returns**:
-    /// - `Result<bool, String>` - A tuple of (signature, public_key) on success, or an error on failure.
+    /// Raw SPHINCS+ verify, as `qp_keys::verify`: `true` if `signature` is
+    /// valid for `message` and `public_key`, `false` if not, or an error when
+    /// the key or signature has the wrong length for `variant`.
     pub fn raw_verify(
         variant: SpxVariant,
         public_key: &[u8],
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, String> {
-        match variant {
-            SpxVariant::Sha2128S => {
-                raw_spx_verify!(slh_dsa_sha2_128s, public_key, message, signature)
-            }
-            SpxVariant::Sha2128F => {
-                raw_spx_verify!(slh_dsa_sha2_128f, public_key, message, signature)
-            }
-            SpxVariant::Shake128S => {
-                raw_spx_verify!(slh_dsa_shake_128s, public_key, message, signature)
-            }
-            SpxVariant::Shake128F => {
-                raw_spx_verify!(slh_dsa_shake_128f, public_key, message, signature)
-            }
-            SpxVariant::Sha2192S => {
-                raw_spx_verify!(slh_dsa_sha2_192s, public_key, message, signature)
-            }
-            SpxVariant::Sha2192F => {
-                raw_spx_verify!(slh_dsa_sha2_192f, public_key, message, signature)
-            }
-            SpxVariant::Shake192S => {
-                raw_spx_verify!(slh_dsa_shake_192s, public_key, message, signature)
-            }
-            SpxVariant::Shake192F => {
-                raw_spx_verify!(slh_dsa_shake_192f, public_key, message, signature)
-            }
-            SpxVariant::Sha2256S => {
-                raw_spx_verify!(slh_dsa_sha2_256s, public_key, message, signature)
-            }
-            SpxVariant::Sha2256F => {
-                raw_spx_verify!(slh_dsa_sha2_256f, public_key, message, signature)
-            }
-            SpxVariant::Shake256S => {
-                raw_spx_verify!(slh_dsa_shake_256s, public_key, message, signature)
-            }
-            SpxVariant::Shake256F => {
-                raw_spx_verify!(slh_dsa_shake_256f, public_key, message, signature)
-            }
-        }
+        // Verifying lives in `qp-keys`; kept here so callers still reach it
+        // as `KeyVault::raw_verify`.
+        qp_keys::verify(variant, public_key, message, signature)
+    }
+
+    /// Signs any message with an account's key, for use outside CKB: the
+    /// signature and the public key. Unlike [`Self::raw_sign`], the signature
+    /// carries the label `qp_keys::constants::SIGNED_MESSAGE_CONTEXT`, which a
+    /// transaction's signature never does. The lock script therefore refuses
+    /// it, so nobody can have a transaction signed by passing its hash off as
+    /// a message. Check it with [`Self::verify_message`].
+    ///
+    /// `lock_args` names the single-sig account that signs.
+    pub fn sign_message(
+        &self,
+        auth: AuthKey,
+        passphrase: Option<&str>,
+        lock_args: String,
+        message: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        Self::validate_auth(&auth)?;
+
+        tracing::info!(
+            "Message signing (wallet_id={}, lock_args={}..)",
+            self.wallet_id,
+            &lock_args[..8.min(lock_args.len())]
+        );
+
+        let account = Self::require_singlesig_account(self.wallet_id, &lock_args)?;
+
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
+
+        let pri_key = Self::derive_verified_private_key(&seed, &account)?;
+
+        qp_keys::sign_message(self.variant, &pri_key, &message)
+    }
+
+    /// Checks a signature made by [`Self::sign_message`], as
+    /// `qp_keys::verify_message`: `true` if `signature` is valid for
+    /// `message` and `public_key`, `false` if not, or an error when the key
+    /// or signature has the wrong length for `variant`. A raw signature, such
+    /// as a transaction's, is not valid here.
+    pub fn verify_message(
+        variant: SpxVariant,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, String> {
+        qp_keys::verify_message(variant, public_key, message, signature)
     }
 
     /// Supporting wallet recovery - quickly derives a list of lock script arguments (processed public keys).
     ///
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to decrypt the master seed.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
     /// - `start_index: u32` - The starting index for derivation.
     /// - `count: u32` - The number of sequential lock scripts arguments to derive.
     ///
@@ -725,48 +666,48 @@ impl KeyVault {
     pub fn try_gen_account_batch(
         &self,
         auth: AuthKey,
+        passphrase: Option<&str>,
         start_index: u32,
         count: u32,
     ) -> Result<Vec<String>, String> {
         Self::validate_auth(&auth)?;
 
-        // Get and decrypt the master seed
-        let payload = db::get_encrypted_seed(self.wallet_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!("Master seed not found");
-                "Master seed not found".to_string()
-            })?;
-        let seed = utilities::decrypt(&auth, payload)?;
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
         let single_sig_convention = Self::get_single_sig_convention(self.wallet_id)?;
         let mut lock_args_array: Vec<String> = Vec::new();
         for index in start_index..(start_index + count) {
-            let (pub_key, _) = self.derive_spx_keys(&seed, index).map_err(|e| {
+            let (pub_key, _) = seed.derive_spx_keys(index).map_err(|e| {
                 let msg = format!("Key derivation error: {}", e);
                 tracing::error!("{}", msg);
                 msg
             })?;
 
-            let config = MultisigConfig::single_sig(
+            let config = MultisigConfig::new_singlesig(
                 self.variant,
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
             );
             let lock_script_args = config.lock_script_args();
-            lock_args_array.push(encode(lock_script_args));
+            lock_args_array.push(lock_script_args.to_string());
         }
         Ok(lock_args_array)
     }
 
-    /// Supporting wallet recovery - Recovers the wallet by deriving and storing private keys for the first N accounts.
+    /// Supporting wallet recovery - Recovers the wallet by deriving and storing its first N single-sig accounts. Only the accounts are stored; private keys never are.
     ///
     /// **Parameters**:
     /// - `auth: AuthKey` - The authentication key used to decrypt the master seed.
+    /// - `passphrase: Option<&str>` - The wallet's passphrase, or `None` for a wallet without one.
     /// - `count: u32` - The number of accounts to recover (from index 0 to count-1).
     ///
     /// **Returns**:
     /// - `Result<Vec<String>, String>` - A list of newly generated sphincs+ lock script arguments (processed public keys) on success, or an error on failure.
-    pub fn recover_accounts(&self, auth: AuthKey, count: u32) -> Result<Vec<String>, String> {
+    pub fn recover_accounts(
+        &self,
+        auth: AuthKey,
+        passphrase: Option<&str>,
+        count: u32,
+    ) -> Result<Vec<String>, String> {
         Self::validate_auth(&auth)?;
         tracing::info!(
             "Recovering accounts (wallet_id={}, count={})",
@@ -774,37 +715,23 @@ impl KeyVault {
             count
         );
 
-        // Get and decrypt the master seed
-        let payload = db::get_encrypted_seed(self.wallet_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                tracing::error!("Master seed not found");
-                "Master seed not found".to_string()
-            })?;
+        let seed = MasterSeed::load(self, &auth, passphrase)?;
         let mut lock_args_array: Vec<String> = Vec::new();
-        let seed = utilities::decrypt(&auth, payload)?;
         let single_sig_convention = Self::get_single_sig_convention(self.wallet_id)?;
         for index in 0..count {
-            let (pub_key, _) = self.derive_spx_keys(&seed, index).map_err(|e| {
+            let (pub_key, _) = seed.derive_spx_keys(index).map_err(|e| {
                 let msg = format!("Key derivation error: {}", e);
                 tracing::error!("{}", msg);
                 msg
             })?;
 
-            let config = MultisigConfig::single_sig(
+            let config = MultisigConfig::new_singlesig(
                 self.variant,
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
             );
-            let lock_script_args = config.lock_script_args();
-
-            let account = SphincsPlusAccount {
-                index: 0,
-                lock_args: encode(lock_script_args),
-                config,
-                initiating_signer_lock_args: None,
-            };
-            lock_args_array.push(encode(lock_script_args));
+            let account = SphincsPlusAccount::new(index, config);
+            lock_args_array.push(account.lock_args().to_string());
 
             db::add_singlesig_account(self.wallet_id, account).map_err(|e| e.to_string())?;
         }
@@ -819,7 +746,7 @@ impl KeyVault {
         Self::has_master_seed(wallet_id).unwrap_or(false)
     }
 
-    pub fn read_wallet_info(wallet_id: u32) -> Result<WalletInfo, String> {
+    pub fn get_meta(wallet_id: u32) -> Result<WalletInfo, String> {
         db::get_wallet_info(wallet_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
@@ -829,7 +756,7 @@ impl KeyVault {
     }
 
     pub fn check_auth_compatibility(wallet_id: u32, expected: &AuthMethod) -> Result<(), String> {
-        let wallet_info = Self::read_wallet_info(wallet_id)?;
+        let wallet_info = Self::get_meta(wallet_id)?;
 
         match (&wallet_info.auth_method, expected) {
             (AuthMethod::Password, AuthMethod::Password) => Ok(()),
@@ -858,7 +785,7 @@ impl KeyVault {
     /// For CLI only.
     pub fn is_hardware_wallet(wallet_id: u32) -> bool {
         matches!(
-            Self::read_wallet_info(wallet_id).map(|w| w.auth_method),
+            Self::get_meta(wallet_id).map(|w| w.auth_method),
             Ok(AuthMethod::Trezor { .. })
         )
     }
@@ -896,6 +823,8 @@ impl KeyVault {
                 model: model.to_string(),
             },
             single_sig_convention: convention,
+            // The device derives the keys, so no passphrase is mixed in here.
+            is_passphrase: false,
         };
         db::set_wallet_info(wallet_id, wallet_info).map_err(|e| e.to_string())?;
 
@@ -910,21 +839,22 @@ impl KeyVault {
     /// device at `account.index`: the counterpart of
     /// [`Self::gen_singlesig_account`], which derives it here instead.
     ///
-    /// The store numbers each account by the single-sig count when it writes,
-    /// silently. That count must still be the index the device derived the
-    /// account at, or signing would ask the device for a different key, so an
-    /// account whose number has moved on (the accounts changed while the
-    /// device was confirming) is refused.
+    /// The store refuses an account that isn't the next number. Checking here
+    /// first gives a clearer message for the one way that happens with a
+    /// device: the accounts changed while it was confirming, so the number it
+    /// derived the account at has moved on, and signing would ask it for a
+    /// different key.
     pub fn add_hw_watch_only_account(
         wallet_id: u32,
         account: SphincsPlusAccount,
     ) -> Result<(), String> {
-        let next = Self::get_singlesig_lock_args(wallet_id)?.len() as u32;
-        if next != account.index {
+        let next = Self::get_singlesig_accounts(wallet_id)?.len() as u32;
+        if next != account.index() {
             return Err(format!(
                 "The wallet's accounts changed while the device was confirming account {} \
                  (the next account is now {}). Try again.",
-                account.index, next
+                account.index(),
+                next
             ));
         }
         db::add_singlesig_account(wallet_id, account).map_err(|e| e.to_string())

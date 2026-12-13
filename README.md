@@ -1,16 +1,19 @@
 # QPV2
 
-QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](https://github.com/quantumpurse/key-vault-wasm). QPV2 is Optimized for security and performance. Design by human, developed in collaboration with Claude Opus and Fable.
+QPV2 is a pure Rust Quantum Purse built on top of [Quantum Purse V1's core](https://github.com/quantumpurse/key-vault-wasm). QPV2 is Optimized for security and performance. Design by human, developed in collaboration with Claude AI.
+
+<img width="1100" height="681" alt="sample" src="https://github.com/user-attachments/assets/ad799735-5445-43cf-8e1d-d009f9bf11c2" />
 
 ### Crates
 
-- **`qpv2-core`** — SPHINCS+ key management and signing.
-- **`qpv2-cli`** — is QPV2 but with Command Line Interface.
+- **`qp-keys`** (`crates/qp-keys`) — key management: seed phrase, passphrase, SPHINCS+ key derivation, signing and verifying, and encryption at rest. Kept apart so other wallets can derive the same keys from the same seed phrase.
+- **`qr-lock-kit`** (`crates/qr-lock-kit`) — accounts of the quantum-resistant lock script: single-sig and multisig lock configs, lock args, the lock script, its witness, and the message it signs (`CKB_TX_MESSAGE_ALL`). Built on `qp-keys`.
+- **`qpv2-core`** — the wallet: stores and unlocks wallets, creates accounts, signs, and handles the multisig file. Built on `qp-keys` and `qr-lock-kit`.
+- **`qpv2-cli`** — is QPV2 but with Command Line Interface. It builds the `qp` command.
 - **`qpv2-gui`** — is QPV2 but is a GUI (egui).
-- **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TMP2.0 on Windows and Linus).
+- **`keychain`** — is multi-platform hardware backed key keeper and manager (Apple Keychain, TPM 2.0 on Windows and Linux).
 - **`ckb-node`** — CKB node abstraction and wallet-domain helpers.
 - **`trezor-connect`** — Trezor Safe hardware connector.
-- **`ckb-fips205-utils`** — copied from the [quantum-resistant-lock-script project](https://github.com/nervosnetwork/quantum-resistant-lock-script) and primarily used for `CKB_TX_MESSAGE_ALL`.
 
 ### Build & Run
 
@@ -53,7 +56,7 @@ Build:
 ```shell
 # CLI
 cargo build -p qpv2-cli --release
-# → target/release/qpv2-cli
+# → target/release/qp
 
 # GUI (builds the GUI, pinentry-gtk-2, ckb-light-client, and ckb full node, then packages everything into a tarball)
 ./crates/qpv2-gui/scripts/bundle-linux.sh [--release]
@@ -63,7 +66,7 @@ cargo build -p qpv2-cli --release
 Run:
 ```shell
 # CLI
-./target/release/qpv2-cli --help
+./target/release/qp --help
 
 # GUI (launch.sh is macOS-only; on Linux run the binary directly)
 ./target/debug/qpv2-gui-linux-x86_64/qpv2-gui          # debug
@@ -95,8 +98,15 @@ powershell -ExecutionPolicy Bypass -File .\crates\qpv2-gui\scripts\bundle-window
 cargo test --workspace
 ```
 
+#### Hardware checks, run by hand
+
+`cargo test` cannot reach the real keychain or TPM. Before a release, run the probe for your platform. Each file's header says how to build and run it.
+
+- macOS: `crates/keychain/examples/macos_keychain_probe.rs` (needs a signed build and Touch ID)
+- Windows: `crates/keychain/examples/windows_tpm_probe.rs` (needs a TPM and a PIN)
+
 ### Trezor emulator
-Emulator MUST be used for testing purposes only. If you wish to test this wallet with Trezor emulator, here's how to start the emulator (tested on macos). From the repo root (`vendor/trezor-firmware`):
+Emulator MUST be used for testing purposes only. The wallet connects to it only when started with the environment variable `QPV2_TREZOR_EMULATOR=1`; without it, the wallet only looks for a Trezor on USB. If you wish to test this wallet with Trezor emulator, here's how to start the emulator (tested on macos). From the repo root (`vendor/trezor-firmware`):
 
 ###### 1. Install Nix (one-time)
 ```
@@ -135,8 +145,11 @@ the credential store only holds the encryption key.
 
 ##### 1. macOS — Data Protection Keychain + Secure Enclave
 
-Items are stored in the Data Protection Keychain with
-`BiometryCurrentSet` access control. The encryption key (K1) never
+Items are stored in the Data Protection Keychain with `BiometryAny`
+access control: any fingerprint enrolled on the user's Mac account,
+including one added later, can release the key. Wallets created by a
+version that used `BiometryCurrentSet` keep that rule, under which
+adding or removing a fingerprint destroys the key. The encryption key (K1) never
 leaves the Secure Enclave in plaintext except at the moment it is
 returned to the app. The full key hierarchy below is hardware-enforced
 — the main CPU never sees any intermediate key.
@@ -150,7 +163,7 @@ K1 (the 32-byte AES encryption key your app stores)
                                                │── derived from ── KDF(hardware UID + user passcode)
                                                │── additionally wrapped by ── Biometric subsystem key
                                                                                  │── released only on Touch ID match
-                                                                                 │── bound to current fingerprint set
+                                                                                 │── for any enrolled fingerprint
 ```
 
 - **Hardware UID**: A 256-bit AES key fused into the Secure Enclave at
@@ -243,22 +256,19 @@ Requires `libtss2-dev` (Ubuntu/Debian), `tpm2-tss-devel` (Fedora),
 or `tpm2-tss` (Arch) at build time. Device access via `/dev/tpmrm0`
 (kernel resource manager).
 
-The previous Secret Service D-Bus implementation is preserved in
-`sw_backed/linux_secret_service.rs` for reference.
-
 ##### 4. Platform comparison
 
 | Scenario | Plain file | DPAPI / Secret Service | Apple Keychain + Touch ID | TPM seal (Windows) | TPM seal (Linux) | FIDO2 Hardware Key |
 |---|---|---|---|---|---|---|
-| Malware running as user | Reads key freely | Reads key freely | Blocked — Secure Enclave requires Touch ID per access | Blocked — requires the PIN per access | Blocked — TPM requires authorization policy | Blocked — requires physical device + PIN + tap |
-| Another user on same machine | Can read if file permissions allow | Cannot decrypt (tied to user session) | Cannot access (Keychain bound to user + biometric) | Cannot access without the PIN (seal is machine-bound, not user-bound) | Cannot access (TPM sealed to user session) | Cannot access — no device, no PIN |
+| Malware running as user | Reads key freely | Reads key freely | Blocked — Secure Enclave requires Touch ID per access | Blocked — requires the PIN per access | Blocked — requires the PIN per access | Blocked — requires physical device + PIN + tap |
+| Another user on same machine | Can read if file permissions allow | Cannot decrypt (tied to user session) | Cannot access (Keychain bound to user + biometric) | Cannot access without the PIN (seal is machine-bound, not user-bound) | Cannot access without the PIN (seal is machine-bound, not user-bound) | Cannot access — no device, no PIN |
 | Stolen disk, booted from USB | Reads key in plaintext | Cannot decrypt without user's login password | Cannot decrypt — key sealed in Secure Enclave hardware | Cannot decrypt — sealed blob useless without this TPM | Cannot decrypt — sealed blob useless without TPM | Cannot decrypt — credential_id blob useless without device |
-| Admin with Mimikatz while user logged in | Reads key freely | Can extract DPAPI master key from memory | Key never leaves Secure Enclave in plaintext | Key never leaves the TPM in plaintext — nothing to extract | Key never leaves TPM in plaintext | Key never leaves FIDO2 device — HMAC computed on-chip |
-| Remote attacker with shell as user | Reads key freely | Reads key freely | Blocked — no physical presence for Touch ID | Blocked — needs the PIN | Can unseal if process reaches `/dev/tpmrm0` | Blocked — no physical device to tap |
+| Admin with Mimikatz while user logged in | Reads key freely | Can extract DPAPI master key from memory | Key never leaves Secure Enclave in plaintext | Key leaves the TPM in plaintext only during an unseal | Key leaves the TPM in plaintext only during an unseal | Key never leaves FIDO2 device — HMAC computed on-chip |
+| Remote attacker with shell as user | Reads key freely | Reads key freely | Blocked — no physical presence for Touch ID | Blocked — needs the PIN | Blocked — needs the PIN | Blocked — no physical device to tap |
 
-The DPAPI (Windows) and Secret Service (Linux) implementations are
-preserved for reference. Both are replaced by hardware-backed options:
-TPM seal on both Windows and Linux.
+The wallet used DPAPI (Windows) and Secret Service (Linux) before. Both
+were replaced by hardware-backed options: TPM seal on both Windows and
+Linux.
 
 ##### 5. Hardware-backed authentication architecture
 
@@ -270,6 +280,6 @@ hardware operation gated by authentication produces or releases a key.
 | Hardware holds | wrapping_key (permanent, fused) | SRK, via the provider's well-known seal key | SRK (deterministic from well-known template) | Per-item key wrapped by class key derived from hardware UID |
 | Client stores on disk | credential_id = Encrypt(wrapping_key, CredRandom) | pcp_sealed_blob.bin (opaque sealed object) | tpm_sealed_blob.bin (Private + Public) | Keychain item (encrypted by per-item key) |
 | On use | Device decrypts blob → HMAC(CredRandom, salt) → returns derived key | TPM unseals blob → returns original key | TPM loads sealed blob → TPM2_Unseal → returns key | Secure Enclave unwraps per-item key → decrypts → returns key |
-| Authentication gate | PIN (verified on-device, 8 retries) | PIN (TPM authorization value, HKDF-expanded to 32 bytes) | TPM authorization policy | Touch ID (biometric match in Secure Enclave) |
+| Authentication gate | PIN (verified on-device, 8 retries) | PIN (TPM authorization value, HKDF-expanded to 32 bytes) | PIN (TPM authorization value, HKDF-expanded to 32 bytes) | Touch ID (biometric match in Secure Enclave) |
 | Secret origin | Generated inside the device (CredRandom) | Generated on the client | Generated on the client | Generated on the client |
 | Key leaves hardware? | Never — only HMAC derivative returned | Only during unseal operation | Only during unseal operation | Only during decrypt operation |

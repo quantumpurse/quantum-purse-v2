@@ -1,8 +1,8 @@
 [package]
 name = "qpv2-gui"
-version = "2.0.0-rc.7"
+version = "2.0.0-rc.8"
 edition = "2021"
-description = "GUI for SPHINCS+ key vault with Passkey PRF / Touch ID support."
+description = "Quantum Purse v2 in GUI."
 repository = "https://github.com/quantumpurse/quantum-purse-v2.git"
 license = "MIT"
 
@@ -15,20 +15,23 @@ qpv2-core = { path = "../qpv2-core" }
 keychain = { path = "../keychain", features = ["fido2"] }
 ckb-node = { path = "../ckb-node" }
 trezor-connect = { path = "../trezor-connect" }
-ckb-fips205-utils = { path = "../ckb-fips205-utils", features = ["signing"] }
-ckb-gen-types = { version = "1.0.2", default-features = false }
-ckb-jsonrpc-types = "1.0.2"
-ckb-sdk = { version = "5.0.0", features = ["native-tls-vendored"] }
-ckb-types = "=1.0.1"
+ckb-gen-types = { workspace = true }
+ckb-jsonrpc-types = { workspace = true }
+ckb-mock-tx-types = { workspace = true }
+ckb-sdk = { workspace = true, features = ["native-tls-vendored"] }
+ckb-types = { workspace = true }
 eframe = "0.35.0"
 hex = "0.4.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-tracing-appender = "0.2"
 names = { version = "0.14.0", default-features = false }
+# The system's own Save dialog, for files the user keeps (e.g. signed
+# transactions).
+rfd = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+qrcodegen = "1.8.0"
 
 # Embeds the app icon (assets/icon/icon.ico) into the Windows .exe so it
 # shows in Explorer and the taskbar. Windows-only; not fetched elsewhere.

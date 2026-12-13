@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::types::{label_font, WalletModal};
+use crate::types::label_font;
 use crate::ui::utils::{auth_badge_label, row_hover};
 use crate::App;
 
@@ -92,7 +92,7 @@ impl App {
         // the user. See `device_task_in_flight`.
         let paused = self.device_task_in_flight();
         let mut switch_target: Option<(u32, String)> = None;
-        for cw in &self.wallet_cache {
+        for cw in &self.openable_wallets {
             let active = cw.id == self.wallet_id;
             let switchable = !active && !paused;
             let (rect, resp) = ui.allocate_exact_size(
@@ -185,12 +185,9 @@ impl App {
             self.switch_wallet(id, &name);
         }
         if resp.clicked() && !paused {
-            // Hand off to the create modal with fresh name/variant
-            // inputs, mirroring the Wallets tab's create action.
-            self.wallet_modal = WalletModal::Create;
-            self.new_wallet_name.clear();
-            self.new_wallet_variant = crate::types::DEFAULT_SPX_VARIANT;
-            self.import_from_v1 = false;
+            // Hand off to the create modal, as the Wallets tab's create
+            // action does.
+            self.open_wallet_modal();
             self.wallet_selector_open = false;
         }
     }

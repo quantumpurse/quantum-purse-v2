@@ -1,10 +1,12 @@
 //! Wallet lifecycle: create, unlock, lock, new account, config.
 
-use qpv2_core::types::{AuthKey, AuthMethod};
+use qpv2_core::types::{AuthKey, AuthMethod, SphincsPlusAccount};
 use qpv2_core::{KeyVault, SecureString};
 
 use crate::tx_history::TxHistoryStore;
-use crate::types::{CurrentWallet, Screen, Status, TransactionStatus};
+use crate::types::{
+    AuthChoice, CurrentWallet, Screen, Status, TransactionStatus, UnreadableWallet,
+};
 use crate::App;
 
 mod with_fido2;
@@ -24,36 +26,73 @@ pub(crate) enum StartingBlock {
 }
 
 impl App {
-    /// Build the wallet cache from disk. Called as an associated function
-    /// during `App::new` (before `self` exists) and as a method thereafter.
-    pub(crate) fn current_wallet_cache() -> Vec<CurrentWallet> {
-        let wallets = KeyVault::list_wallets().unwrap_or_default();
-        wallets
-            .into_iter()
-            .filter_map(|entry| {
-                let info = KeyVault::read_wallet_info(entry.id).ok()?;
-                let account_count = KeyVault::get_all_lock_args(entry.id)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let path = qpv2_core::db::get_wallet_dir(entry.id)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                Some(CurrentWallet {
-                    id: entry.id,
-                    name: entry.name,
-                    spx_variant: info.spx_variant,
-                    auth_method: info.auth_method,
-                    single_sig_convention: info.single_sig_convention,
-                    account_count,
-                    path,
-                })
-            })
-            .collect()
+    /// Build the wallet caches from disk: the wallets that can be opened,
+    /// and those whose data can't be read. An error means the wallets
+    /// couldn't be listed at all, and says why. Called as an associated
+    /// function during `App::new` (before `self` exists) and as a method
+    /// thereafter.
+    pub(crate) fn current_wallet_cache(
+    ) -> Result<(Vec<CurrentWallet>, Vec<UnreadableWallet>), String> {
+        let entries =
+            KeyVault::list_wallets().map_err(|e| format!("Wallets can't be listed: {}", e))?;
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        for entry in entries {
+            let path = qpv2_core::db::get_wallet_dir(entry.id)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            match (entry.name, KeyVault::get_meta(entry.id)) {
+                (Some(name), Ok(info)) => {
+                    let account_count = KeyVault::get_all_lock_args(entry.id)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    readable.push(CurrentWallet {
+                        id: entry.id,
+                        name,
+                        spx_variant: info.spx_variant,
+                        auth_method: info.auth_method,
+                        single_sig_convention: info.single_sig_convention,
+                        is_passphrase: info.is_passphrase,
+                        account_count,
+                        path,
+                    });
+                }
+                _ => unreadable.push(UnreadableWallet { id: entry.id, path }),
+            }
+        }
+        Ok((readable, unreadable))
     }
 
-    /// Refresh the in-memory wallet cache from disk.
+    /// Refresh the in-memory wallet caches from disk. When the wallets can't
+    /// be listed, the caches are emptied and the status says why, rather
+    /// than the app looking as if there were no wallets.
     pub(crate) fn refresh_wallet_cache(&mut self) {
-        self.wallet_cache = Self::current_wallet_cache();
+        match Self::current_wallet_cache() {
+            Ok((readable, unreadable)) => {
+                self.openable_wallets = readable;
+                self.unopenable_wallets = unreadable;
+            }
+            Err(msg) => {
+                tracing::error!("{}", msg);
+                self.openable_wallets.clear();
+                self.unopenable_wallets.clear();
+                self.status = Status::Error(msg);
+            }
+        }
+    }
+
+    /// Reads what opening a wallet needs: its auth method and accounts. The
+    /// first file that can't be read names the failure, so callers can say
+    /// why instead of showing an empty wallet with a zero balance and no auth
+    /// method.
+    pub(crate) fn load_wallet(
+        wallet_id: u32,
+    ) -> Result<(AuthMethod, Vec<SphincsPlusAccount>), String> {
+        let info = KeyVault::get_meta(wallet_id)
+            .map_err(|e| format!("Failed to read wallet info: {}", e))?;
+        let accounts = KeyVault::get_all_accounts(wallet_id)
+            .map_err(|e| format!("Failed to read accounts: {}", e))?;
+        Ok((info.auth_method, accounts))
     }
 
     /// Tells the running light client to start indexing the given
@@ -104,18 +143,16 @@ impl App {
                 }
             }
         };
-        if let Err(e) = ckb_node::wallet_helpers::lc::register_lock_scripts(
-            &self.qp_client,
-            lock_args_list,
-            start_block,
-        ) {
+        if let Err(e) =
+            ckb_node::lc::register_lock_scripts(&self.qp_client, lock_args_list, start_block)
+        {
             let msg = format!("Failed to register scripts: {}", e);
             tracing::error!("{}", msg);
             self.status = Status::Error(msg);
         }
     }
 
-    /// Common transition from Setup to Unlocked after successful wallet
+    /// Common transition from Welcome to Unlocked after successful wallet
     /// creation or import. Loads accounts, registers LC scripts, sets
     /// the screen, and kicks off all background fetches.
     fn finalize_wallet_setup(
@@ -137,13 +174,15 @@ impl App {
             Ok(accounts) => {
                 self.accounts = accounts;
                 self.auth_method = Some(auth_method);
-                let lock_args: Vec<String> =
-                    self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+                let lock_args: Vec<String> = self
+                    .accounts
+                    .iter()
+                    .map(|a| a.lock_args().to_string())
+                    .collect();
                 self.screen = Screen::Unlocked;
                 self.status = Status::Info(success_msg.to_string());
                 self.register_lock_scripts_with_light_client(&lock_args, start);
                 self.last_poll_time = std::time::Instant::now();
-                self.new_wallet_name.clear();
                 self.wallet_selector_open = false;
                 save_last_wallet_id(self.wallet_id);
                 self.refresh_wallet_cache();
@@ -181,7 +220,11 @@ impl App {
         let public_rpc_url =
             ckb_node::NodeConfig::default_rpc_url_for(ckb_node::NodeType::PublicRpc, network)
                 .to_string();
-        let lock_args: Vec<String> = self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+        let lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.earliest_funding_block_rx = Some(rx);
@@ -206,12 +249,14 @@ impl App {
         {
             return;
         }
-        let lock_args: Vec<String> = self.accounts.iter().map(|a| a.lock_args.clone()).collect();
-        if let Err(e) = ckb_node::wallet_helpers::lc::register_all_lock_scripts(
-            &self.qp_client,
-            &lock_args,
-            start_block,
-        ) {
+        let lock_args: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| a.lock_args().to_string())
+            .collect();
+        if let Err(e) =
+            ckb_node::lc::register_all_lock_scripts(&self.qp_client, &lock_args, start_block)
+        {
             let msg = format!("Failed to set scan block: {}", e);
             tracing::error!("{}", msg);
             self.status = Status::Error(msg);
@@ -240,6 +285,7 @@ impl App {
         self.rename_wallet_id = None;
         self.rename_wallet_buf.clear();
         self.is_import_mode = false;
+        self.new_wallet = Default::default();
         self.wallet_modal = crate::types::WalletModal::None;
         self.set_block_editing = false;
         self.set_block_input.clear();
@@ -249,7 +295,7 @@ impl App {
         self.tx_history_rx = None;
         self.balance_receiver = None;
         self.transaction_build_rx = None;
-        self.transaction_send_rx = None;
+        self.transaction_submission_rx = None;
         self.node_status_rx = None;
         self.earliest_funding_block_rx = None;
         // Also cancels a pending Trezor import when the user creates or
@@ -261,9 +307,10 @@ impl App {
         // And a pending new account: it belongs to the wallet being left.
         self.trezor_new_account_rx = None;
         self.fido2_new_account_rx = None;
-        // And a pending security-key signature, co-signature or seed export.
+        // And a pending signature, co-signature or seed export.
+        self.trezor_sign_rx = None;
         self.fido2_sign_rx = None;
-        self.fido2_cosign_rx = None;
+        self.fido2_sign_open_multisig_rx = None;
         self.fido2_export_rx = None;
         // Link status belongs to the wallet being left; a late probe result
         // would otherwise describe the old wallet's device.
@@ -283,14 +330,13 @@ impl App {
         self.transfer_amount.clear();
         self.transfer_all = false;
         self.transfer_from_account = 0;
-        self.multisig_local_signer_idx = 0;
         self.dao_deposit_amount.clear();
         self.dao_deposit_all = false;
         self.dao_deposit_from_account = 0;
         self.tx_status = TransactionStatus::Idle;
-        // A co-signer response belongs to the wallet that signed it.
-        self.cosign_request_json.clear();
-        self.cosign_response_json = None;
+        // An open multisig transaction belongs to the wallet it's open in.
+        // Its file, if saved, is kept as it is.
+        self.open_multisig_tx = None;
 
         self.dao_deposited_cells.clear();
         self.dao_prepared_cells.clear();
@@ -315,7 +361,6 @@ impl App {
     /// the cover, and the status line clears so it reveals nothing.
     pub(crate) fn hide_wallet(&mut self) {
         self.wallet_selector_open = false;
-        self.node_selector_open = false;
         self.device_popup_open = false;
         self.screen = Screen::Locked;
         self.status = Status::None;
@@ -332,7 +377,7 @@ impl App {
     /// Trim the wallet name, check it is free, and claim the next wallet ID.
     /// Called before any prompt, so a duplicate name fails early.
     pub(crate) fn prepare_new_wallet(&self) -> Result<(u32, String), String> {
-        let trimmed = self.new_wallet_name.trim();
+        let trimmed = self.new_wallet.name.trim();
         let name = if trimmed.is_empty() {
             names::Generator::default()
                 .next()
@@ -341,51 +386,107 @@ impl App {
             trimmed.to_string()
         };
         qpv2_core::db::wallets::validate_wallet_name(&name, None).map_err(|e| e.to_string())?;
-        let wallet_id = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+        let wallet_id = Self::new_wallet_id()?;
         Ok((wallet_id, name))
+    }
+
+    /// The number a new wallet takes: the core's next number, passing over
+    /// any number the keychain still holds a key for.
+    ///
+    /// Such a key belongs to a wallet whose folder is no longer here. A
+    /// stored key is never replaced, so taking its number would make the new
+    /// wallet's key be refused. Leaving the number free also lets the old
+    /// folder be put back where its key expects it.
+    ///
+    /// The core knows the wallets on disk and the keychain knows the keys,
+    /// and neither knows the other, so the two are combined here. The CLI
+    /// does the same.
+    pub(crate) fn new_wallet_id() -> Result<u32, String> {
+        // Far more than the keys any user could have left behind, and few
+        // enough that a keychain answering "a key is stored" for every
+        // number, as a misbehaving one might, is reported at once instead of
+        // being searched without end.
+        const MAX_WALLETS: u32 = 1024;
+
+        let first = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+        for id in first..first.saturating_add(MAX_WALLETS) {
+            if !keychain::key_exists(id)? {
+                return Ok(id);
+            }
+        }
+        Err(format!(
+            "Could not create the wallet, because no free wallet number was found. A key is \
+             already stored for each of the next {MAX_WALLETS} numbers, starting at {first}. \
+             Please try again, and report this if it keeps happening."
+        ))
     }
 
     /// Switch the active wallet. Clears previous wallet state, loads
     /// the new wallet's metadata, and transitions directly to Unlocked.
+    ///
+    /// A wallet whose files can't be read is not opened: the error goes to
+    /// the status line and the current wallet stays.
     pub(crate) fn switch_wallet(&mut self, wallet_id: u32, wallet_name: &str) {
         tracing::info!(
             "Switching wallet (wallet_id={}, name={})",
             wallet_id,
             wallet_name
         );
+        let (auth_method, accounts) = match Self::load_wallet(wallet_id) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                let msg = format!("Can't open wallet '{}': {}", wallet_name, e);
+                tracing::error!("{}", msg);
+                self.status = Status::Error(msg);
+                self.wallet_selector_open = false;
+                return;
+            }
+        };
+
         self.clear_wallet_state();
         self.wallet_id = wallet_id;
         self.wallet_name = wallet_name.to_string();
         save_last_wallet_id(wallet_id);
-
-        self.auth_method = KeyVault::read_wallet_info(wallet_id)
-            .ok()
-            .map(|w| w.auth_method);
-
+        self.auth_method = Some(auth_method);
         self.lc_script_registration_reeval = false;
-        self.accounts = KeyVault::get_all_accounts(wallet_id).unwrap_or_default();
+        self.accounts = accounts;
         self.screen = Screen::Unlocked;
         self.needs_initial_fetch = true;
         self.wallet_selector_open = false;
         self.refresh_wallet_cache();
     }
 
-    /// Called when the node type or network changes in the UI. Refreshes
-    /// `settings_rpc_url` to the default URL for the pending
-    /// `(node_type, network)` pair so the form preview matches
-    /// what the user is about to commit.
-    pub(crate) fn on_node_type_changed(&mut self) {
-        self.settings_rpc_url =
-            ckb_node::NodeConfig::default_rpc_url_for(self.node_type, self.network).to_string();
+    /// Switches the wallet to `node_type` on `network`: stops its own node,
+    /// applies the new config and starts the node that config needs. Does
+    /// nothing when both already match the active config.
+    pub(crate) fn switch_node(
+        &mut self,
+        node_type: ckb_node::NodeType,
+        network: ckb_node::NetworkType,
+    ) {
+        let cfg = self.qp_client.config();
+        if cfg.node_type == node_type && cfg.network == network {
+            return;
+        }
+
+        self.local_node.stop();
+        self.apply_node_config(node_type, network);
+        if let Err(e) = self.local_node.spawn() {
+            let msg = format!("Failed to start local node: {}", e);
+            tracing::error!("{}", msg);
+            self.status = Status::Error(msg);
+        }
+        if !matches!(self.status, Status::Error(_)) {
+            self.status = Status::Info("Connecting...".to_string());
+        }
     }
 
-    /// Commit the staged settings edits as the active node config:
+    /// Make `node_type` on `network` the active node config:
     ///
-    /// 1. Build the new `NodeConfig` from the settings-buffer fields
-    ///    (`settings_*`, `temp_*`) on top of the current
+    /// 1. Build the new `NodeConfig` on top of the current
     ///    `qp_client.config()` snapshot. There is no separate mutable
-    ///    `node_config` on `App`, so this is the only place where an
-    ///    edit becomes committed state.
+    ///    `node_config` on `App`, so this is the only place where a
+    ///    choice becomes committed state.
     /// 2. Persist the config to disk.
     /// 3. Replace `qp_client` and `local_node` with fresh instances
     ///    bound to it.
@@ -393,27 +494,37 @@ impl App {
     ///    poll receiver from the previous backend so its result can't
     ///    land after the swap and resurrect stale values.
     /// 5. Kick off fresh balance + node-status fetches.
-    pub(crate) fn apply_node_config(&mut self) {
+    pub(crate) fn apply_node_config(
+        &mut self,
+        node_type: ckb_node::NodeType,
+        network: ckb_node::NetworkType,
+    ) {
         let mut new_cfg = self.qp_client.config().clone();
-        new_cfg.node_type = self.node_type;
-        new_cfg.network = self.network;
-        new_cfg.rpc_url = self.settings_rpc_url.clone();
-
-        if new_cfg.requires_binary() && !self.settings_binary_path.is_empty() {
-            new_cfg.binary_path = Some(self.settings_binary_path.clone().into());
-        } else if !new_cfg.requires_binary() {
-            new_cfg.binary_path = None;
-        }
-
-        if !self.settings_data_dir.is_empty() {
-            new_cfg.data_dir = self.settings_data_dir.clone().into();
-        }
+        new_cfg.rpc_url = ckb_node::NodeConfig::default_rpc_url_for(node_type, network).to_string();
+        new_cfg.node_type = node_type;
+        new_cfg.network = network;
 
         if let Err(e) = new_cfg.save() {
             let msg = format!("Failed to save config: {}", e);
             tracing::error!("{}", msg);
             self.status = Status::Error(msg);
             return;
+        }
+
+        // A send whose result is uncertain belongs to the old network. The
+        // new one would refuse it and report a failure for a transaction
+        // that may have gone through, so the check ends here instead.
+        if self.qp_client.config().network != network {
+            self.stop_checking_submission();
+            // So does a signed transaction waiting for review: broadcast to
+            // the new network, it could only fail.
+            if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
+                self.tx_status = TransactionStatus::Idle;
+                self.status = Status::Info(
+                    "The network changed, so the signed transaction was dropped. Nothing was sent."
+                        .to_string(),
+                );
+            }
         }
 
         // Replace the manager + client with fresh ones bound to the
@@ -437,7 +548,9 @@ impl App {
         // Both LC latches are per-instance. Reset so the poller
         // re-warms the cell dep and re-registers lock scripts against
         // the new backend (and skips both for FullNode / PublicRpc).
-        self.lc_qr_dep_warmup_done = false;
+        // A warmup still running belongs to the old backend: this also
+        // drops its result so it can't mark the new one done.
+        self.lc_qr_dep_warmup = crate::types::QrLockDepWarmup::Idle;
         self.lc_script_registration_reeval = false;
 
         // The adoption series is per-network: drop any in-flight
@@ -473,8 +586,8 @@ impl App {
         self.status = Status::Info("Configuration saved. RPC reconnected.".to_string());
         tracing::info!(
             "Node config applied (node_type={:?}, network={:?})",
-            self.node_type,
-            self.network
+            node_type,
+            network
         );
 
         // Refresh balances + node status against the new connection so
@@ -482,6 +595,36 @@ impl App {
         // next ~10s tick.
         self.fetch_all_balances();
         self.fetch_node_status();
+    }
+
+    /// When a node the wallet did not start answers on its port and is on
+    /// the other network, switches the wallet to that node's network, so the
+    /// wallet is never set to one network while reading from a node on the
+    /// other. No node of its own is started: the foreign one holds the port.
+    /// A node on a chain the wallet doesn't know is left alone, and sending
+    /// stays blocked for it (`node_network_mismatch`).
+    pub(crate) fn follow_foreign_node_network(&mut self) {
+        let Some((_, detected)) = self.foreign_node() else {
+            return;
+        };
+        let cfg = self.qp_client.config();
+        let Some(network) = [
+            ckb_node::NetworkType::Mainnet,
+            ckb_node::NetworkType::Testnet,
+        ]
+        .into_iter()
+        .find(|n| *n != cfg.network && n.to_string() == detected) else {
+            return;
+        };
+
+        let node_type = cfg.node_type;
+        self.apply_node_config(node_type, network);
+        let msg = format!(
+            "A {} node is already running on this port, so the wallet switched to {}.",
+            network, network
+        );
+        tracing::info!("{}", msg);
+        self.status = Status::Info(msg);
     }
 
     /// Seeds `tx_history` from the active network's on-disk cache so the
@@ -494,13 +637,10 @@ impl App {
         match TxHistoryStore::load(self.wallet_id, self.qp_client.config().network.tag()) {
             Ok(Some(store)) => {
                 // The file holds only confirmed records, so its highest
-                // block is the sync floor. Pending rows are skipped
-                // defensively — files written by older builds may
-                // contain them.
+                // block is the sync floor.
                 self.confirmed_watermark = store
                     .records
                     .iter()
-                    .filter(|r| !r.is_pending)
                     .map(|r| r.block_number)
                     .max()
                     .unwrap_or(0);
@@ -576,16 +716,17 @@ impl App {
             }
         };
         let vault = KeyVault::new(variant, self.wallet_id);
-        match vault.gen_singlesig_account(auth) {
+        match vault.gen_singlesig_account(auth, None) {
             Ok(account) => {
                 tracing::info!(
                     "Account created (wallet_id={}, lock_args={}...)",
                     self.wallet_id,
-                    &account.lock_args[..8.min(account.lock_args.len())]
+                    &account.lock_args()[..8.min(account.lock_args().len())]
                 );
-                self.balances.insert(account.lock_args.clone(), Some(0));
+                self.balances
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.spendable_balances
-                    .insert(account.lock_args.clone(), Some(0));
+                    .insert(account.lock_args().to_string(), Some(0));
                 // A wallet's first account may hold history: an import whose
                 // first account failed opens empty, and this makes it.
                 let start = if self.accounts.is_empty() {
@@ -594,7 +735,7 @@ impl App {
                     StartingBlock::Tip
                 };
                 self.register_lock_scripts_with_light_client(
-                    std::slice::from_ref(&account.lock_args),
+                    &[account.lock_args().to_string()],
                     start,
                 );
                 self.accounts.push(account);
@@ -649,6 +790,27 @@ impl App {
         });
     }
 
+    /// Why `choice` can't be used for a new wallet now, when it needs a
+    /// device that isn't plugged in. The create / import form asks this when
+    /// the user picks how the wallet unlocks. The device is only used once
+    /// the form's last button is pressed, so without the check a missing one
+    /// would be reported after the user had filled in the form for nothing.
+    ///
+    /// Each device's crate says whether it is there, by a check and not a
+    /// connect: a connect would start the pairing or the touch the create is
+    /// for. A device that is there but busy passes, and is left for the
+    /// create itself to report.
+    pub(crate) fn missing_device(choice: AuthChoice) -> Option<String> {
+        match choice {
+            // The message a failed connect gives; see `with_trezor`.
+            AuthChoice::Trezor => trezor_connect::ensure_connected()
+                .err()
+                .map(|e| format!("Could not connect to Trezor: {}", e)),
+            AuthChoice::Fido2 => keychain::fido2::ensure_connected().err(),
+            AuthChoice::Keychain | AuthChoice::Password => None,
+        }
+    }
+
     /// True while a Trezor connect or a security-key setup started from the
     /// create / import form waits on its device. The form stays open and
     /// locked meanwhile.
@@ -662,36 +824,40 @@ impl App {
     /// blocked. Leaving would hide the line saying what to do on the device,
     /// and switching or deleting the open wallet would drop the task while
     /// its worker still holds the device.
+    ///
+    /// A device wallet's transaction goes to the device the moment its build
+    /// ends (`poll_transaction_build`), so the build counts too. A move made
+    /// during the build would otherwise be locked in when the device starts
+    /// waiting, away from the screen that started the transaction.
     pub(crate) fn device_task_in_flight(&self) -> bool {
-        self.trezor_operation_in_flight() || self.fido2_operation_in_flight()
+        let non_blocking_signer = matches!(
+            self.auth_method,
+            Some(AuthMethod::Trezor { .. } | AuthMethod::Fido2 { .. })
+        );
+        self.trezor_operation_in_flight()
+            || self.fido2_operation_in_flight()
+            || (non_blocking_signer && self.transaction_build_rx.is_some())
     }
 
     /// Create a multisig account from the modal form state.
     pub(crate) fn create_multisig_account(&mut self) {
-        let singlesig: Vec<_> = self
-            .accounts
+        // The row order is the signers' order.
+        let signers: Vec<qpv2_core::types::Signer> = match self
+            .multisig_signers
             .iter()
-            .filter(|a| a.config.signers.len() == 1)
-            .collect();
-
-        let local_lock_args = match singlesig.get(self.multisig_local_signer_idx) {
-            Some(a) => a.lock_args.clone(),
-            None => {
-                self.status = Status::Error("No single-sig account selected.".to_string());
-                return;
-            }
-        };
-
-        let co_signers: Vec<qpv2_core::types::Signer> = match self
-            .multisig_co_signers
-            .iter()
-            .map(|(hex, variant)| {
-                let pubkey =
-                    hex::decode(hex.trim()).map_err(|e| format!("Invalid pubkey hex: {}", e))?;
-                Ok(qpv2_core::types::Signer {
-                    variant: *variant,
-                    pubkey,
-                })
+            .enumerate()
+            .map(|(i, (hex, variant))| {
+                u8::try_from(i)
+                    .map_err(|_| "A multisig takes at most 255 signers.".to_string())
+                    .and_then(|index| {
+                        hex::decode(hex.trim())
+                            .map_err(|e| format!("Invalid pubkey hex: {}", e))
+                            .and_then(|pubkey| {
+                                qpv2_core::types::Signer::new(index, *variant, pubkey)
+                            })
+                    })
+                    // Numbered as the dialog's rows are.
+                    .map_err(|e| format!("S{}: {}", i + 1, e))
             })
             .collect::<Result<Vec<_>, String>>()
         {
@@ -704,8 +870,7 @@ impl App {
 
         match KeyVault::gen_multisig_account(
             self.wallet_id,
-            &local_lock_args,
-            co_signers,
+            signers,
             self.multisig_threshold,
             self.multisig_required_first_n,
         ) {
@@ -713,13 +878,14 @@ impl App {
                 tracing::info!(
                     "Multisig account created (wallet_id={}, lock_args={}...)",
                     self.wallet_id,
-                    &account.lock_args[..8.min(account.lock_args.len())]
+                    &account.lock_args()[..8.min(account.lock_args().len())]
                 );
-                self.balances.insert(account.lock_args.clone(), Some(0));
+                self.balances
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.spendable_balances
-                    .insert(account.lock_args.clone(), Some(0));
+                    .insert(account.lock_args().to_string(), Some(0));
                 self.register_lock_scripts_with_light_client(
-                    std::slice::from_ref(&account.lock_args),
+                    &[account.lock_args().to_string()],
                     StartingBlock::Tip,
                 );
                 self.accounts.push(account);

@@ -243,6 +243,10 @@ pub fn categorize_dao_cells(
             ))
         })?;
 
+        // ckb-sdk divides by the deposit header's rate and panics on zero.
+        crate::client::check_accumulated_rate(deposit_header)
+            .map_err(NodeManagerError::RpcError)?;
+
         let occupied_capacity = output
             .occupied_capacity(Capacity::bytes(output_data.len()).unwrap())
             .map_err(|e| {

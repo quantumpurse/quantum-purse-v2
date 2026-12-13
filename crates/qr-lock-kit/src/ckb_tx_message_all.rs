@@ -1,10 +1,18 @@
+//! CKB_TX_MESSAGE_ALL, the message the lock signs, computed off chain from a
+//! transaction and the cells it spends. Copied from the `ckb-fips205-utils`
+//! crate of the quantum-resistant-lock-script project
+//! (<https://github.com/nervosnetwork/quantum-resistant-lock-script>). One change
+//! from upstream: the script group is named only by the position of one of its
+//! inputs. Upstream can also name it by its lock script, which this wallet
+//! never does.
+
 use ckb_gen_types::{
     bytes::Bytes,
-    packed::{CellOutput, Script, Transaction, WitnessArgsReader},
+    packed::{CellOutput, Transaction, WitnessArgsReader},
     prelude::*,
 };
 use ckb_mock_tx_types::MockTransaction;
-use molecule::error::VerificationError;
+use ckb_types::error::VerificationError;
 use std::io;
 
 #[derive(Debug)]
@@ -28,29 +36,23 @@ impl From<io::Error> for CkbTxMessageAllError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ScriptOrIndex {
-    Script(Script),
-    Index(usize),
-}
-
 pub fn generate_ckb_tx_message_all_from_mock_tx<W: io::Write>(
     mock_tx: &MockTransaction,
-    script_or_index: ScriptOrIndex,
+    input_index: usize,
     writer: &mut W,
 ) -> Result<(), CkbTxMessageAllError> {
     let inputs = locate_inputs(mock_tx)?;
-    generate_ckb_tx_message_all(&mock_tx.tx, &inputs, script_or_index, writer)
+    generate_ckb_tx_message_all(&mock_tx.tx, &inputs, input_index, writer)
 }
 
 pub fn generate_ckb_tx_message_all<W: io::Write>(
     tx: &Transaction,
     inputs: &[(CellOutput, Bytes)],
-    script_or_index: ScriptOrIndex,
+    input_index: usize,
     writer: &mut W,
 ) -> Result<(), CkbTxMessageAllError> {
     assert_eq!(tx.raw().inputs().len(), inputs.len());
-    let script_group_indices = find_script_group(inputs, script_or_index)?;
+    let script_group_indices = find_script_group(inputs, input_index)?;
 
     // Ensure the first witness of current script group is a WitnessArgs
     let first_witness_content = tx
@@ -118,16 +120,13 @@ fn locate_inputs(
 
 fn find_script_group(
     inputs: &[(CellOutput, Bytes)],
-    script_or_index: ScriptOrIndex,
+    input_index: usize,
 ) -> Result<Vec<usize>, CkbTxMessageAllError> {
-    let script = match script_or_index {
-        ScriptOrIndex::Script(script) => script,
-        ScriptOrIndex::Index(i) => inputs
-            .get(i)
-            .ok_or(CkbTxMessageAllError::UnknownScriptGroup)?
-            .0
-            .lock(),
-    };
+    let script = inputs
+        .get(input_index)
+        .ok_or(CkbTxMessageAllError::UnknownScriptGroup)?
+        .0
+        .lock();
     let indices: Vec<_> = inputs
         .iter()
         .enumerate()

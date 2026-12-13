@@ -1,10 +1,11 @@
 [workspace]
 members = [
-	"crates/ckb-fips205-utils",
 	"crates/keychain",
+	"crates/qp-keys",
 	"crates/qpv2-cli",
 	"crates/qpv2-core",
 	"crates/qpv2-gui",
+	"crates/qr-lock-kit",
 	"crates/ckb-node",
 	"crates/trezor-connect",
 ]
@@ -14,3 +15,15 @@ exclude = [
 	"vendor/trezor-firmware",
 ]
 resolver = "2"
+
+# The CKB crates, set once here; all must come from one CKB release, since 1.0 and 1.1 don't compile together.
+#
+# Don't pin these four CKB crates: other wallets use qr-lock-kit and need to
+# choose their own CKB 1.x release.
+[workspace.dependencies]
+ckb-types = "1"
+ckb-jsonrpc-types = "=1.2.1"
+ckb-sdk = "5.1.0"
+ckb-gen-types = { version = "1", default-features = false }
+ckb-hash = "1"
+ckb-mock-tx-types = "1"

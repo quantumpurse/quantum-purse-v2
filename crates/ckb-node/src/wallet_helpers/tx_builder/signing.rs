@@ -5,8 +5,10 @@
 //! 2. Fill a signed witness into a transaction.
 //! 3. Send a signed transaction via RPC.
 
+use super::{HardwareSigningContext, SendOutcome};
 use crate::client::{QpClient, TransactionStatus};
 use crate::error::NodeManagerError;
+use ckb_mock_tx_types::MockInput;
 use ckb_types::{
     bytes::Bytes,
     core::{HeaderView, TransactionView},
@@ -14,173 +16,6 @@ use ckb_types::{
     prelude::*,
     H256,
 };
-
-/// Chain data a hardware signer needs to verify transaction inputs and DAO
-/// header dependencies without trusting host-supplied capacities.
-pub struct HardwareSigningContext {
-    /// Full transaction for every input's previous-output transaction hash.
-    pub prev_txs: std::collections::HashMap<H256, TransactionView>,
-    /// Block that committed each previous transaction, when available.
-    pub prev_tx_block_hashes: std::collections::HashMap<H256, H256>,
-    /// Full headers in exactly the same order as the transaction's header deps.
-    pub headers: Vec<HeaderView>,
-}
-
-/// Computes the 32-byte CKB_TX_MESSAGE_ALL hash for a given unsigned transaction.
-///
-/// This is the message that each signer signs with their SPHINCS+ key.
-/// Handles the `ckb_types` → `ckb_gen_types` conversion internally.
-pub fn compute_signing_message(
-    tx: &TransactionView,
-    input_cells: &[(CellOutput, Bytes)],
-    script_group_index: usize,
-) -> Result<[u8; 32], NodeManagerError> {
-    let packed_tx = tx.data();
-    let gen_tx = ckb_gen_types::packed::Transaction::from_slice(packed_tx.as_slice())
-        .map_err(|e| NodeManagerError::RpcError(format!("Invalid Transaction: {}", e)))?;
-
-    let gen_inputs: Vec<(
-        ckb_gen_types::packed::CellOutput,
-        ckb_gen_types::bytes::Bytes,
-    )> = input_cells
-        .iter()
-        .map(|(output, data)| {
-            let gen_output = ckb_gen_types::packed::CellOutput::from_slice(output.as_slice())
-                .expect("valid CellOutput");
-            (
-                gen_output,
-                ckb_gen_types::bytes::Bytes::copy_from_slice(data),
-            )
-        })
-        .collect();
-
-    let mut hasher = ckb_fips205_utils::Hasher::message_hasher();
-    ckb_fips205_utils::ckb_tx_message_all_from_mock_tx::generate_ckb_tx_message_all(
-        &gen_tx,
-        &gen_inputs,
-        ckb_fips205_utils::ckb_tx_message_all_from_mock_tx::ScriptOrIndex::Index(
-            script_group_index,
-        ),
-        &mut hasher,
-    )
-    .map_err(|e| NodeManagerError::RpcError(format!("Failed to compute tx message: {:?}", e)))?;
-
-    Ok(hasher.hash())
-}
-
-/// Builds a `SigningRequest` from an unsigned transaction and its context.
-///
-/// Computes the CKB_TX_MESSAGE_ALL signing message and packages everything
-/// a co-signer needs to verify and sign the transaction.
-pub fn build_signing_request(
-    tx: &TransactionView,
-    input_cells: &[(CellOutput, Bytes)],
-    config: &qpv2_core::types::MultisigConfig,
-    script_group_index: usize,
-    is_mainnet: bool,
-    metadata: qpv2_core::types::SigningMetadata,
-) -> Result<qpv2_core::types::SigningRequest, NodeManagerError> {
-    let signing_message = compute_signing_message(tx, input_cells, script_group_index)?;
-
-    let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
-    let unsigned_tx = serde_json::to_value(json_tx)
-        .map_err(|e| NodeManagerError::RpcError(format!("TX serialization failed: {}", e)))?;
-
-    let input_cells_hex: Vec<(String, String)> = input_cells
-        .iter()
-        .map(|(output, data)| (hex::encode(output.as_slice()), hex::encode(data.as_ref())))
-        .collect();
-
-    Ok(qpv2_core::types::SigningRequest {
-        version: 1,
-        unsigned_tx,
-        input_cells: input_cells_hex,
-        signing_message: hex::encode(signing_message),
-        multisig_config: config.clone(),
-        script_group_index,
-        is_mainnet,
-        metadata,
-    })
-}
-
-/// Assembles the complete witness lock field for a multisig transaction.
-///
-/// Takes the multisig configuration and a set of `(signer_index, raw_signature)`
-/// pairs. Validates that exactly M signatures are present, the first R signers
-/// have signatures, and there are no duplicates.
-///
-/// Returns the byte vector to be placed in `WitnessArgs.lock`.
-pub fn assemble_multisig_witness(
-    config: &qpv2_core::types::MultisigConfig,
-    signatures: &[(usize, Vec<u8>)],
-) -> Result<Vec<u8>, NodeManagerError> {
-    let n = config.signers.len();
-    let m = config.threshold as usize;
-    let r = config.required_first_n as usize;
-
-    if signatures.len() != m {
-        return Err(NodeManagerError::RpcError(format!(
-            "Expected {} signatures (threshold), got {}.",
-            m,
-            signatures.len()
-        )));
-    }
-
-    let sig_indices: std::collections::HashSet<usize> =
-        signatures.iter().map(|(i, _)| *i).collect();
-    if sig_indices.len() != signatures.len() {
-        return Err(NodeManagerError::RpcError(
-            "Duplicate signer indices in signatures.".to_string(),
-        ));
-    }
-
-    for i in 0..r {
-        if !sig_indices.contains(&i) {
-            return Err(NodeManagerError::RpcError(format!(
-                "Signer {} is required (required_first_n={}) but has no signature.",
-                i, r
-            )));
-        }
-    }
-
-    for &(idx, _) in signatures {
-        if idx >= n {
-            return Err(NodeManagerError::RpcError(format!(
-                "Signer index {} out of range (N={}).",
-                idx, n
-            )));
-        }
-    }
-
-    let mut lock = Vec::new();
-    lock.extend_from_slice(&config.header_bytes());
-
-    for (i, signer) in config.signers.iter().enumerate() {
-        let param_id: ckb_fips205_utils::ParamId = (signer.variant as u8)
-            .try_into()
-            .expect("SpxVariant and ParamId share discriminants");
-
-        if let Some((_, sig)) = signatures.iter().find(|(idx, _)| *idx == i) {
-            let (_, expected_sig_len) = ckb_fips205_utils::verifying::lengths(param_id);
-            if sig.len() != expected_sig_len {
-                return Err(NodeManagerError::RpcError(format!(
-                    "Signer {} signature length mismatch: expected {}, got {}.",
-                    i,
-                    expected_sig_len,
-                    sig.len()
-                )));
-            }
-            lock.push(ckb_fips205_utils::construct_flag(param_id, true));
-            lock.extend_from_slice(&signer.pubkey);
-            lock.extend_from_slice(sig);
-        } else {
-            lock.push(ckb_fips205_utils::construct_flag(param_id, false));
-            lock.extend_from_slice(&signer.pubkey);
-        }
-    }
-
-    Ok(lock)
-}
 
 /// TODO optimize
 /// `QpClient::get_transaction` with a short retry backoff. A lost RPC
@@ -204,14 +39,15 @@ fn get_transaction_with_retry(
     }
 }
 
-/// Fetches the input cells (CellOutput + data) for every input in a transaction.
+/// Fetches the cell every input in a transaction spends (CellOutput + data),
+/// each paired with the input that spends it, in input order.
 ///
 /// This data is required by `generate_ckb_tx_message_all` to compute the
 /// transaction message hash for quantum-resistant signing.
 pub fn fetch_input_cells(
     qp_client: &QpClient,
     tx: &TransactionView,
-) -> Result<Vec<(CellOutput, Bytes)>, NodeManagerError> {
+) -> Result<Vec<MockInput>, NodeManagerError> {
     let mut inputs = Vec::new();
 
     for input in tx.inputs().into_iter() {
@@ -226,6 +62,20 @@ pub fn fetch_input_cells(
         let prev_tx_view = tx_status.transaction.ok_or_else(|| {
             NodeManagerError::RpcError(format!("Input transaction {} has no data.", tx_hash))
         })?;
+
+        // A node can return any transaction it likes; only one has this hash.
+        // Checked here, the coins every caller reads are the real ones, even
+        // where something other than these coins is signed, as on a Trezor.
+        let recomputed: H256 = ckb_types::packed::Transaction::from(prev_tx_view.inner.clone())
+            .calc_tx_hash()
+            .unpack();
+        if recomputed != tx_hash {
+            return Err(NodeManagerError::RpcError(format!(
+                "The node returned a different transaction for input transaction {}: its \
+                 contents hash to {}. Refusing to use it.",
+                tx_hash, recomputed
+            )));
+        }
 
         let output = prev_tx_view
             .inner
@@ -253,7 +103,12 @@ pub fn fetch_input_cells(
         let cell_output: CellOutput = output.clone().into();
         let cell_data: Bytes = data.clone().into_bytes();
 
-        inputs.push((cell_output, cell_data));
+        inputs.push(MockInput {
+            input,
+            output: cell_output,
+            data: cell_data,
+            header: None,
+        });
     }
 
     Ok(inputs)
@@ -329,6 +184,23 @@ pub fn fetch_hardware_signing_context(
         }
     }
 
+    let headers = fetch_header_deps(qp_client, tx)?;
+
+    Ok(HardwareSigningContext {
+        prev_txs,
+        prev_tx_block_hashes,
+        headers,
+    })
+}
+
+/// Fetches the full header of every header dependency in a transaction, in
+/// the order the transaction lists them. A DAO withdrawal's interest comes
+/// from two of them: a multisig signing request carries them for its
+/// co-signers, and a Trezor checks them when signing.
+pub fn fetch_header_deps(
+    qp_client: &QpClient,
+    tx: &TransactionView,
+) -> Result<Vec<HeaderView>, NodeManagerError> {
     let mut headers = Vec::with_capacity(tx.header_deps().len());
     for packed_hash in tx.header_deps().into_iter() {
         let hash: H256 = packed_hash.unpack();
@@ -345,12 +217,7 @@ pub fn fetch_hardware_signing_context(
         }
         headers.push(header);
     }
-
-    Ok(HardwareSigningContext {
-        prev_txs,
-        prev_tx_block_hashes,
-        headers,
-    })
+    Ok(headers)
 }
 
 /// Replaces the placeholder witness at the given index with the signed witness data.
@@ -391,12 +258,65 @@ pub fn fill_witness(
 }
 
 /// Sends a signed transaction via RPC.
-///
-/// Returns the transaction hash on success.
-pub fn send_transaction(
-    qp_client: &QpClient,
-    tx: &TransactionView,
-) -> Result<H256, NodeManagerError> {
+pub fn send_transaction(qp_client: &QpClient, tx: &TransactionView) -> SendOutcome {
     let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
-    qp_client.send_transaction(json_tx)
+    match qp_client.send_transaction(json_tx) {
+        Ok(_) => SendOutcome::Accepted,
+        // No usable answer from the node.
+        Err(NodeManagerError::NoAck(e)) => SendOutcome::Uncertain(e),
+        // The node answered with an error.
+        Err(e) => {
+            let reason = e.to_string();
+            // The pool already holds this very transaction: an earlier send
+            // reached the node and only its answer was lost.
+            if reason.contains("PoolRejectedDuplicatedTransaction") {
+                SendOutcome::Accepted
+            } else {
+                SendOutcome::Rejected(reason)
+            }
+        }
+    }
+}
+
+/// How long to wait before each [`resubmit`] call on the same
+/// transaction.
+pub const SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Submits a transaction again after a send that got no usable answer:
+/// asks the node for it by hash first, and sends it only when the node
+/// doesn't have it. Sending again is safe, because the same transaction has
+/// the same hash and so can't pay twice.
+pub fn resubmit(qp_client: &QpClient, tx: &TransactionView) -> SendOutcome {
+    if let Some(outcome) = look_up_transaction(qp_client, tx) {
+        return outcome;
+    }
+    match send_transaction(qp_client, tx) {
+        // It may have been committed between the lookup and this send, and
+        // the node refuses a committed transaction as spending spent cells.
+        // Ask again before calling it refused.
+        SendOutcome::Rejected(e) => {
+            look_up_transaction(qp_client, tx).unwrap_or(SendOutcome::Rejected(e))
+        }
+        outcome => outcome,
+    }
+}
+
+/// What the node knows of `tx` by its hash, or `None` when it doesn't know it.
+fn look_up_transaction(qp_client: &QpClient, tx: &TransactionView) -> Option<SendOutcome> {
+    let status = match qp_client.get_transaction(tx.hash().unpack()) {
+        Ok(Some(status)) => status,
+        // Not reached with CKB nodes: they answer an unknown hash with a
+        // record whose status is `unknown`, never an empty result. Kept
+        // because the client's result type allows one.
+        Ok(None) => return None,
+        Err(e) => return Some(SendOutcome::Uncertain(e.to_string())),
+    };
+    // A full node names the status `Committed`, a light client `committed`.
+    match status.status.to_ascii_lowercase().as_str() {
+        "pending" | "proposed" | "committed" => Some(SendOutcome::Accepted),
+        "rejected" => Some(SendOutcome::Rejected(
+            "The node rejected the transaction.".to_string(),
+        )),
+        _ => None,
+    }
 }

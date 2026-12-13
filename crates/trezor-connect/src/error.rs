@@ -7,6 +7,11 @@ pub enum TrezorSignerError {
     #[error("no Trezor device found")]
     NoDevice,
 
+    /// More than one Trezor is on the USB bus, and nothing says which one is
+    /// the wallet's.
+    #[error("more than one Trezor is connected — unplug all but the one for this wallet")]
+    MultipleDevices,
+
     /// The underlying `trezor-client` returned an error. This includes a
     /// device-side `Failure` such as the user rejecting the action on-device.
     #[error("device error: {0}")]
@@ -34,6 +39,14 @@ pub enum TrezorSignerError {
     /// The device returned a different SPHINCS+ variant than requested.
     #[error("variant mismatch: device returned {got}, expected {want}")]
     VariantMismatch { got: u32, want: u32 },
+
+    /// The connected Trezor derives a different account than the one the
+    /// wallet already holds at the same number, so it has a different seed.
+    #[error(
+        "this Trezor holds a different seed than this wallet — connect the Trezor the \
+         wallet was created with"
+    )]
+    DifferentSeed,
 
     /// A device response did not match what the wallet independently computed
     /// (e.g. lock args derived from the returned public key).

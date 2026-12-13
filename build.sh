@@ -70,18 +70,18 @@ case "$TARGET" in
 		if [ "$RELEASE" = true ]; then
 			cargo build -p qpv2-cli --release
 			if [ "$SIGN" = true ]; then
-				codesign -s "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --force target/release/qpv2-cli
-				echo "Built and signed: target/release/qpv2-cli"
+				codesign -s "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --force target/release/qp
+				echo "Built and signed: target/release/qp"
 			else
-				echo "Built: target/release/qpv2-cli"
+				echo "Built: target/release/qp"
 			fi
 		else
 			cargo build -p qpv2-cli
 			if [ "$SIGN" = true ]; then
-				codesign -s "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --force target/debug/qpv2-cli
-				echo "Built and signed: target/debug/qpv2-cli"
+				codesign -s "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --force target/debug/qp
+				echo "Built and signed: target/debug/qp"
 			else
-				echo "Built: target/debug/qpv2-cli"
+				echo "Built: target/debug/qp"
 			fi
 		fi
 		;;

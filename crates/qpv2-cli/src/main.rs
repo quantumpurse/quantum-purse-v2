@@ -2,29 +2,418 @@ use clap::{Parser, Subcommand};
 use qpv2_core::types::{AuthKey, AuthMethod, SingleSigConvention, SpxVariant};
 use qpv2_core::KeyVault;
 use qpv2_core::SecureString;
-use rpassword::read_password;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal};
+
+#[cfg(test)]
+mod tests;
+
+// The keyboard and the screen. A test build swaps them for stand-ins, so a
+// test can type a command's answers and read what it printed (see `tests/`).
+// The program itself uses the real ones.
+#[cfg(test)]
+use tests::{
+    macros::{eprint, eprintln, println},
+    stand_ins::{read_password, stdin},
+};
+#[cfg(not(test))]
+use {rpassword::read_password, std::io::stdin};
 
 #[derive(Parser)]
-#[command(name = "qpv2")]
+#[command(name = "qp", version)]
 #[command(about = "A SPHINCS+-based key management CLI with integrated CKB blockchain address resolution.", long_about = None)]
+#[command(
+    after_help = "When the output is piped or redirected, a result is printed as its bare value, without its label."
+)]
 struct Cli {
-    /// Wallet name (optional for init and import — auto-generated if omitted; auto-selects if only one wallet exists)
-    #[arg(long, global = true)]
-    wallet: Option<String>,
-
     #[command(subcommand)]
     command: Commands,
 }
 
+/// The `--wallet` argument: the wallet a command works in. Every command
+/// outside the `wallet` group takes it; the `wallet` commands act on a
+/// wallet itself, so they take its name as a plain argument instead.
+#[derive(clap::Args)]
+struct WalletArg {
+    /// Wallet to use, by name. Optional when only one wallet exists
+    #[arg(long = "wallet", global = true)]
+    name: Option<String>,
+}
+
+/// The `--account` argument: the account a command acts on. One definition,
+/// so every command names and describes it the same way.
+#[derive(clap::Args)]
+struct AccountArg {
+    /// Account to use, by its lock args (from `account list`)
+    #[arg(long = "account", value_name = "ACCOUNT")]
+    lock_args: String,
+}
+
+/// The `--network` and `--rpc-url` arguments: the chain a command talks to.
+/// One definition, so they can be written anywhere after the command's
+/// group, before or after its sub-command.
+#[derive(clap::Args)]
+struct NetworkArg {
+    /// Network: mainnet or testnet
+    #[arg(long, global = true, default_value = "testnet")]
+    network: String,
+    /// CKB RPC URL (overrides the default for the chosen network)
+    #[arg(long, global = true)]
+    rpc_url: Option<String>,
+}
+
+/// The `--variant` argument: a SPHINCS+ parameter set. clap checks the name
+/// while it reads the command, so a wrong one is refused at once, before any
+/// password or device prompt.
+#[derive(clap::Args)]
+struct VariantArg {
+    /// SPHINCS+ variant: Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F or Shake256S
+    #[arg(long, value_parser = parse_variant)]
+    variant: SpxVariant,
+}
+
+/// The file a multisig transaction goes to when no `--output` names one. The
+/// help text of `--output` below repeats the name, as a help text can't
+/// read a constant: change both together.
+const DEFAULT_REQUEST_FILE: &str = "multisig_tx.json";
+
+/// The `--output` and `--force` arguments of the commands that send. They
+/// apply to a multisig account only: its transaction can't be sent by one
+/// signer, so it is written to a multisig transaction file that the signers
+/// pass around and sign.
+#[derive(clap::Args)]
+struct RequestFileArg {
+    /// File for the transaction of a multisig account [default: multisig_tx.json]
+    #[arg(short, long)]
+    output: Option<String>,
+    /// Replace the multisig transaction file if it already exists
+    #[arg(long)]
+    force: bool,
+}
+
+impl RequestFileArg {
+    /// The file `account`'s multisig transaction goes to, or `None` for a
+    /// single-sig account, whose transaction is sent instead.
+    ///
+    /// Checked before any work is done: a single-sig account refuses the
+    /// two arguments, which mean nothing for it, and a multisig account
+    /// refuses a file that already exists.
+    fn path_for(
+        &self,
+        account: &qpv2_core::types::SphincsPlusAccount,
+    ) -> Result<Option<&str>, String> {
+        if account.config().is_single_sig() {
+            if self.output.is_some() || self.force {
+                return Err(
+                    "--output and --force apply only to a multisig account, whose transaction is written to a multisig transaction file. This account is single-sig, so its transaction is sent."
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
+        let path = self.output.as_deref().unwrap_or(DEFAULT_REQUEST_FILE);
+        refuse_overwrite(path, self.force)?;
+        Ok(Some(path))
+    }
+}
+
+/// Refuses to write `path` when it exists, unless `force` is set. A multisig
+/// transaction file that signers already hold is work to redo once replaced.
+fn refuse_overwrite(path: &str, force: bool) -> Result<(), String> {
+    if !force && std::path::Path::new(path).exists() {
+        return Err(format!(
+            "'{}' already exists. Use --force to replace it, or --output to write another file.",
+            path
+        ));
+    }
+    Ok(())
+}
+
+/// Saves `seed_phrase` to a new file at `path`, readable by its owner only.
+///
+/// A file already at `path` may be another wallet's only backup, so it is
+/// never replaced, and there is no `--force`. The file gets its owner-only
+/// permissions as it is created, so the phrase is never readable by other
+/// users, not even for a moment.
+fn write_seed_phrase_to_new_file(path: &str, seed_phrase: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut file = create_owner_only_file(path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!(
+            "'{}' already exists, and was left as it is. Choose a new file name.",
+            path
+        ),
+        _ => format!("Failed to create '{}': {}", path, e),
+    })?;
+    // Synced to the disk before success is reported, so a crash right after
+    // can't leave an empty backup the user believes is saved.
+    if let Err(e) = file
+        .write_all(seed_phrase.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        // A file cut short is not a backup, so it is not left behind.
+        let _ = fs::remove_file(path);
+        return Err(format!("Failed to write '{}': {}", path, e));
+    }
+    Ok(())
+}
+
+/// A new file at `path`, open for writing, that only its owner can open.
+/// Fails if a file is already there.
+#[cfg(unix)]
+fn create_owner_only_file(path: &str) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// A new file at `path`, open for writing, that only its owner can open.
+/// Fails if a file is already there.
+///
+/// Windows has no file mode. A new file takes its folder's access list, and
+/// in a folder other accounts can read, such as `C:\backup`, that lets them
+/// read the file. So the file is created with an access list of its own,
+/// holding one entry: the account running this program. `OpenOptions` can't
+/// pass an access list, hence the direct Windows calls.
+///
+/// The entry names the account, not "the file's owner": a file made from an
+/// administrator terminal is owned by the Administrators group, and an entry
+/// for its owner would refuse the user's own programs that aren't elevated.
+#[cfg(windows)]
+fn create_owner_only_file(path: &str) -> io::Result<fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    // Windows reads a path up to its first NUL, so one inside the path would
+    // create a file under a shorter name than the one asked for.
+    if path.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path contains a NUL character",
+        ));
+    }
+    let wide = |text: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    };
+
+    // The access list, in Windows' text form. "D:P" makes it the file's own,
+    // taking nothing from the folder. "(A;;FA;;;<id>)" is its one entry: full
+    // access for the account with that id.
+    let access_list = wide(&format!("D:P(A;;FA;;;{})", current_account_id()?));
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `access_list` is NUL-terminated and outlives the call, and
+    // `descriptor` is a valid place for the result.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            access_list.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    // Without the access list the file is not created at all.
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide_path = wide(path);
+    // The access and sharing `OpenOptions::new().write(true).create_new(true)`
+    // asks for, so the file behaves like one opened that way.
+    // SAFETY: `wide_path` is NUL-terminated, and `attributes` with the
+    // descriptor it points to are valid for the whole call.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    // The error is read before `LocalFree`, which may replace it.
+    let created = if handle == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(handle)
+    };
+    // SAFETY: the conversion above allocated `descriptor`, and nothing uses
+    // it after this.
+    unsafe { LocalFree(descriptor) };
+    // SAFETY: `handle` is an open file handle that nothing else owns.
+    created.map(|handle| unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// The id (SID) of the Windows account running this program, as text.
+#[cfg(windows)]
+fn current_account_id() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the current process's handle is always valid, and `token` is a
+    // valid place for the result.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Room for the account's entry and the longest id Windows allows (68
+    // bytes), aligned the way the entry needs.
+    let mut buffer = [0u64; 16];
+    let mut written = 0u32;
+    // SAFETY: `token` is open, and `buffer` is writable for the size given.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut written,
+        )
+    };
+    let id = if read == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: Windows wrote a `TOKEN_USER` at the start of `buffer`, and
+        // its id points into `buffer`, which is still alive.
+        unsafe { sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    };
+    // SAFETY: `token` was opened above and isn't used again.
+    unsafe { CloseHandle(token) };
+    id
+}
+
+/// A Windows account id (SID) as text, such as "S-1-5-21-…".
+///
+/// # Safety
+/// `sid` must point to a valid account id.
+#[cfg(windows)]
+unsafe fn sid_text(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the caller gives a valid `sid`, and `text` is a valid place
+    // for the result.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Windows wrote NUL-terminated text at `text`, which stays
+    // allocated until the `LocalFree` below.
+    let id = unsafe {
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    };
+    // SAFETY: Windows allocated `text`, and nothing uses it after this.
+    unsafe { LocalFree(text.cast()) };
+    Ok(id)
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new wallet by generating a seed
-    Init {
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
-        variant: String,
+    /// Wallet operations (create/import/export/delete/list/rename)
+    Wallet {
+        #[command(subcommand)]
+        command: WalletCommands,
+    },
+    /// Account operations (new/new-multisig/list/preview)
+    Account {
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(subcommand)]
+        command: AccountCommands,
+    },
+    /// Send CKB from an account
+    ///
+    /// A single-sig account signs and sends. A multisig account gets an
+    /// unsigned multisig transaction file for its signers instead: see
+    /// `qp multisig`.
+    Transfer {
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(flatten)]
+        account: AccountArg,
+        /// Recipient CKB address (bech32m)
+        #[arg(long)]
+        to: String,
+        /// Amount in CKB (decimal, e.g. 100.5)
+        #[arg(long)]
+        amount: String,
+        /// Fee rate (shannons per 1000 bytes)
+        #[arg(long, default_value = "1000")]
+        fee_rate: u64,
+        #[command(flatten)]
+        network: NetworkArg,
+        #[command(flatten)]
+        request_file: RequestFileArg,
+    },
+    /// NervosDAO operations (list/deposit/prepare/withdraw)
+    ///
+    /// A single-sig account signs and sends. A multisig account gets an
+    /// unsigned multisig transaction file for its signers instead: see
+    /// `qp multisig`.
+    Dao {
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(flatten)]
+        network: NetworkArg,
+        #[command(subcommand)]
+        command: DaoCommands,
+    },
+    /// Sign and send a multisig account's transactions (show/sign/merge/submit)
+    ///
+    /// `transfer` and the `dao` commands write a multisig transaction file
+    /// for a multisig account. Signers add their signatures to it with
+    /// `sign`, either passing one file from signer to signer, or each signing
+    /// their own copy and combining the copies with `merge`. Once it has
+    /// enough signatures, anyone holding it sends it with `submit`.
+    #[command(visible_alias = "msig")]
+    Multisig {
+        #[command(flatten)]
+        network: NetworkArg,
+        #[command(subcommand)]
+        command: MsigCommands,
+    },
+    /// Developer tools: message signing and verifying, and CKB transaction messages
+    Util {
+        #[command(subcommand)]
+        command: UtilCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalletCommands {
+    /// Create a new wallet by generating a seed
+    Create {
+        /// Name for the new wallet. Without it, a name is generated
+        name: Option<String>,
+        #[command(flatten)]
+        variant: VariantArg,
         /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
         #[arg(long)]
         keychain: bool,
@@ -36,105 +425,16 @@ enum Commands {
         #[arg(long)]
         trezor: bool,
     },
-    /// Mnemonic operations (import/export)
-    Mnemonic {
-        #[command(subcommand)]
-        command: MnemonicCommands,
-    },
-    /// Account operations (new/list/recover/try-gen-batch)
-    Account {
-        #[command(subcommand)]
-        command: AccountCommands,
-    },
-    /// Generate raw SPHINCS+ signature for any message (returns signature and public key)
-    Sign {
-        /// Account identifier (CKB quantum lock args). Run `qpv2-cli account list` to see all accounts
-        #[arg(short, long)]
-        identifier: String,
-        /// Message to sign (hex-encoded)
-        #[arg(short, long)]
-        message: String,
-    },
-    /// Verify raw SPHINCS+ signature
-    Verify {
-        /// SPHINCS+ variant (Sha2128F, Sha2128S, Sha2192F, Sha2192S, Sha2256F, Sha2256S, Shake128F, Shake128S, Shake192F, Shake192S, Shake256F, Shake256S)
-        #[arg(short, long)]
-        variant: String,
-        /// Public key (hex-encoded)
-        #[arg(short, long)]
-        public_key: String,
-        /// Message to verify (hex-encoded)
-        #[arg(short, long)]
-        message: String,
-        /// Signature to verify (hex-encoded)
-        #[arg(short, long)]
-        signature: String,
-    },
-    /// CKB blockchain operations (sign/get-tx-message)
-    Ckb {
-        #[command(subcommand)]
-        command: CkbCommands,
-    },
-    /// Send CKB from an account (single-sig or 1-of-1 multisig)
-    Transfer {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Recipient CKB address (bech32m)
-        #[arg(short, long)]
-        to: String,
-        /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
-        amount: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
-        fee_rate: u64,
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
-    },
-    /// NervosDAO operations (single-sig)
-    Dao {
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
-        #[command(subcommand)]
-        command: DaoCommands,
-    },
-    /// Multisig transaction operations (build, sign, submit)
-    Msig {
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "testnet")]
-        network: String,
-        /// CKB RPC URL (overrides the default for the chosen network)
-        #[arg(long)]
-        rpc_url: Option<String>,
-        #[command(subcommand)]
-        command: MsigCommands,
-    },
-    /// Delete the selected wallet and all its data
-    Delete,
-    /// Wallet management operations
-    Wallet {
-        #[command(subcommand)]
-        command: WalletCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum MnemonicCommands {
+    /// Create a wallet from an existing seed phrase
     Import {
-        /// SPHINCS+ variant
-        #[arg(short, long)]
-        variant: String,
+        /// Name for the new wallet. Without it, a name is generated
+        name: Option<String>,
 
-        #[arg(short, long)]
+        #[command(flatten)]
+        variant: VariantArg,
+
+        /// File holding the seed phrase. Without it, the phrase is asked for
+        #[arg(long)]
         seed_file: Option<String>,
 
         /// Use platform credential store (Touch ID on macOS, TPM + PIN on Windows and Linux)
@@ -149,9 +449,27 @@ enum MnemonicCommands {
         #[arg(long)]
         v1: bool,
     },
+    /// Show a wallet's seed phrase, or save it to a file
     Export {
+        /// The wallet to export. Optional when only one wallet exists
+        name: Option<String>,
+        /// File to save the seed phrase to. Without it, the phrase is printed
         #[arg(short, long)]
         output: Option<String>,
+    },
+    /// Delete a wallet and all its data
+    Delete {
+        /// The wallet to delete
+        name: String,
+    },
+    /// List all wallets
+    List,
+    /// Rename a wallet
+    Rename {
+        /// The wallet to rename
+        name: String,
+        /// Its new name
+        new_name: String,
     },
 }
 
@@ -164,68 +482,70 @@ enum AccountCommands {
         #[arg(long, default_value = "testnet")]
         network: String,
     },
-    /// Create a multisig account with co-signers
+    /// Create a multisig account from its signers, your own key included
     NewMultisig {
-        /// Lock args of the single-sig account to use as local signer (from `account list`)
-        #[arg(short = 'a', long)]
-        singlesig_lock_args: String,
         /// Threshold: minimum signatures required (M in M-of-N)
-        #[arg(short = 'm', long)]
+        #[arg(long)]
         threshold: u8,
         /// Required first N signers that must always sign (0 = no mandatory signers)
-        #[arg(short = 'r', long, default_value = "0")]
+        #[arg(long, default_value = "0")]
         required_first_n: u8,
-        /// Co-signer entries as "variant:hex_pubkey" (e.g. "Sha2256S:abcd..."). Repeat for each co-signer
-        #[arg(short, long, num_args = 1..)]
+        /// One signer as "variant:hex_pubkey" (e.g. "Sha2256S:abcd..."), your own key
+        /// included as `account list` prints it. Repeat the flag for each signer; the
+        /// order of the flags is the signers' order, and the first R of them must always sign
+        #[arg(long)]
         signer: Vec<String>,
     },
     /// List all SPHINCS+ accounts
     List,
-    /// Recover accounts
-    Recover {
-        /// Number of accounts to recover
-        #[arg(short, long)]
-        count: u32,
-    },
-    /// Generate account batch (for discovery)
-    TryGenBatch {
+    /// Show the accounts at the given positions, without creating them (for discovery)
+    Preview {
         /// Start index
-        #[arg(short, long)]
+        #[arg(long)]
         start: u32,
         /// Count
-        #[arg(short, long)]
+        #[arg(long)]
         count: u32,
     },
 }
 
 #[derive(Subcommand)]
-enum CkbCommands {
-    /// Sign a CKB message
+enum UtilCommands {
+    /// Sign any message with an account's key, for use outside CKB
+    ///
+    /// The signature is a SPHINCS+ one made with the context
+    /// `quantum-purse-v2/signed-message/v1`. A transaction's signature has no
+    /// context, so this one can never authorise a transaction. Check it with
+    /// `util verify`, or elsewhere by verifying with the same context.
+    ///
+    /// Prints the signature, then the public key, one per line.
     Sign {
-        /// CKB quantum lock script args (Account identifier)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        wallet: WalletArg,
+        #[command(flatten)]
+        account: AccountArg,
         /// Message to sign (hex-encoded)
-        #[arg(short, long)]
+        #[arg(long)]
         message: String,
     },
-    /// Get CKB transaction message hash from mock transaction
-    GetTxMessage {
-        /// Path to serialized mock transaction file
-        #[arg(short, long)]
-        tx_file: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum WalletCommands {
-    /// List all wallets
-    List,
-    /// Rename the selected wallet
-    Rename {
-        /// New display name for the wallet
+    /// Verify a signature made by `util sign`
+    Verify {
+        #[command(flatten)]
+        variant: VariantArg,
+        /// Public key (hex-encoded)
         #[arg(long)]
-        to: String,
+        public_key: String,
+        /// Message to verify (hex-encoded)
+        #[arg(long)]
+        message: String,
+        /// Signature to verify (hex-encoded)
+        #[arg(long)]
+        signature: String,
+    },
+    /// Get the CKB transaction message hash of a mock transaction
+    TxMessage {
+        /// Path to the serialized mock transaction file
+        file: String,
     },
 }
 
@@ -233,142 +553,78 @@ enum WalletCommands {
 enum DaoCommands {
     /// List deposited and prepared DAO cells
     List {
-        /// Account lock args (from `account list`). If omitted, lists for all accounts
-        #[arg(short, long)]
+        /// Account to list, by its lock args (from `account list`). Without it, lists for all accounts
+        #[arg(long = "account", value_name = "ACCOUNT")]
         lock_args: Option<String>,
     },
     /// Deposit CKB into NervosDAO
     Deposit {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
+        #[command(flatten)]
+        account: AccountArg,
         /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
+        #[arg(long)]
         amount: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
     /// Prepare a DAO withdrawal (phase 1)
     Prepare {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Deposit cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The deposit cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Deposit cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
     /// Complete a DAO withdrawal (phase 2)
     Withdraw {
-        /// Account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Prepared cell tx hash
+        #[command(flatten)]
+        account: AccountArg,
+        /// The prepared cell, as `dao list` prints it: <tx-hash>:<index>
         #[arg(long)]
-        tx_hash: String,
-        /// Prepared cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
+        cell: String,
         /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
+        #[arg(long, default_value = "1000")]
         fee_rate: u64,
+        #[command(flatten)]
+        request_file: RequestFileArg,
     },
 }
 
 #[derive(Subcommand)]
 enum MsigCommands {
-    /// Build an unsigned transfer and output a signing request
-    BuildTransfer {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Recipient CKB address (bech32m)
-        #[arg(short, long)]
-        to: String,
-        /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
-        amount: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
+    /// Show what a multisig transaction does and who has signed it
+    Show {
+        /// The multisig transaction file
+        file: String,
     },
-    /// Build an unsigned DAO deposit and output a signing request
-    BuildDeposit {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Amount in CKB (decimal, e.g. 100.5)
-        #[arg(short, long)]
-        amount: String,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Build an unsigned DAO prepare (phase 1) and output a signing request
-    BuildPrepare {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Deposit cell tx hash
-        #[arg(long)]
-        tx_hash: String,
-        /// Deposit cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Build an unsigned DAO withdraw (phase 2) and output a signing request
-    BuildWithdraw {
-        /// Multisig account lock args (from `account list`)
-        #[arg(short, long)]
-        lock_args: String,
-        /// Prepared cell tx hash
-        #[arg(long)]
-        tx_hash: String,
-        /// Prepared cell output index
-        #[arg(long, default_value = "0")]
-        index: u32,
-        /// Fee rate (shannons per 1000 bytes)
-        #[arg(short, long, default_value = "1000")]
-        fee_rate: u64,
-        /// Output file for the signing request JSON
-        #[arg(short, long, default_value = "signing_request.json")]
-        output: String,
-    },
-    /// Sign a signing request with a local key
+    /// Sign a multisig transaction with this wallet's keys, in the file
+    /// itself, then pass the file on
     Sign {
-        /// Path to the signing request JSON file
-        #[arg(short, long)]
-        request: String,
-        /// Output file for the signing response JSON
-        #[arg(short, long, default_value = "signing_response.json")]
-        output: String,
+        #[command(flatten)]
+        wallet: WalletArg,
+        /// The multisig transaction file
+        file: String,
     },
-    /// Assemble co-signer responses and submit the signed transaction
+    /// Add the signatures of other copies of the same transaction to a file
+    Merge {
+        /// The file the signatures are added to
+        file: String,
+        /// The other copies, which are left as they are
+        #[arg(required = true)]
+        others: Vec<String>,
+    },
+    /// Send a multisig transaction that has enough signatures
     Submit {
-        /// Path to the signing request JSON file
-        #[arg(short = 'q', long)]
-        request: String,
-        /// Paths to signing response JSON files (repeat for each response)
-        #[arg(short, long, num_args = 1..)]
-        response: Vec<String>,
+        /// The multisig transaction file
+        file: String,
     },
 }
 
@@ -390,16 +646,17 @@ fn parse_variant(variant_str: &str) -> Result<SpxVariant, String> {
     }
 }
 
+/// Asks on standard error, so the prompt stays on screen when the output is
+/// redirected; standard error isn't buffered, so it shows before the read.
 fn prompt_for_input(prompt: &str) -> Result<SecureString, String> {
-    print!("{}", prompt);
-    io::stdout().flush().map_err(|e| e.to_string())?;
+    eprint!("{}", prompt);
     let input = read_password().map_err(|e| e.to_string())?;
     let result = SecureString::from_utf8(input.into_bytes())?;
     Ok(result)
 }
 
 fn resolve_auth_key(wallet_id: u32, purpose: &str) -> Result<AuthKey, String> {
-    let wallet_info = KeyVault::read_wallet_info(wallet_id)?;
+    let wallet_info = KeyVault::get_meta(wallet_id)?;
     match wallet_info.auth_method {
         AuthMethod::Password => {
             let password =
@@ -407,7 +664,7 @@ fn resolve_auth_key(wallet_id: u32, purpose: &str) -> Result<AuthKey, String> {
             Ok(AuthKey::Password(password))
         }
         AuthMethod::Keychain => {
-            println!("Authenticate with {}...", keychain::short_name());
+            eprintln!("Authenticate with {}...", keychain::short_name());
             let key = keychain::retrieve_key(wallet_id, purpose)?;
             Ok(AuthKey::CryptoKey(key))
         }
@@ -424,39 +681,61 @@ fn resolve_auth_key(wallet_id: u32, purpose: &str) -> Result<AuthKey, String> {
     }
 }
 
-fn init_with_keychain(vault: &KeyVault, name: &str) -> Result<(), String> {
-    let key = qpv2_core::utilities::get_random_bytes(32)
-        .map_err(|e| format!("Failed to generate key: {}", e))?;
-    keychain::store_key(vault.wallet_id, &key)?;
-    if let Err(e) = vault.generate_master_seed(AuthKey::CryptoKey(key), AuthMethod::Keychain, name)
-    {
-        let _ = keychain::delete_key(vault.wallet_id);
-        return Err(e);
-    }
+/// Creates the wallet's first account right after its seed is stored, as the
+/// app does, and prints it. The wallet already exists if this fails, so the
+/// error says how to retry.
+fn create_first_account(vault: &KeyVault, auth: AuthKey) -> Result<(), String> {
+    let account = vault.gen_singlesig_account(auth, None).map_err(|e| {
+        format!(
+            "The wallet was created, but its first account failed: {}. Run 'account new' to retry.",
+            e.trim_end_matches('.')
+        )
+    })?;
+    eprintln!("✓ First account created");
+    print_result("Account", account.lock_args());
     Ok(())
 }
 
+/// Returns the key the seed was encrypted with, for the first account.
+fn init_with_keychain(vault: &KeyVault, name: &str) -> Result<AuthKey, String> {
+    let key = qpv2_core::utilities::get_random_bytes(32)
+        .map_err(|e| format!("Failed to generate key: {}", e))?;
+    keychain::store_key(vault.wallet_id, &key)?;
+    if let Err(e) = vault.generate_master_seed(
+        AuthKey::CryptoKey(key.clone()),
+        AuthMethod::Keychain,
+        name,
+        false,
+    ) {
+        let _ = keychain::delete_key(vault.wallet_id);
+        return Err(e);
+    }
+    Ok(AuthKey::CryptoKey(key))
+}
+
 // All wallets are imported as single-sig wallet by default.
+/// Returns the key the seed was encrypted with, for the first account.
 fn import_with_keychain(
     vault: &KeyVault,
     seed_phrase: SecureString,
     name: &str,
     single_sig_convention: SingleSigConvention,
-) -> Result<(), String> {
+) -> Result<AuthKey, String> {
     let key = qpv2_core::utilities::get_random_bytes(32)
         .map_err(|e| format!("Failed to generate key: {}", e))?;
     keychain::store_key(vault.wallet_id, &key)?;
     if let Err(e) = vault.import_seed_phrase(
         seed_phrase,
-        AuthKey::CryptoKey(key),
+        AuthKey::CryptoKey(key.clone()),
         AuthMethod::Keychain,
         name,
         single_sig_convention,
+        false,
     ) {
         let _ = keychain::delete_key(vault.wallet_id);
         return Err(e);
     }
-    Ok(())
+    Ok(AuthKey::CryptoKey(key))
 }
 
 /// Asks the connected security key how it verifies its user, and prompts for
@@ -484,19 +763,50 @@ fn fido2_cue(verification: &keychain::fido2::Verification, step: &str) {
 
 /// Prints a line asking the user to act on a device (a security key or a
 /// Trezor), in yellow so it stands out from the progress lines around it.
-/// Plain when the output is not a terminal or `NO_COLOR` is set, and on
-/// Windows, whose classic console prints the colour codes as text unless a
-/// program switches them on.
 fn device_cue(text: &str) {
-    use std::io::IsTerminal;
-    if cfg!(not(windows)) && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        println!("\x1b[33m{}\x1b[0m", text);
+    eprintln!("{}", yellow(text, io::stderr().is_terminal()));
+}
+
+/// `text` in yellow, the colour of the lines the user must not miss: a
+/// device waiting on them, and warnings. `on_terminal` says whether the
+/// stream it is printed to is a terminal. Plain when it isn't, so a script
+/// reading the output never gets colour codes, when `NO_COLOR` is set, and
+/// on Windows, whose classic console prints the colour codes as text unless
+/// a program switches them on.
+/// `text` in bold red on a terminal that shows colour, for warnings that must
+/// not be missed; plain text otherwise.
+fn red(text: &str, on_terminal: bool) -> String {
+    if cfg!(not(windows)) && on_terminal && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[1;31m{}\x1b[0m", text)
     } else {
-        println!("{}", text);
+        text.to_string()
     }
 }
 
-fn init_with_fido2(vault: &KeyVault, name: &str) -> Result<(), String> {
+fn yellow(text: &str, on_terminal: bool) -> String {
+    if cfg!(not(windows)) && on_terminal && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[33m{}\x1b[0m", text)
+    } else {
+        text.to_string()
+    }
+}
+
+/// Prints one result of a command. On a terminal it carries its label, for
+/// the person reading it. Piped or redirected it is the bare value, so a
+/// script can use it as it is.
+///
+/// The label is not sent to standard error instead: with the output piped,
+/// it would be left on screen with nothing after it.
+fn print_result(label: &str, value: impl std::fmt::Display) {
+    if io::stdout().is_terminal() {
+        println!("{}: {}", label, value);
+    } else {
+        println!("{}", value);
+    }
+}
+
+/// Returns the key the seed was encrypted with, for the first account.
+fn init_with_fido2(vault: &KeyVault, name: &str) -> Result<AuthKey, String> {
     let verification = fido2_verification("register a new credential")?;
     fido2_cue(&verification, "Registering credential");
     let credential = keychain::fido2::register(&verification, name)?;
@@ -507,12 +817,13 @@ fn init_with_fido2(vault: &KeyVault, name: &str) -> Result<(), String> {
     let key = qpv2_core::utilities::derive_vault_enc_key(&hmac_output)?;
 
     let auth_method = AuthMethod::Fido2 { credential_id };
-    vault.generate_master_seed(AuthKey::CryptoKey(key), auth_method, name)?;
-    Ok(())
+    vault.generate_master_seed(AuthKey::CryptoKey(key.clone()), auth_method, name, false)?;
+    Ok(AuthKey::CryptoKey(key))
 }
 
 /// Creates a Trezor wallet. The device keeps the seed, so only the wallet
-/// record is written, with no accounts yet, like the other `init`s.
+/// record is written, with no account yet, unlike the other `init`s:
+/// `account new` adds the first one from the device.
 /// Connecting first names the device's model and pairs it if needed.
 fn init_with_trezor(wallet_id: u32, name: &str, variant: SpxVariant) -> Result<(), String> {
     // Connecting can wait on the device: its PIN, a "Connect?" confirm, or a
@@ -531,12 +842,13 @@ fn init_with_trezor(wallet_id: u32, name: &str, variant: SpxVariant) -> Result<(
 }
 
 // All wallets are imported as single-sig wallet by default.
+/// Returns the key the seed was encrypted with, for the first account.
 fn import_with_fido2(
     vault: &KeyVault,
     seed_phrase: SecureString,
     name: &str,
     single_sig_convention: SingleSigConvention,
-) -> Result<(), String> {
+) -> Result<AuthKey, String> {
     let verification = fido2_verification("register a new credential")?;
     fido2_cue(&verification, "Registering credential");
     let credential = keychain::fido2::register(&verification, name)?;
@@ -549,12 +861,22 @@ fn import_with_fido2(
     let auth_method = AuthMethod::Fido2 { credential_id };
     vault.import_seed_phrase(
         seed_phrase,
-        AuthKey::CryptoKey(key),
+        AuthKey::CryptoKey(key.clone()),
         auth_method,
         name,
         single_sig_convention,
+        false,
     )?;
-    Ok(())
+    Ok(AuthKey::CryptoKey(key))
+}
+
+/// Asks `question` and reads one line: true only for "yes", in any case.
+/// Anything else, including an empty line or the end of input, is a no.
+fn yes_no(question: &str) -> Result<bool, String> {
+    eprint!("{} (yes/no): ", question);
+    let mut answer = String::new();
+    stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    Ok(answer.trim().to_lowercase() == "yes")
 }
 
 /// Finds an existing wallet by name. Auto-selects if only one wallet exists.
@@ -563,16 +885,35 @@ fn find_wallet(wallet_name: &Option<String>) -> Result<(u32, String), String> {
     if let Some(name) = wallet_name {
         let entry = wallets
             .into_iter()
-            .find(|w| w.name == *name)
+            .find(|w| w.name.as_deref() == Some(name.as_str()))
             .ok_or_else(|| format!("Wallet '{}' not found.", name))?;
-        Ok((entry.id, entry.name))
+        Ok((entry.id, name.clone()))
     } else if wallets.len() == 1 {
         let entry = wallets.into_iter().next().unwrap();
-        Ok((entry.id, entry.name))
+        let name = entry.name.ok_or_else(|| {
+            format!(
+                "Wallet {}'s data cannot be read, so it can't be used. See `qp wallet list`.",
+                entry.id
+            )
+        })?;
+        Ok((entry.id, name))
     } else if wallets.is_empty() {
-        Err("No wallet found. Run 'init' first.".to_string())
+        Err("No wallet found. Run 'wallet create' first.".to_string())
     } else {
-        Err("Multiple wallets exist. Specify --wallet <name>. Run 'wallet list' to see all wallets.".to_string())
+        Err(
+            "Multiple wallets exist. Name the one to use: --wallet <name>, or the name itself in a wallet command. Run 'wallet list' to see all wallets."
+                .to_string(),
+        )
+    }
+}
+
+/// The message of a refused wallet name. The core reports it as a database
+/// error, but the fault is in the name the user gave, so its "Database
+/// error" prefix is left out.
+fn name_error(e: qpv2_core::db::errors::KeyVaultDBError) -> String {
+    match e {
+        qpv2_core::db::errors::KeyVaultDBError::DatabaseError(message) => message,
+        other => other.to_string(),
     }
 }
 
@@ -584,12 +925,35 @@ fn prepare_new_wallet(wallet_name: &Option<String>) -> Result<(u32, String), Str
             .next()
             .unwrap_or_else(|| "wallet".to_string()),
     };
-    let wallets = KeyVault::list_wallets()?;
-    if wallets.iter().any(|w| w.name == name) {
-        return Err(format!("Wallet '{}' already exists.", name));
-    }
-    let id = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+    qpv2_core::db::wallets::validate_wallet_name(&name, None).map_err(name_error)?;
+    let id = new_wallet_id()?;
     Ok((id, name))
+}
+
+/// Picks the number for a new wallet.
+///
+/// It starts from the core's next number and skips any number that still has
+/// a key in the keychain. Such a key is left from a wallet whose folder is
+/// gone. Skipping it keeps that key, so the wallet can be opened again if its
+/// folder is put back.
+fn new_wallet_id() -> Result<u32, String> {
+    // Far more than the keys any user could have left behind, and few enough
+    // that a keychain answering "a key is stored" for every number, as a
+    // misbehaving one might, is reported at once instead of being searched
+    // without end.
+    const MAX_WALLETS: u32 = 1024;
+
+    let first = qpv2_core::db::wallets::next_wallet_id().map_err(|e| e.to_string())?;
+    for id in first..first.saturating_add(MAX_WALLETS) {
+        if !keychain::key_exists(id)? {
+            return Ok(id);
+        }
+    }
+    Err(format!(
+        "Could not create the wallet, because no free wallet number was found. A key is already \
+         stored for each of the next {MAX_WALLETS} numbers, starting at {first}. Please try \
+         again, and report this if it keeps happening."
+    ))
 }
 
 fn lock_args_to_address(lock_args: &str, is_mainnet: bool) -> Result<ckb_sdk::Address, String> {
@@ -649,7 +1013,6 @@ fn make_qp_client(network: &str, rpc_url: &Option<String>) -> Result<ckb_node::Q
     let config = ckb_node::NodeConfig {
         node_type: ckb_node::NodeType::PublicRpc,
         network: net,
-        binary_path: None,
         rpc_url: url,
         data_dir: qpv2_core::db::get_data_dir()
             .map_err(|e| e.to_string())?
@@ -657,6 +1020,24 @@ fn make_qp_client(network: &str, rpc_url: &Option<String>) -> Result<ckb_node::Q
     };
 
     Ok(ckb_node::QpClient::new(config))
+}
+
+/// Splits a cell reference written as `dao list` prints it,
+/// `<tx-hash>:<index>`, so it can be pasted from there.
+fn parse_cell(cell: &str) -> Result<(&str, u32), String> {
+    let (tx_hash, index) = cell.rsplit_once(':').ok_or_else(|| {
+        format!(
+            "Invalid cell '{}'. Expected <tx-hash>:<index>, as `dao list` prints it.",
+            cell
+        )
+    })?;
+    let index = index.parse::<u32>().map_err(|_| {
+        format!(
+            "Invalid cell '{}'. Its index '{}' is not a number.",
+            cell, index
+        )
+    })?;
+    Ok((tx_hash, index))
 }
 
 fn parse_out_point(tx_hash: &str, index: u32) -> Result<ckb_types::packed::OutPoint, String> {
@@ -681,7 +1062,7 @@ fn handle_dao_list(
 
     let accounts: Vec<qpv2_core::types::SphincsPlusAccount> = if let Some(la) = lock_args {
         let acct = KeyVault::get_account(wallet_id, la)?
-            .ok_or_else(|| format!("Account with lock_args '{}' not found.", la))?;
+            .ok_or_else(|| format!("Account '{}' not found.", la))?;
         vec![acct]
     } else {
         KeyVault::get_all_accounts(wallet_id)?
@@ -689,17 +1070,16 @@ fn handle_dao_list(
 
     let mut found_any = false;
     for account in &accounts {
-        let address = lock_args_to_address(&account.lock_args, is_mainnet)?;
-        let (deposited, prepared) =
-            ckb_node::wallet_helpers::queries::categorize_dao_cells(&qp_client, &address)
-                .map_err(|e| format!("Failed to query DAO cells: {}", e))?;
+        let address = lock_args_to_address(account.lock_args(), is_mainnet)?;
+        let (deposited, prepared) = ckb_node::queries::categorize_dao_cells(&qp_client, &address)
+            .map_err(|e| format!("Failed to query DAO cells: {}", e))?;
 
         if deposited.is_empty() && prepared.is_empty() {
             continue;
         }
         found_any = true;
 
-        println!("Account: {}", account.lock_args);
+        println!("Account: {}", account.lock_args());
         if !deposited.is_empty() {
             println!("  Deposited:");
             for cell in &deposited {
@@ -733,28 +1113,417 @@ fn handle_dao_list(
     }
 
     if !found_any {
-        println!("No DAO cells found.");
+        eprintln!("No DAO cells found.");
     }
 
     Ok(())
 }
 
-fn handle_dao_deposit(
-    wallet_id: u32,
-    lock_args: &str,
-    amount: &str,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `msig build-deposit` instead."
-                .to_string(),
+/// How many times a send that got no answer is checked before giving up.
+const SUBMIT_ATTEMPTS: u32 = 3;
+
+/// Sends `signed_tx` and returns its hash. A send that gets no answer may
+/// still have reached the node, so it is looked up by hash and sent again a
+/// few times. If it stays uncertain, the result is reported as uncertain
+/// with the hash, never as a failure, so the user looks it up instead of
+/// paying a second time.
+fn submit_transaction(
+    qp_client: &ckb_node::QpClient,
+    signed_tx: &ckb_types::core::TransactionView,
+) -> Result<ckb_types::H256, String> {
+    use ckb_node::tx_builder::SendOutcome;
+    use ckb_types::prelude::*;
+
+    let hash: ckb_types::H256 = signed_tx.hash().unpack();
+    let mut outcome = ckb_node::tx_builder::send_transaction(qp_client, signed_tx);
+    for _ in 0..SUBMIT_ATTEMPTS {
+        let SendOutcome::Uncertain(e) = &outcome else {
+            break;
+        };
+        eprintln!(
+            "{}",
+            yellow(
+                &format!(
+                    "No answer from the node ({}). Checking transaction {:#x}...",
+                    e, hash
+                ),
+                io::stderr().is_terminal(),
+            )
         );
+        std::thread::sleep(ckb_node::tx_builder::SUBMIT_WAIT);
+        outcome = ckb_node::tx_builder::resubmit(qp_client, signed_tx);
     }
+    match outcome {
+        SendOutcome::Accepted => Ok(hash),
+        SendOutcome::Rejected(e) => Err(format!("Failed to send transaction: {}", e)),
+        SendOutcome::Uncertain(e) => Err(format!(
+            "The send result is uncertain: {}. Look up transaction {:#x} before sending again.",
+            e, hash
+        )),
+    }
+}
+
+/// What every sending command needs: the wallet and account, the fee, the
+/// chain, and where a multisig account's transaction file goes. Grouping
+/// them keeps each handler's own parameter list short.
+struct SendCtx<'a> {
+    wallet_id: u32,
+    lock_args: &'a str,
+    fee_rate: u64,
+    network: &'a str,
+    rpc_url: &'a Option<String>,
+    request_file: &'a RequestFileArg,
+}
+
+/// The multisig half of a sending command. One signer can't send a multisig
+/// account's transaction, so the built transaction is written, unsigned, to
+/// a multisig transaction file for the signers, with what to do next.
+/// Nothing is sent.
+fn write_signing_request(
+    qp_client: &ckb_node::QpClient,
+    unsigned_tx: &ckb_types::core::TransactionView,
+    account: &qpv2_core::types::SphincsPlusAccount,
+    metadata: qpv2_core::types::SigningMetadata,
+    needs_headers: bool,
+    fee_rate: u64,
+    path: &str,
+) -> Result<(), String> {
+    eprintln!("Fetching input cells...");
+    let input_cells = ckb_node::tx_builder::fetch_input_cells(qp_client, unsigned_tx)
+        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+
+    // Only completing a DAO withdrawal needs headers.
+    let headers = if needs_headers {
+        eprintln!("Fetching header dependencies...");
+        ckb_node::tx_builder::fetch_header_deps(qp_client, unsigned_tx)
+            .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
+    } else {
+        Vec::new()
+    };
+
+    eprintln!("Computing signing message...");
+    let request = qpv2_core::types::SigningRequest::new(
+        unsigned_tx,
+        &input_cells,
+        account.config(),
+        0,
+        qp_client.is_mainnet(),
+        metadata,
+        &headers,
+    )
+    .map_err(|e| format!("Failed to build signing request: {}", e))?;
+    // The co-signers don't know the fee rate it was built with, so this is
+    // the one place the fee can be held to it.
+    qpv2_core::types::pre_sign_check(
+        unsigned_tx,
+        &input_cells,
+        &account.config().lock_script(qp_client.is_mainnet()),
+        request.summary(),
+        fee_rate,
+    )?;
+
+    let message = request.signing_message().to_string();
+    save_multisig_tx(path, &qpv2_core::types::PartiallySignedTx::new(request))?;
+
+    eprintln!(
+        "This is a {}-of-{} multisig account, so nothing was sent.",
+        account.config().threshold(),
+        account.config().signers().len()
+    );
+    eprintln!("Message: {}", message);
+    eprintln!(
+        "Next: each signer runs `qp multisig sign {}` and passes the file on, or signs a copy \
+         for `qp multisig merge`. Once it has enough signatures: `qp multisig submit {}`.",
+        path, path
+    );
+    print_result("Multisig transaction written to", path);
+    Ok(())
+}
+
+/// The single-sig half of a sending command: shows what the transaction
+/// does, asks whether to go on, and only after a "yes" signs it with the
+/// wallet's key or on its Trezor. The summary is decoded from the
+/// transaction itself. `purpose` ends the unlock prompt, such as "sign and
+/// send the transfer".
+fn confirm_and_sign(
+    wallet_id: u32,
+    account: &qpv2_core::types::SphincsPlusAccount,
+    qp_client: &ckb_node::QpClient,
+    unsigned_tx: ckb_types::core::TransactionView,
+    needs_headers: bool,
+    fee_rate: u64,
+    purpose: &str,
+) -> Result<ckb_types::core::TransactionView, String> {
+    eprintln!("Fetching input cells...");
+    let input_cells = ckb_node::tx_builder::fetch_input_cells(qp_client, &unsigned_tx)
+        .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+
+    // Only completing a DAO withdrawal needs headers.
+    let headers = if needs_headers {
+        eprintln!("Fetching header dependencies...");
+        ckb_node::tx_builder::fetch_header_deps(qp_client, &unsigned_tx)
+            .map_err(|e| format!("Failed to fetch header dependencies: {}", e))?
+    } else {
+        Vec::new()
+    };
+
+    let is_mainnet = qp_client.is_mainnet();
+    let sender_lock = account.config().lock_script(is_mainnet);
+    let summary = qpv2_core::types::summarize_transaction(
+        &unsigned_tx,
+        &input_cells,
+        &headers,
+        &sender_lock,
+        is_mainnet,
+    )
+    .map_err(|e| {
+        format!(
+            "What the transaction does can't be shown, so it was not signed: {}",
+            e
+        )
+    })?;
+    qpv2_core::types::pre_sign_check(&unsigned_tx, &input_cells, &sender_lock, &summary, fee_rate)?;
+    print_tx_summary(is_mainnet, &summary.lines_for("this account"));
+    // Asked before the unlock, which may be a fingerprint prompt that opens
+    // at once: a finger already on the sensor would approve the transaction
+    // before a line of it was read.
+    if !yes_no("Sign and send this transaction?")? {
+        return Err("Cancelled. Nothing was signed or sent.".to_string());
+    }
+
+    if KeyVault::is_hardware_wallet(wallet_id) {
+        return sign_with_trezor(account, qp_client, unsigned_tx);
+    }
+
+    eprintln!("Computing signing message...");
+    let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
+        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
+
+    let auth = resolve_auth_key(wallet_id, purpose)?;
+    let variant = KeyVault::get_spx_variant(wallet_id)?;
+    let vault = KeyVault::new(variant, wallet_id);
+    let signature_bytes = vault.ckb_sign(
+        auth,
+        None,
+        account.lock_args().to_string(),
+        message.as_bytes().to_vec(),
+    )?;
+    ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
+        .map_err(|e| format!("Failed to fill witness: {}", e))
+}
+
+/// Writes `tx` to `path` whole or not at all. It goes to a new file beside
+/// `path` first, renamed over it once complete: the file holds signatures
+/// other people gave, so a crash or a full disk midway must not leave it
+/// half-written. That new file must not exist yet, so nothing else is ever
+/// overwritten.
+fn save_multisig_tx(path: &str, tx: &qpv2_core::types::PartiallySignedTx) -> Result<(), String> {
+    use std::io::Write;
+
+    let json = serde_json::to_string_pretty(tx)
+        .map_err(|e| format!("Failed to write the transaction as JSON: {}.", e))?;
+    let tmp = format!("{path}.tmp");
+    let mut file = create_temp_file(path, &tmp)?;
+    let written = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    // Closed before the rename, which Windows refuses for an open file.
+    drop(file);
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}.", path, e));
+    }
+    Ok(())
+}
+
+/// Creates `tmp`, the file `path` is saved through. It must not exist yet.
+fn create_temp_file(path: &str, tmp: &str) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "Failed to write {}: {} already exists. Unless another command is saving {} \
+                     right now, it was left by a save that was interrupted, and can be deleted.",
+                    path, tmp, path
+                )
+            } else {
+                format!("Failed to write {}: could not create {}: {}.", path, tmp, e)
+            }
+        })
+}
+
+/// Checks that `path` can be saved, before work that would be lost if it
+/// couldn't, such as the signer unlocking their wallet to sign. It makes the
+/// file `path` is saved through, then removes it.
+fn ensure_savable(path: &str) -> Result<(), String> {
+    // The same name `save_multisig_tx` saves through.
+    let tmp = format!("{path}.tmp");
+    drop(create_temp_file(path, &tmp)?);
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Takes into `tx` the signatures the file at `path` gained since `tx` was
+/// read from it, so saving `tx` over it never drops one. In a shared folder,
+/// another signer can sign the same file while this one waits on an unlock.
+/// Refuses when the file now holds another transaction, leaving it as it is.
+fn refresh_signatures_from_file(
+    path: &str,
+    tx: &mut qpv2_core::types::PartiallySignedTx,
+) -> Result<(), String> {
+    let on_disk = read_multisig_tx(path)?;
+    tx.merge(&on_disk)
+        .map(|_| ())
+        .map_err(|e| format!("{} changed meanwhile, and wasn't overwritten: {}", path, e))
+}
+
+/// The multisig transaction in the file at `path`, with every check reading
+/// one makes: the transaction against its message, and every signature
+/// against its signer's key.
+fn read_multisig_tx(path: &str) -> Result<qpv2_core::types::PartiallySignedTx, String> {
+    let json = fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}.", path, e))?;
+    serde_json::from_str(&json).map_err(|e| format!("{} refused: {}", path, e))
+}
+
+/// Refuses `tx` unless it is for `network`: a signature or a send moves the
+/// coins of the network the file names, which must be the one the user means.
+fn check_multisig_network(
+    tx: &qpv2_core::types::PartiallySignedTx,
+    network: &str,
+) -> Result<(), String> {
+    let wanted = match network {
+        "mainnet" => true,
+        "testnet" => false,
+        _ => {
+            return Err(format!(
+                "Invalid network '{}'. Use 'mainnet' or 'testnet'.",
+                network
+            ))
+        }
+    };
+    if tx.request().is_mainnet() != wanted {
+        return Err(format!(
+            "This transaction is for {}, but --network is {}.",
+            network_name(tx.request().is_mainnet()),
+            network
+        ));
+    }
+    Ok(())
+}
+
+fn network_name(is_mainnet: bool) -> &'static str {
+    if is_mainnet {
+        "mainnet"
+    } else {
+        "testnet"
+    }
+}
+
+/// Prints who has signed `tx`, and what it still needs or what to do next.
+fn print_signing_status(tx: &qpv2_core::types::PartiallySignedTx, path: &str) {
+    let config = tx.request().multisig_config();
+    let signers = config.signers().len();
+    let required = usize::from(config.required_first_n());
+    let threshold = usize::from(config.threshold());
+
+    let label = |i: usize| format!("S{}", i + 1);
+    let signed: Vec<String> = (0..signers)
+        .filter(|&i| tx.has_signed(i))
+        .map(label)
+        .collect();
+    eprintln!(
+        "Signed: {} of {} needed{}.",
+        signed.len(),
+        threshold,
+        if signed.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", signed.join(", "))
+        }
+    );
+
+    if tx.is_complete() {
+        eprintln!("Complete. Next: `qp multisig submit {}`.", path);
+        return;
+    }
+    let mut missing: Vec<String> = (0..required)
+        .filter(|&i| !tx.has_signed(i))
+        .map(label)
+        .collect();
+    let others_signed = (required..signers).filter(|&i| tx.has_signed(i)).count();
+    let others_missing = threshold
+        .saturating_sub(required)
+        .saturating_sub(others_signed);
+    if others_missing > 0 {
+        // Only those who haven't signed: someone who has can't help again.
+        let not_yet_signed: Vec<String> = (required..signers)
+            .filter(|&i| !tx.has_signed(i))
+            .map(label)
+            .collect();
+        missing.push(format!(
+            "{} more of {}",
+            others_missing,
+            not_yet_signed.join(", ")
+        ));
+    }
+    eprintln!("Still needed: {}.", missing.join(", and "));
+}
+
+/// Prints the network a transaction is for and what it does, one line for
+/// each thing, as decoded from the transaction itself. The sending commands
+/// and `multisig show` and `multisig sign` all print through this, so the
+/// user reads the same words whichever of them signs.
+fn print_tx_summary(is_mainnet: bool, lines: &[qpv2_core::types::SummaryLine]) {
+    eprintln!("Network: {}", network_name(is_mainnet));
+    for line in lines {
+        let text = format!("{}: {}", line.label, line.value);
+        if line.is_warning {
+            eprintln!("{}", red(&text, io::stderr().is_terminal()));
+        } else {
+            eprintln!("{}", text);
+        }
+    }
+}
+
+/// Prints what `tx` does, as decoded from the transaction itself, and its
+/// signing rules.
+fn print_multisig_summary(tx: &qpv2_core::types::PartiallySignedTx) {
+    let request = tx.request();
+    let config = request.multisig_config();
+    // Built from the transaction itself rather than taken from the
+    // requester's description.
+    print_tx_summary(
+        request.is_mainnet(),
+        &request.summary().lines_for("this multisig"),
+    );
+    eprintln!(
+        "Threshold: {}-of-{}",
+        config.threshold(),
+        config.signers().len()
+    );
+    if config.required_first_n() > 0 {
+        let required: Vec<String> = (1..=usize::from(config.required_first_n()))
+            .map(|i| format!("S{}", i))
+            .collect();
+        eprintln!("Must always sign: {}", required.join(", "));
+    }
+}
+
+fn handle_dao_deposit(ctx: &SendCtx, amount: &str) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
+    let account = KeyVault::get_account(wallet_id, lock_args)?
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
+    let request_path = request_file.path_for(&account)?;
     // Integer parsing — f64 mis-converts amounts by a shannon
     // (see BACKLOG.md).
     let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
@@ -762,170 +1531,179 @@ fn handle_dao_deposit(
         return Err("Amount must be greater than zero.".to_string());
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
 
-    println!("Building DAO deposit...");
-    let unsigned_tx = ckb_node::QpDaoDepositBuilder::new(&qp_client)
+    eprintln!("Building DAO deposit...");
+    let unsigned_tx = ckb_node::tx_builder::QpDaoDepositBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_deposit(&from_address, capacity_sh, fee_rate)
         .map_err(|e| format!("Failed to build DAO deposit: {}", e))?;
 
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    let message = ckb_node::compute_signing_message(&unsigned_tx, &input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        let auth = resolve_auth_key(wallet_id, "deposit into Nervos DAO")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(auth, lock_args.to_string(), message.to_vec())?;
-
-        ckb_node::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
-
-    println!("Submitting transaction...");
-    let tx_hash = ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-        .map_err(|e| format!("Failed to send transaction: {}", e))?;
-    println!("DAO deposit submitted: {:#x}", tx_hash);
-    Ok(())
-}
-
-fn handle_dao_prepare(
-    wallet_id: u32,
-    lock_args: &str,
-    tx_hash: &str,
-    index: u32,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `msig build-prepare` instead."
-                .to_string(),
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: Some(amount.to_string()),
+            tx_type: "DAO deposit".to_string(),
+        };
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
         );
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        fee_rate,
+        "deposit into Nervos DAO",
+    )?;
+
+    eprintln!("Submitting transaction...");
+    let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
+    print_result("DAO deposit submitted", format!("{:#x}", tx_hash));
+    Ok(())
+}
+
+fn handle_dao_prepare(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
+    let account = KeyVault::get_account(wallet_id, lock_args)?
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
+    let request_path = request_file.path_for(&account)?;
+
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
 
-    println!("Building DAO prepare...");
-    let unsigned_tx = ckb_node::QpDaoPrepareBuilder::new(&qp_client)
+    eprintln!("Building DAO prepare...");
+    let unsigned_tx = ckb_node::tx_builder::QpDaoPrepareBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_request_withdraw(&from_address, vec![out_point], fee_rate)
         .map_err(|e| format!("Failed to build DAO prepare: {}", e))?;
 
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    let message = ckb_node::compute_signing_message(&unsigned_tx, &input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        let auth = resolve_auth_key(wallet_id, "request a DAO withdrawal")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(auth, lock_args.to_string(), message.to_vec())?;
-
-        ckb_node::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
-
-    println!("Submitting transaction...");
-    let tx_hash = ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-        .map_err(|e| format!("Failed to send transaction: {}", e))?;
-    println!("DAO prepare submitted: {:#x}", tx_hash);
-    Ok(())
-}
-
-fn handle_dao_withdraw(
-    wallet_id: u32,
-    lock_args: &str,
-    tx_hash: &str,
-    index: u32,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `msig build-withdraw` instead."
-                .to_string(),
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: "DAO prepare".to_string(),
+        };
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
         );
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        fee_rate,
+        "request a DAO withdrawal",
+    )?;
+
+    eprintln!("Submitting transaction...");
+    let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
+    print_result("DAO prepare submitted", format!("{:#x}", tx_hash));
+    Ok(())
+}
+
+fn handle_dao_withdraw(ctx: &SendCtx, tx_hash: &str, index: u32) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
+    let account = KeyVault::get_account(wallet_id, lock_args)?
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
+    let request_path = request_file.path_for(&account)?;
+
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let from_address = lock_args_to_address(lock_args, qp_client.is_mainnet())?;
     let out_point = parse_out_point(tx_hash, index)?;
 
-    println!("Building DAO withdraw...");
-    let unsigned_tx = ckb_node::QpDaoWithdrawBuilder::new(&qp_client)
+    eprintln!("Building DAO withdraw...");
+    let unsigned_tx = ckb_node::tx_builder::QpDaoWithdrawBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size)
         .build_unsigned_dao_withdraw(&from_address, vec![out_point], fee_rate)
         .map_err(|e| format!("Failed to build DAO withdraw: {}", e))?;
 
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: "DAO withdraw".to_string(),
+        };
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            true,
+            fee_rate,
+            path,
+        );
+    }
 
-    let message = ckb_node::compute_signing_message(&unsigned_tx, &input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
+    // The interest a withdrawal pays out comes from its two headers.
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        true,
+        fee_rate,
+        "complete the DAO withdrawal",
+    )?;
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        let auth = resolve_auth_key(wallet_id, "complete the DAO withdrawal")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(auth, lock_args.to_string(), message.to_vec())?;
-
-        ckb_node::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
-
-    println!("Submitting transaction...");
-    let tx_hash = ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-        .map_err(|e| format!("Failed to send transaction: {}", e))?;
-    println!("DAO withdraw submitted: {:#x}", tx_hash);
+    eprintln!("Submitting transaction...");
+    let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
+    print_result("DAO withdraw submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
-fn handle_transfer(
-    wallet_id: u32,
-    lock_args: &str,
-    to: &str,
-    amount: &str,
-    fee_rate: u64,
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
+fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> {
+    let &SendCtx {
+        wallet_id,
+        lock_args,
+        fee_rate,
+        network,
+        rpc_url,
+        request_file,
+    } = ctx;
     let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-
-    if !account.config.is_single_sig() {
-        return Err(
-            "This account requires multiple signatures. Use `msig build-transfer` instead."
-                .to_string(),
-        );
-    }
+        .ok_or_else(|| format!("Account '{}' not found.", lock_args))?;
+    let request_path = request_file.path_for(&account)?;
 
     // Integer parsing — f64 mis-converts amounts by a shannon
     // (see BACKLOG.md).
@@ -934,7 +1712,7 @@ fn handle_transfer(
         return Err("Amount must be greater than zero.".to_string());
     }
 
-    let max_witness_lock_size = account.config.max_witness_lock_size();
+    let max_witness_lock_size = account.config().max_witness_lock_size();
     let qp_client = make_qp_client(network, rpc_url)?;
     let is_mainnet = qp_client.is_mainnet();
 
@@ -951,38 +1729,45 @@ fn handle_transfer(
         return Err("Recipient address is for the wrong network.".to_string());
     }
 
-    println!("Building transaction...");
-    let builder = ckb_node::QpTransferBuilder::new(&qp_client)
+    eprintln!("Building transaction...");
+    let builder = ckb_node::tx_builder::QpTransferBuilder::new(&qp_client)
         .with_placeholder_lock_size(max_witness_lock_size);
     let unsigned_tx = builder
         .build_unsigned_transfer(&from_address, &to_address, capacity_sh, fee_rate, None)
         .map_err(|e| format!("Failed to build transaction: {}", e))?;
 
-    println!("Fetching input cells...");
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
+    if let Some(path) = request_path {
+        let metadata = qpv2_core::types::SigningMetadata {
+            from_address: from_address.to_string(),
+            to_address: Some(to.to_string()),
+            amount_ckb: Some(amount.to_string()),
+            tx_type: "Transfer".to_string(),
+        };
+        return write_signing_request(
+            &qp_client,
+            &unsigned_tx,
+            &account,
+            metadata,
+            false,
+            fee_rate,
+            path,
+        );
+    }
 
-    println!("Computing signing message...");
-    let message = ckb_node::compute_signing_message(&unsigned_tx, &input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
+    let signed_tx = confirm_and_sign(
+        wallet_id,
+        &account,
+        &qp_client,
+        unsigned_tx,
+        false,
+        fee_rate,
+        "sign and send the transfer",
+    )?;
 
-    let signed_tx = if KeyVault::is_hardware_wallet(wallet_id) {
-        sign_with_trezor(&account, &qp_client, unsigned_tx)?
-    } else {
-        let auth = resolve_auth_key(wallet_id, "sign and send the transfer")?;
-        let variant = KeyVault::get_spx_variant(wallet_id)?;
-        let vault = KeyVault::new(variant, wallet_id);
-        let signature_bytes = vault.ckb_sign(auth, lock_args.to_string(), message.to_vec())?;
-        ckb_node::fill_witness(unsigned_tx, 0, signature_bytes)
-            .map_err(|e| format!("Failed to fill witness: {}", e))?
-    };
+    eprintln!("Submitting transaction...");
+    let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
-    println!("Submitting transaction...");
-    let tx_hash = ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-        .map_err(|e| format!("Failed to send transaction: {}", e))?;
-
-    println!("Transaction submitted: {:#x}", tx_hash);
+    print_result("Transaction submitted", format!("{:#x}", tx_hash));
     Ok(())
 }
 
@@ -995,14 +1780,11 @@ fn sign_with_trezor(
     qp_client: &ckb_node::QpClient,
     unsigned_tx: ckb_types::core::TransactionView,
 ) -> Result<ckb_types::core::TransactionView, String> {
-    println!("Fetching previous transactions for the device...");
-    let context = ckb_node::wallet_helpers::tx_builder::fetch_hardware_signing_context(
-        qp_client,
-        &unsigned_tx,
-    )
-    .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
+    eprintln!("Fetching previous transactions for the device...");
+    let context = ckb_node::tx_builder::fetch_hardware_signing_context(qp_client, &unsigned_tx)
+        .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
 
-    let variant = account.config.signers[0].variant;
+    let variant = account.config().signers()[0].variant();
     let sign_group: Vec<u32> = (0..unsigned_tx.inputs().len() as u32).collect();
 
     device_cue("Confirm the transaction on your Trezor...");
@@ -1010,11 +1792,11 @@ fn sign_with_trezor(
         .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
     let signed = device
         .sign_tx_with_context(
-            account.index,
+            account.index(),
             variant,
             qp_client.is_mainnet(),
             &unsigned_tx,
-            account.config.max_witness_lock_size(),
+            account.config().max_witness_lock_size(),
             &context.prev_txs,
             &context.prev_tx_block_hashes,
             &context.headers,
@@ -1022,7 +1804,7 @@ fn sign_with_trezor(
         )
         .map_err(|e| format!("Trezor signing failed: {}", e))?;
 
-    ckb_node::fill_witness(unsigned_tx, 0, signed.witness_lock)
+    ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signed.witness_lock)
         .map_err(|e| format!("Failed to fill witness: {}", e))
 }
 
@@ -1047,7 +1829,8 @@ fn add_new_trezor_account(
         }
     };
     let variant = KeyVault::get_spx_variant(wallet_id)?;
-    let index = KeyVault::get_singlesig_lock_args(wallet_id)?.len() as u32;
+    let existing = KeyVault::get_singlesig_accounts(wallet_id)?;
+    let index = existing.len() as u32;
 
     device_cue(&format!(
         "Confirm the address of account {} on your Trezor...",
@@ -1055,353 +1838,152 @@ fn add_new_trezor_account(
     ));
     let mut device = trezor_connect::open(&mut trezor_connect::StdinPairing)
         .map_err(|e| format!("Could not connect to Trezor: {}", e))?;
+    // The first account also tells the wallet's Trezor from another: the
+    // device must derive the same one before its next account is taken.
     let account = device
-        .get_account(index, variant, is_mainnet)
+        .get_account(existing.first(), index, variant, is_mainnet)
         .map_err(|e| format!("Failed to import account {} from Trezor: {}", index, e))?;
     KeyVault::add_hw_watch_only_account(wallet_id, account.clone())
         .map_err(|e| format!("Failed to store account: {}", e))?;
     Ok(account)
 }
 
-/// Shared context for the multisig `build-*` CLI handlers: the wallet,
-/// account selector, fee, output path, and network that every variant
-/// needs. Grouping them keeps each handler's own parameter list short.
-struct MsigBuildCtx<'a> {
-    wallet_id: u32,
-    lock_args: &'a str,
-    fee_rate: u64,
-    output: &'a str,
-    network: &'a str,
-    rpc_url: &'a Option<String>,
-}
-
-fn handle_msig_build_dao(
-    ctx: &MsigBuildCtx,
-    op: &str,
-    amount: &str,
-    tx_hash: Option<&str>,
-    index: u32,
-) -> Result<(), String> {
-    let &MsigBuildCtx {
-        wallet_id,
-        lock_args,
-        fee_rate,
-        output,
-        network,
-        rpc_url,
-    } = ctx;
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
-
-    if account.config.is_single_sig() {
-        return Err(format!(
-            "This is a single-sig account. Use `dao {}` instead.",
-            op
-        ));
-    }
-
-    let max_witness_lock_size = account.config.max_witness_lock_size();
-    let qp_client = make_qp_client(network, rpc_url)?;
-    let is_mainnet = qp_client.is_mainnet();
-    let from_address = lock_args_to_address(lock_args, is_mainnet)?;
-
-    println!("Building unsigned DAO {} transaction...", op);
-    let unsigned_tx = match op {
-        "deposit" => {
-            // Integer parsing — f64 mis-converts amounts by a
-            // shannon (see BACKLOG.md).
-            let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
-            if capacity_sh == 0 {
-                return Err("Amount must be greater than zero.".to_string());
-            }
-            ckb_node::QpDaoDepositBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_deposit(&from_address, capacity_sh, fee_rate)
-                .map_err(|e| format!("Failed to build DAO deposit: {}", e))?
-        }
-        "prepare" => {
-            let out_point = parse_out_point(tx_hash.ok_or("tx_hash required for prepare")?, index)?;
-            ckb_node::QpDaoPrepareBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_dao_request_withdraw(&from_address, vec![out_point], fee_rate)
-                .map_err(|e| format!("Failed to build DAO prepare: {}", e))?
-        }
-        "withdraw" => {
-            let out_point =
-                parse_out_point(tx_hash.ok_or("tx_hash required for withdraw")?, index)?;
-            ckb_node::QpDaoWithdrawBuilder::new(&qp_client)
-                .with_placeholder_lock_size(max_witness_lock_size)
-                .build_unsigned_dao_withdraw(&from_address, vec![out_point], fee_rate)
-                .map_err(|e| format!("Failed to build DAO withdraw: {}", e))?
-        }
-        _ => return Err(format!("Unknown DAO operation: {}", op)),
-    };
-
-    println!("Fetching input cells...");
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    let metadata = qpv2_core::types::SigningMetadata {
-        from_address: from_address.to_string(),
-        to_address: None,
-        amount_ckb: if op == "deposit" {
-            Some(amount.to_string())
-        } else {
-            None
-        },
-        tx_type: format!("DAO {}", op),
-    };
-
-    println!("Computing signing message...");
-    let request = ckb_node::build_signing_request(
-        &unsigned_tx,
-        &input_cells,
-        &account.config,
-        0,
-        is_mainnet,
-        metadata,
-    )
-    .map_err(|e| format!("Failed to build signing request: {}", e))?;
-
-    let json = serde_json::to_string_pretty(&request)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    println!("Signing request written to: {}", output);
-    println!("Message: {}", request.signing_message);
-    println!(
-        "Requires {} of {} signatures.",
-        account.config.threshold,
-        account.config.signers.len()
-    );
+/// `multisig show`: what the transaction does and who has signed it. Reads
+/// the file only.
+fn handle_msig_show(path: &str) -> Result<(), String> {
+    let tx = read_multisig_tx(path)?;
+    print_multisig_summary(&tx);
+    print_signing_status(&tx, path);
     Ok(())
 }
 
-fn handle_msig_build_transfer(ctx: &MsigBuildCtx, to: &str, amount: &str) -> Result<(), String> {
-    let &MsigBuildCtx {
-        wallet_id,
-        lock_args,
-        fee_rate,
-        output,
-        network,
-        rpc_url,
-    } = ctx;
-    let account = KeyVault::get_account(wallet_id, lock_args)?
-        .ok_or_else(|| format!("Account with lock_args '{}' not found.", lock_args))?;
+/// `multisig sign`: signs with this wallet's keys that the transaction still
+/// needs, and saves the file in place, for the signer to pass on.
+fn handle_msig_sign(wallet_id: u32, path: &str, network: &str) -> Result<(), String> {
+    let mut tx = read_multisig_tx(path)?;
+    // The signer must know which network's coins the signature moves.
+    check_multisig_network(&tx, network)?;
+    print_multisig_summary(&tx);
 
-    if account.config.is_single_sig() {
-        return Err("This is a single-sig account. Use `transfer` instead.".to_string());
+    let before: Vec<usize> = (0..tx.request().multisig_config().signers().len())
+        .filter(|&i| tx.has_signed(i))
+        .collect();
+    // Before the unlock, so a signer isn't asked to sign for a file that
+    // then can't be saved.
+    ensure_savable(path)?;
+    // Asked before the unlock too, for the reason given in
+    // `confirm_and_sign`.
+    if !yes_no("Sign this transaction?")? {
+        return Err("Cancelled. Nothing was signed.".to_string());
     }
-
-    let max_witness_lock_size = account.config.max_witness_lock_size();
-
-    let qp_client = make_qp_client(network, rpc_url)?;
-    let is_mainnet = qp_client.is_mainnet();
-
-    let from_address = lock_args_to_address(lock_args, is_mainnet)?;
-    let to_address: ckb_sdk::Address = to
-        .parse()
-        .map_err(|e| format!("Invalid recipient address: {}", e))?;
-    let expected_net = if is_mainnet {
-        ckb_sdk::NetworkType::Mainnet
-    } else {
-        ckb_sdk::NetworkType::Testnet
-    };
-    if to_address.network() != expected_net {
-        return Err("Recipient address is for the wrong network.".to_string());
-    }
-
-    // Integer parsing — f64 mis-converts amounts by a shannon
-    // (see BACKLOG.md).
-    let capacity_sh = qpv2_core::utilities::parse_ckb_to_shannons(amount)?;
-    if capacity_sh == 0 {
-        return Err("Amount must be greater than zero.".to_string());
-    }
-
-    let builder = ckb_node::QpTransferBuilder::new(&qp_client)
-        .with_placeholder_lock_size(max_witness_lock_size);
-
-    println!("Building unsigned transaction...");
-    let unsigned_tx = builder
-        .build_unsigned_transfer(&from_address, &to_address, capacity_sh, fee_rate, None)
-        .map_err(|e| format!("Failed to build transaction: {}", e))?;
-
-    println!("Fetching input cells...");
-    let input_cells =
-        ckb_node::wallet_helpers::tx_builder::fetch_input_cells(&qp_client, &unsigned_tx)
-            .map_err(|e| format!("Failed to fetch input cells: {}", e))?;
-
-    let metadata = qpv2_core::types::SigningMetadata {
-        from_address: from_address.to_string(),
-        to_address: Some(to.to_string()),
-        amount_ckb: Some(amount.to_string()),
-        tx_type: "Transfer".to_string(),
-    };
-
-    println!("Computing signing message...");
-    let request = ckb_node::build_signing_request(
-        &unsigned_tx,
-        &input_cells,
-        &account.config,
-        0,
-        is_mainnet,
-        metadata,
-    )
-    .map_err(|e| format!("Failed to build signing request: {}", e))?;
-
-    let json = serde_json::to_string_pretty(&request)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    println!("Signing request written to: {}", output);
-    println!("Message: {}", request.signing_message);
-    println!(
-        "Requires {} of {} signatures.",
-        account.config.threshold,
-        account.config.signers.len()
-    );
-    Ok(())
-}
-
-fn handle_msig_sign(wallet_id: u32, request_path: &str, output: &str) -> Result<(), String> {
-    let json = fs::read_to_string(request_path)
-        .map_err(|e| format!("Failed to read request file: {}", e))?;
-    let request: qpv2_core::types::SigningRequest =
-        serde_json::from_str(&json).map_err(|e| format!("Invalid signing request JSON: {}", e))?;
-
-    println!("Transaction type: {}", request.metadata.tx_type);
-    println!("From: {}", request.metadata.from_address);
-    if let Some(ref to) = request.metadata.to_address {
-        println!("To: {}", to);
-    }
-    if let Some(ref amount) = request.metadata.amount_ckb {
-        println!("Amount: {} CKB", amount);
-    }
-    println!(
-        "Threshold: {}-of-{}",
-        request.multisig_config.threshold,
-        request.multisig_config.signers.len()
-    );
-
-    let singlesig_accounts = KeyVault::get_singlesig_accounts(wallet_id)?;
     let variant = KeyVault::get_spx_variant(wallet_id)?;
-
-    let mut matched_signer_index = None;
-    let mut matched_lock_args = None;
-
-    for account in &singlesig_accounts {
-        let account_pubkey = &account.config.signers[0].pubkey;
-        for (i, signer) in request.multisig_config.signers.iter().enumerate() {
-            if signer.pubkey == *account_pubkey && signer.variant == variant {
-                matched_signer_index = Some(i);
-                matched_lock_args = Some(account.lock_args.clone());
-                break;
-            }
-        }
-        if matched_signer_index.is_some() {
-            break;
-        }
-    }
-
-    let signer_index = matched_signer_index.ok_or_else(|| {
-        "No local singlesig account matches any signer in this multisig config.".to_string()
-    })?;
-    let singlesig_lock_args = matched_lock_args.unwrap();
-
-    println!("Matched local account as signer index {}.", signer_index);
-
-    let message_bytes = hex::decode(&request.signing_message)
-        .map_err(|e| format!("Invalid signing message hex: {}", e))?;
-
-    let auth = resolve_auth_key(wallet_id, "co-sign a multisig transaction")?;
     let vault = KeyVault::new(variant, wallet_id);
+    tx.sign(&vault, None, |purpose| resolve_auth_key(wallet_id, purpose))?;
+    refresh_signatures_from_file(path, &mut tx)?;
+    save_multisig_tx(path, &tx)?;
 
-    let (signature, _pubkey) = vault.raw_sign(auth, singlesig_lock_args, message_bytes)?;
-
-    let response = qpv2_core::types::SigningResponse {
-        version: request.version,
-        signer_index,
-        signature: hex::encode(&signature),
-        signing_message: request.signing_message.clone(),
-    };
-
-    let response_json = serde_json::to_string_pretty(&response)
-        .map_err(|e| format!("JSON serialization failed: {}", e))?;
-    fs::write(output, &response_json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    println!("Signing response written to: {}", output);
+    let added: Vec<String> = (0..tx.request().multisig_config().signers().len())
+        .filter(|&i| tx.has_signed(i) && !before.contains(&i))
+        .map(|i| format!("S{}", i + 1))
+        .collect();
+    eprintln!("Signed as {}.", added.join(", "));
+    print_signing_status(&tx, path);
+    print_result("Multisig transaction saved to", path);
     Ok(())
 }
 
-fn handle_msig_submit(
-    request_path: &str,
-    response_paths: &[String],
-    network: &str,
-    rpc_url: &Option<String>,
-) -> Result<(), String> {
-    let req_json = fs::read_to_string(request_path)
-        .map_err(|e| format!("Failed to read request file: {}", e))?;
-    let request: qpv2_core::types::SigningRequest = serde_json::from_str(&req_json)
-        .map_err(|e| format!("Invalid signing request JSON: {}", e))?;
-
-    if (network == "mainnet") != request.is_mainnet {
-        return Err("Network mismatch: request was built for a different network.".to_string());
+/// `multisig merge`: adds the signatures of `others`, copies of the same
+/// transaction, to the file at `path`. The file is written only once every
+/// copy has merged, so a copy that's refused leaves it as it was; the copies
+/// themselves are never written.
+fn handle_msig_merge(path: &str, others: &[String]) -> Result<(), String> {
+    let mut tx = read_multisig_tx(path)?;
+    let mut taken = Vec::with_capacity(others.len());
+    for other in others {
+        let copy = read_multisig_tx(other)?;
+        let added = tx
+            .merge(&copy)
+            .map_err(|e| format!("{} not merged: {}", other, e))?;
+        taken.push((other, added));
     }
+    refresh_signatures_from_file(path, &mut tx)?;
+    save_multisig_tx(path, &tx)?;
+    // Only once saved: before that, nothing was taken.
+    for (other, added) in taken {
+        eprintln!("Took {} signature(s) from {}.", added, other);
+    }
+    print_signing_status(&tx, path);
+    print_result("Multisig transaction saved to", path);
+    Ok(())
+}
 
-    let mut signatures: Vec<(usize, Vec<u8>)> = Vec::new();
+/// `multisig submit`: builds the signed transaction and sends it. A file
+/// without enough signatures is refused before anything leaves the machine.
+fn handle_msig_submit(path: &str, network: &str, rpc_url: &Option<String>) -> Result<(), String> {
+    let tx = read_multisig_tx(path)?;
+    check_multisig_network(&tx, network)?;
+    let signed_tx = tx
+        .finish()
+        .map_err(|e| format!("Can't submit yet: {}", e))?;
 
-    for path in response_paths {
-        let resp_json = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read response file '{}': {}", path, e))?;
-        let response: qpv2_core::types::SigningResponse = serde_json::from_str(&resp_json)
-            .map_err(|e| format!("Invalid signing response JSON in '{}': {}", path, e))?;
+    let qp_client = make_qp_client(network, rpc_url)?;
+    eprintln!("Submitting transaction...");
+    let tx_hash = submit_transaction(&qp_client, &signed_tx)?;
 
-        if response.signing_message != request.signing_message {
-            return Err(format!(
-                "Response from '{}' has mismatched signing message.",
-                path
+    print_result("Transaction submitted", format!("{:#x}", tx_hash));
+    Ok(())
+}
+
+/// Refuses, with the error clap gives for a usage error, a command line that
+/// writes `--wallet`, `--network` or `--rpc-url` more than once.
+///
+/// clap refuses this itself when both are in the same place. But these three
+/// can be written before or after a sub-command, and across those two places
+/// clap takes the later one silently. A command that names two networks or
+/// two wallets should stop, not pick one. Arguments meant to be repeated,
+/// such as `--signer`, are not checked.
+fn refuse_repeated_arguments(args: &[String]) -> Result<(), clap::Error> {
+    use clap::CommandFactory;
+    for name in ["--wallet", "--network", "--rpc-url"] {
+        let with_value = format!("{}=", name);
+        let count = args
+            .iter()
+            // Everything after a bare `--` is a value, never an argument.
+            .take_while(|arg| arg.as_str() != "--")
+            .filter(|arg| arg.as_str() == name || arg.starts_with(&with_value))
+            .count();
+        if count > 1 {
+            return Err(Cli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '{}' cannot be used multiple times", name),
             ));
         }
-
-        let sig_bytes = hex::decode(&response.signature)
-            .map_err(|e| format!("Invalid signature hex in '{}': {}", path, e))?;
-        signatures.push((response.signer_index, sig_bytes));
     }
-
-    let threshold = request.multisig_config.threshold as usize;
-    if signatures.len() != threshold {
-        return Err(format!(
-            "Expected {} response file(s) (threshold), got {}.",
-            threshold,
-            signatures.len()
-        ));
-    }
-
-    println!("Assembling witness with {} signatures...", signatures.len());
-    let witness_lock = ckb_node::assemble_multisig_witness(&request.multisig_config, &signatures)
-        .map_err(|e| format!("Failed to assemble witness: {}", e))?;
-
-    let json_tx: ckb_jsonrpc_types::Transaction = serde_json::from_value(request.unsigned_tx)
-        .map_err(|e| format!("Failed to parse unsigned tx: {}", e))?;
-    let packed_tx: ckb_types::packed::Transaction = json_tx.into();
-    use ckb_types::prelude::IntoTransactionView;
-    let unsigned_tx = packed_tx.into_view();
-
-    let signed_tx = ckb_node::fill_witness(unsigned_tx, request.script_group_index, witness_lock)
-        .map_err(|e| format!("Failed to fill witness: {}", e))?;
-
-    let qp_client = make_qp_client(network, rpc_url)?;
-
-    println!("Submitting transaction...");
-    let tx_hash = ckb_node::wallet_helpers::tx_builder::send_transaction(&qp_client, &signed_tx)
-        .map_err(|e| format!("Failed to send transaction: {}", e))?;
-
-    println!("Transaction submitted: {:#x}", tx_hash);
     Ok(())
 }
 
-fn main() -> Result<(), String> {
+/// Reads a command line into a command, as the program does when it starts.
+///
+/// It is apart from `run` so that a command line typed in a test passes the
+/// same checks as the program's own.
+fn parse_command(args: &[String]) -> Result<Cli, clap::Error> {
+    refuse_repeated_arguments(args)?;
+    Cli::try_parse_from(args)
+}
+
+/// Prints a failure as plain text and exits with code 1. Returning the error
+/// from `main` would print it in its debug form, in quotes.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
     if let Ok(data_dir) = qpv2_core::db::get_data_dir() {
         let log_path = data_dir.join("qpv2.log");
         if let Ok(file) = std::fs::OpenOptions::new()
@@ -1421,83 +2003,100 @@ fn main() -> Result<(), String> {
         }
     }
 
-    let cli = Cli::parse();
+    let args: Vec<String> = std::env::args().collect();
+    // A refused command line, `--help` and `--version` all end the program
+    // here, with the message and exit code clap gives each.
+    let cli = parse_command(&args).unwrap_or_else(|e| e.exit());
+    run_command(cli)
+}
 
+/// Runs one command.
+///
+/// It is apart from `run` so that a test can run a command as typed, without
+/// being the program's own command line.
+fn run_command(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Init {
-            variant,
-            keychain,
-            fido2,
-            trezor,
-        } => {
-            let variant = parse_variant(&variant)?;
-            if trezor && (keychain || fido2) {
-                return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
-            }
-            let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
+        Commands::Wallet { command } => match command {
+            WalletCommands::Create {
+                name,
+                variant: VariantArg { variant },
+                keychain,
+                fido2,
+                trezor,
+            } => {
+                if trezor && (keychain || fido2) {
+                    return Err("Cannot use --trezor with --keychain or --fido2.".to_string());
+                }
+                let (wallet_id, name) = prepare_new_wallet(&name)?;
 
-            // A Trezor wallet keeps no seed here, so it skips the seed steps.
-            if trezor {
-                println!(
-                    "Initializing Trezor wallet '{}' with variant: {}",
-                    name, variant
+                // A Trezor wallet keeps no seed here, so it skips the seed steps.
+                if trezor {
+                    eprintln!(
+                        "Initializing Trezor wallet '{}' with variant: {}",
+                        name, variant
+                    );
+                    init_with_trezor(wallet_id, &name, variant)?;
+                    eprintln!("✓ Trezor wallet created");
+                    eprintln!("Run 'account new' to add its first account from the device");
+                    return Ok(());
+                }
+
+                let vault = KeyVault::new(variant, wallet_id);
+
+                eprintln!("Initializing wallet '{}' with variant: {}", name, variant);
+                eprintln!(
+                    "Required mnemonic words: {}",
+                    variant.required_bip39_size_in_word_total()
                 );
-                init_with_trezor(wallet_id, &name, variant)?;
-                println!("✓ Trezor wallet created");
-                println!("Run 'account new' to add its first account from the device");
-                return Ok(());
-            }
 
-            let vault = KeyVault::new(variant, wallet_id);
-
-            println!("Initializing wallet '{}' with variant: {}", name, variant);
-            println!(
-                "Required mnemonic words: {}",
-                variant.required_bip39_size_in_word_total()
-            );
-
-            if keychain && fido2 {
-                return Err("Cannot use both --keychain and --fido2.".to_string());
-            } else if fido2 {
-                init_with_fido2(&vault, &name)?;
-            } else if keychain {
-                init_with_keychain(&vault, &name)?;
-            } else {
-                let password = prompt_for_input("Enter password: ")?;
-                let confirm = prompt_for_input("Confirm password: ")?;
-                if password != confirm {
-                    return Err("Passwords do not match".to_string());
-                }
-
-                match qpv2_core::utilities::validate_password(&password) {
-                    Ok(strength) => println!("Password strength: {} bits", strength),
-                    Err(e) => {
-                        return Err(format!("Password validation failed: {}", e));
+                let auth = if keychain && fido2 {
+                    return Err("Cannot use both --keychain and --fido2.".to_string());
+                } else if fido2 {
+                    init_with_fido2(&vault, &name)?
+                } else if keychain {
+                    init_with_keychain(&vault, &name)?
+                } else {
+                    let password = prompt_for_input("Enter password: ")?;
+                    let confirm = prompt_for_input("Confirm password: ")?;
+                    if password != confirm {
+                        return Err("Passwords do not match".to_string());
                     }
-                }
 
-                vault.generate_master_seed(
-                    AuthKey::Password(password),
-                    AuthMethod::Password,
-                    &name,
-                )?;
+                    match qpv2_core::utilities::validate_password(&password) {
+                        Ok(strength) => eprintln!("Password strength: {} bits", strength),
+                        Err(e) => {
+                            return Err(format!("Password validation failed: {}", e));
+                        }
+                    }
+
+                    vault.generate_master_seed(
+                        AuthKey::Password(password.clone()),
+                        AuthMethod::Password,
+                        &name,
+                        false,
+                    )?;
+                    AuthKey::Password(password)
+                };
+                eprintln!("✓ Master seed generated successfully");
+                eprintln!(
+                    "{}",
+                    yellow(
+                        "Make sure to backup your seed phrase using the 'wallet export' command",
+                        io::stderr().is_terminal(),
+                    )
+                );
+                create_first_account(&vault, auth)?;
             }
-            println!("✓ Master seed generated successfully");
-            println!(
-                "⚠️  Make sure to backup your seed phrase using the 'mnemonic export' command"
-            );
-        }
 
-        Commands::Mnemonic { command } => match command {
-            MnemonicCommands::Import {
-                variant,
+            WalletCommands::Import {
+                name,
+                variant: VariantArg { variant },
                 seed_file,
                 keychain,
                 fido2,
                 v1,
             } => {
-                let variant = parse_variant(&variant)?;
-                let (wallet_id, name) = prepare_new_wallet(&cli.wallet)?;
+                let (wallet_id, name) = prepare_new_wallet(&name)?;
                 let vault = KeyVault::new(variant, wallet_id);
                 let single_sig_convention = SingleSigConvention::new(v1);
 
@@ -1509,12 +2108,12 @@ fn main() -> Result<(), String> {
                     prompt_for_input("Enter seed phrase: ")?
                 };
 
-                if keychain && fido2 {
+                let auth = if keychain && fido2 {
                     return Err("Cannot use both --keychain and --fido2.".to_string());
                 } else if fido2 {
-                    import_with_fido2(&vault, seed_phrase, &name, single_sig_convention)?;
+                    import_with_fido2(&vault, seed_phrase, &name, single_sig_convention)?
                 } else if keychain {
-                    import_with_keychain(&vault, seed_phrase, &name, single_sig_convention)?;
+                    import_with_keychain(&vault, seed_phrase, &name, single_sig_convention)?
                 } else {
                     let password = prompt_for_input("Enter password: ")?;
                     let confirm = prompt_for_input("Confirm password: ")?;
@@ -1523,7 +2122,7 @@ fn main() -> Result<(), String> {
                     }
 
                     match qpv2_core::utilities::validate_password(&password) {
-                        Ok(strength) => println!("Password strength: {} bits", strength),
+                        Ok(strength) => eprintln!("Password strength: {} bits", strength),
                         Err(e) => {
                             return Err(format!("Password validation failed: {}", e));
                         }
@@ -1531,17 +2130,20 @@ fn main() -> Result<(), String> {
 
                     vault.import_seed_phrase(
                         seed_phrase,
-                        AuthKey::Password(password),
+                        AuthKey::Password(password.clone()),
                         AuthMethod::Password,
                         &name,
                         single_sig_convention,
+                        false,
                     )?;
-                }
-                println!("✓ Seed phrase imported successfully");
+                    AuthKey::Password(password)
+                };
+                eprintln!("✓ Seed phrase imported successfully");
+                create_first_account(&vault, auth)?;
             }
 
-            MnemonicCommands::Export { output } => {
-                let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            WalletCommands::Export { name, output } => {
+                let (wallet_id, _) = find_wallet(&name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
 
@@ -1549,23 +2151,124 @@ fn main() -> Result<(), String> {
                 let seed_phrase = vault.export_seed_phrase(auth)?;
 
                 if let Some(output_path) = output {
-                    fs::write(&output_path, &*seed_phrase).map_err(|e| e.to_string())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&output_path, fs::Permissions::from_mode(0o600))
-                            .map_err(|e| e.to_string())?;
-                    }
-                    println!("✓ Seed phrase exported to file");
+                    write_seed_phrase_to_new_file(&output_path, &seed_phrase)?;
+                    eprintln!("✓ Seed phrase exported to file");
                 } else {
-                    println!("Seed phrase:");
+                    // The heading is for a person at a terminal; piped or
+                    // redirected, only the phrase is written.
+                    if io::stdout().is_terminal() {
+                        println!("Seed phrase:");
+                    }
                     println!("{}", &*seed_phrase);
                 }
             }
+
+            WalletCommands::Delete { name } => {
+                let (wallet_id, name) = find_wallet(&Some(name))?;
+                // Two questions, as the GUI's hold and dialog: deleting is
+                // final, and afterwards only the seed phrase can bring the
+                // funds back. The second is asked only after a yes.
+                let confirmed = yes_no(&format!(
+                    "Are you sure you want to remove wallet '{}' and all its data?",
+                    name
+                ))? && {
+                    yes_no(&yellow(
+                        "After the removal, its funds can only be recovered from its seed phrase. Do you have its seed phrase backed up?",
+                        io::stderr().is_terminal(),
+                    ))?
+                };
+
+                if confirmed {
+                    let _ = keychain::delete_key(wallet_id);
+                    KeyVault::remove_wallet(wallet_id)?;
+                    eprintln!("✓ Wallet '{}' removed", name);
+                } else {
+                    // A failure, as for a cancelled transaction: whatever
+                    // runs after this command must not take the wallet for
+                    // removed.
+                    return Err("Cancelled. Nothing was removed.".to_string());
+                }
+            }
+
+            WalletCommands::List => {
+                let wallets = KeyVault::list_wallets()?;
+                if wallets.is_empty() {
+                    eprintln!("No wallets found. Run 'wallet create' to create one.");
+                } else {
+                    println!("Wallets ({}):\n", wallets.len());
+                    for entry in &wallets {
+                        let data_path =
+                            qpv2_core::db::get_wallet_dir(entry.id).map_err(|e| e.to_string())?;
+                        // A wallet whose data can't be read is listed, with
+                        // the reason, so it doesn't look deleted: its seed
+                        // may still be recoverable from its folder.
+                        let details = KeyVault::get_meta(entry.id)
+                            .and_then(|info| Ok((info, KeyVault::get_all_lock_args(entry.id)?)));
+                        let (name, wallet_info, accounts) = match (&entry.name, details) {
+                            (Some(name), Ok((info, accounts))) => (name, info, accounts),
+                            (_, details) => {
+                                let reason = details
+                                    .err()
+                                    .unwrap_or_else(|| "its details can't be read".to_string());
+                                println!(
+                                    "  [{}] {}",
+                                    entry.id,
+                                    yellow(
+                                        &format!("(data cannot be read: {})", reason),
+                                        io::stdout().is_terminal(),
+                                    )
+                                );
+                                println!("      Path                  : {}", data_path.display());
+                                println!();
+                                continue;
+                            }
+                        };
+
+                        let auth_method_display = match wallet_info.auth_method {
+                            AuthMethod::Password => "Password".to_string(),
+                            AuthMethod::Keychain => keychain::display_name().to_string(),
+                            AuthMethod::Fido2 { .. } => "FIDO2".to_string(),
+                            // The model already names the device, e.g.
+                            // "Trezor Safe 7".
+                            AuthMethod::Trezor { ref model } => model.clone(),
+                        };
+
+                        println!("  [{}] {}", entry.id, name);
+                        println!("      Variant               : {}", wallet_info.spx_variant);
+                        println!("      Authentication        : {}", auth_method_display);
+                        println!(
+                            "      Passphrase            : {}",
+                            if wallet_info.is_passphrase {
+                                "yes"
+                            } else {
+                                "no"
+                            }
+                        );
+                        println!(
+                            "      Single-sig convention : {}",
+                            wallet_info.single_sig_convention
+                        );
+                        println!("      Accounts              : {}", accounts.len());
+                        println!("      Path                  : {}", data_path.display());
+                        println!();
+                    }
+                }
+            }
+
+            WalletCommands::Rename { name, new_name } => {
+                let (wallet_id, old_name) = find_wallet(&Some(name))?;
+                // The core accepts a wallet's own name, so the app can save
+                // an unchanged one; here it can only be a mistake.
+                if new_name == old_name {
+                    return Err(format!("Wallet '{}' already has that name.", old_name));
+                }
+                qpv2_core::db::wallets::rename_wallet(wallet_id, &new_name).map_err(name_error)?;
+                eprintln!("✓ Wallet renamed from '{}' to '{}'", old_name, new_name);
+            }
         },
 
-        Commands::Account { command } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+        Commands::Account { wallet, command } => {
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
 
             match command {
                 AccountCommands::New { network } => {
@@ -1578,24 +2281,24 @@ fn main() -> Result<(), String> {
                         let vault = KeyVault::new(variant, wallet_id);
 
                         let auth = resolve_auth_key(wallet_id, "create a new account")?;
-                        vault.gen_singlesig_account(auth)?
+                        vault.gen_singlesig_account(auth, None)?
                     };
-                    println!("✓ New account created");
-                    println!(
-                        "Identifier(CKB quantum lock script args): {}",
-                        account.lock_args
-                    );
+                    eprintln!("✓ New account created");
+                    print_result("Account", account.lock_args());
                 }
 
                 AccountCommands::NewMultisig {
-                    singlesig_lock_args,
                     threshold,
                     required_first_n,
                     signer,
                 } => {
-                    let co_signers: Vec<qpv2_core::types::Signer> = signer
+                    // The flags' order is the signers' order.
+                    let signers: Vec<qpv2_core::types::Signer> = signer
                         .iter()
-                        .map(|s| {
+                        .enumerate()
+                        .map(|(k, s)| {
+                            let index = u8::try_from(k)
+                                .map_err(|_| "A multisig takes at most 255 signers.".to_string())?;
                             let (var_str, hex) = s.split_once(':').ok_or_else(|| {
                                 format!(
                                     "Invalid signer format '{}'. Expected 'Variant:hex_pubkey'.",
@@ -1605,26 +2308,22 @@ fn main() -> Result<(), String> {
                             let v = parse_variant(var_str)?;
                             let pubkey = hex::decode(hex)
                                 .map_err(|e| format!("Invalid pubkey hex '{}': {}", hex, e))?;
-                            Ok(qpv2_core::types::Signer { variant: v, pubkey })
+                            qpv2_core::types::Signer::new(index, v, pubkey)
                         })
                         .collect::<Result<Vec<_>, String>>()?;
 
                     let account = KeyVault::gen_multisig_account(
                         wallet_id,
-                        &singlesig_lock_args,
-                        co_signers,
+                        signers,
                         threshold,
                         required_first_n,
                     )?;
-                    println!(
+                    eprintln!(
                         "✓ Multisig account created ({}-of-{})",
-                        account.config.threshold,
-                        account.config.signers.len()
+                        account.config().threshold(),
+                        account.config().signers().len()
                     );
-                    println!(
-                        "Identifier(CKB quantum lock script args): {}",
-                        account.lock_args
-                    );
+                    print_result("Account", account.lock_args());
                 }
 
                 AccountCommands::List => {
@@ -1632,19 +2331,21 @@ fn main() -> Result<(), String> {
                     let multisig = KeyVault::get_multisig_accounts(wallet_id)?;
 
                     if single.is_empty() && multisig.is_empty() {
-                        println!("No accounts found. Run `qpv2-cli account new` to generate a new SPHINCS+ account");
+                        eprintln!(
+                            "No accounts found. Run `qp account new` to generate a new SPHINCS+ account"
+                        );
                     } else {
                         if !single.is_empty() {
                             println!("Single-sig ({}):", single.len());
-                            println!("  Index  Account Identifier (CKB Quantum Lock Args)");
+                            println!("  Index  Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in single.iter().enumerate() {
-                                let signer = &account.config.signers[0];
-                                println!("  [{}]    {}", idx, account.lock_args);
+                                let signer = &account.config().signers()[0];
+                                println!("  [{}]    {}", idx, account.lock_args());
                                 println!(
                                     "         Pubkey:  {}:{}",
-                                    signer.variant,
-                                    hex::encode(&signer.pubkey)
+                                    signer.variant(),
+                                    hex::encode(signer.pubkey())
                                 );
                             }
                         }
@@ -1652,40 +2353,28 @@ fn main() -> Result<(), String> {
                         if !multisig.is_empty() {
                             println!();
                             println!("Multisig ({}):", multisig.len());
-                            println!(
-                                "  Index  Type       Account Identifier (CKB Quantum Lock Args)"
-                            );
+                            println!("  Index  Type       Account (lock args)");
                             println!("  ─────────────────────────────────────────────────────────────────────");
                             for (idx, account) in multisig.iter().enumerate() {
-                                let n = account.config.signers.len();
+                                let n = account.config().signers().len();
                                 println!(
                                     "  [{}]    {}-of-{:<4}  {}",
-                                    idx, account.config.threshold, n, account.lock_args
+                                    idx,
+                                    account.config().threshold(),
+                                    n,
+                                    account.lock_args()
                                 );
                             }
                         }
                     }
                 }
 
-                AccountCommands::Recover { count } => {
-                    let variant = KeyVault::get_spx_variant(wallet_id)?;
-                    let vault = KeyVault::new(variant, wallet_id);
-
-                    let auth = resolve_auth_key(wallet_id, "recover accounts")?;
-                    let accounts = vault.recover_accounts(auth, count)?;
-
-                    println!("✓ Recovered {} accounts:", accounts.len());
-                    for (idx, lock_args) in accounts.iter().enumerate() {
-                        println!("  [{}] {}", idx, lock_args);
-                    }
-                }
-
-                AccountCommands::TryGenBatch { start, count } => {
+                AccountCommands::Preview { start, count } => {
                     let variant = KeyVault::get_spx_variant(wallet_id)?;
                     let vault = KeyVault::new(variant, wallet_id);
 
                     let auth = resolve_auth_key(wallet_id, "derive an account batch")?;
-                    let accounts = vault.try_gen_account_batch(auth, start, count)?;
+                    let accounts = vault.try_gen_account_batch(auth, None, start, count)?;
 
                     println!("Generated {} accounts:", accounts.len());
                     for (idx, lock_args) in accounts.iter().enumerate() {
@@ -1695,283 +2384,165 @@ fn main() -> Result<(), String> {
             }
         }
 
-        Commands::Sign {
-            identifier,
-            message,
-        } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
-            let variant = KeyVault::get_spx_variant(wallet_id)?;
-            let vault = KeyVault::new(variant, wallet_id);
-
-            let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-            let auth = resolve_auth_key(wallet_id, "sign the message")?;
-
-            let (signature, pub_key) = vault.raw_sign(auth, identifier, message_bytes)?;
-            println!("Signature: {}", hex::encode(signature));
-            println!("Public Key: {}", hex::encode(pub_key));
-        }
-
-        Commands::Verify {
-            variant,
-            public_key,
-            message,
-            signature,
-        } => {
-            let variant = parse_variant(&variant)?;
-            let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-            let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
-            let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
-
-            let is_valid =
-                KeyVault::raw_verify(variant, &public_key_bytes, &message_bytes, &signature_bytes)?;
-            if is_valid {
-                println!("✓ Signature is valid");
-            } else {
-                println!("✗ Signature is invalid");
-            }
-        }
-
-        Commands::Ckb { command } => match command {
-            CkbCommands::Sign { lock_args, message } => {
-                let (wallet_id, _) = find_wallet(&cli.wallet)?;
+        Commands::Util { command } => match command {
+            UtilCommands::Sign {
+                wallet,
+                account: AccountArg { lock_args },
+                message,
+            } => {
+                let (wallet_id, _) = find_wallet(&wallet.name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
                 let vault = KeyVault::new(variant, wallet_id);
 
                 let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
-                let auth = resolve_auth_key(wallet_id, "sign the CKB message")?;
+                let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
-                let signature = vault.ckb_sign(auth, lock_args, message_bytes)?;
-                println!("Signature: {}", hex::encode(signature));
+                let (signature, pub_key) =
+                    vault.sign_message(auth, None, lock_args, message_bytes)?;
+                print_result("Signature", hex::encode(signature));
+                print_result("Public Key", hex::encode(pub_key));
             }
 
-            CkbCommands::GetTxMessage { tx_file } => {
-                let tx_data = fs::read(tx_file).map_err(|e| e.to_string())?;
+            UtilCommands::Verify {
+                variant: VariantArg { variant },
+                public_key,
+                message,
+                signature,
+            } => {
+                let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
+                let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
+                let signature_bytes = hex::decode(&signature).map_err(|e| e.to_string())?;
+
+                let is_valid = KeyVault::verify_message(
+                    variant,
+                    &public_key_bytes,
+                    &message_bytes,
+                    &signature_bytes,
+                )?;
+                // An invalid signature is a failure, not a result: scripts check
+                // the exit code, and a zero would let them carry on.
+                if !is_valid {
+                    return Err("The signature is invalid.".to_string());
+                }
+                eprintln!("✓ Signature is valid");
+            }
+
+            UtilCommands::TxMessage { file } => {
+                let tx_data = fs::read(file).map_err(|e| e.to_string())?;
                 let message = qpv2_core::utilities::get_ckb_tx_message_all(tx_data)?;
-                println!("CKB Tx message hash: {}", hex::encode(message));
+                print_result("CKB Tx message hash", hex::encode(message));
             }
         },
 
         Commands::Transfer {
-            lock_args,
+            wallet,
+            account: AccountArg { lock_args },
             to,
             amount,
             fee_rate,
-            network,
-            rpc_url,
+            network: NetworkArg { network, rpc_url },
+            request_file,
         } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
             handle_transfer(
-                wallet_id, &lock_args, &to, &amount, fee_rate, &network, &rpc_url,
+                &SendCtx {
+                    wallet_id,
+                    lock_args: &lock_args,
+                    fee_rate,
+                    network: &network,
+                    rpc_url: &rpc_url,
+                    request_file: &request_file,
+                },
+                &to,
+                &amount,
             )?;
         }
 
         Commands::Dao {
-            network,
-            rpc_url,
+            wallet,
+            network: NetworkArg { network, rpc_url },
             command,
         } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
+            let (wallet_id, _) = find_wallet(&wallet.name)?;
 
             match command {
                 DaoCommands::List { lock_args } => {
                     handle_dao_list(wallet_id, &lock_args, &network, &rpc_url)?;
                 }
                 DaoCommands::Deposit {
-                    lock_args,
+                    account: AccountArg { lock_args },
                     amount,
                     fee_rate,
+                    request_file,
                 } => {
                     handle_dao_deposit(
-                        wallet_id, &lock_args, &amount, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        &amount,
                     )?;
                 }
                 DaoCommands::Prepare {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
+                    request_file,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_prepare(
-                        wallet_id, &lock_args, &tx_hash, index, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        tx_hash,
+                        index,
                     )?;
                 }
                 DaoCommands::Withdraw {
-                    lock_args,
-                    tx_hash,
-                    index,
+                    account: AccountArg { lock_args },
+                    cell,
                     fee_rate,
+                    request_file,
                 } => {
+                    let (tx_hash, index) = parse_cell(&cell)?;
                     handle_dao_withdraw(
-                        wallet_id, &lock_args, &tx_hash, index, fee_rate, &network, &rpc_url,
+                        &SendCtx {
+                            wallet_id,
+                            lock_args: &lock_args,
+                            fee_rate,
+                            network: &network,
+                            rpc_url: &rpc_url,
+                            request_file: &request_file,
+                        },
+                        tx_hash,
+                        index,
                     )?;
                 }
             }
         }
 
-        Commands::Msig {
-            network,
-            rpc_url,
+        Commands::Multisig {
+            network: NetworkArg { network, rpc_url },
             command,
-        } => {
-            let (wallet_id, _) = find_wallet(&cli.wallet)?;
-
-            match command {
-                MsigCommands::BuildTransfer {
-                    lock_args,
-                    to,
-                    amount,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_transfer(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        &to,
-                        &amount,
-                    )?;
-                }
-                MsigCommands::BuildDeposit {
-                    lock_args,
-                    amount,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "deposit",
-                        &amount,
-                        None,
-                        0,
-                    )?;
-                }
-                MsigCommands::BuildPrepare {
-                    lock_args,
-                    tx_hash,
-                    index,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "prepare",
-                        "0", // Unused: only the deposit op takes an amount.
-                        Some(&tx_hash),
-                        index,
-                    )?;
-                }
-                MsigCommands::BuildWithdraw {
-                    lock_args,
-                    tx_hash,
-                    index,
-                    fee_rate,
-                    output,
-                } => {
-                    handle_msig_build_dao(
-                        &MsigBuildCtx {
-                            wallet_id,
-                            lock_args: &lock_args,
-                            fee_rate,
-                            output: &output,
-                            network: &network,
-                            rpc_url: &rpc_url,
-                        },
-                        "withdraw",
-                        "0", // Unused: only the deposit op takes an amount.
-                        Some(&tx_hash),
-                        index,
-                    )?;
-                }
-                MsigCommands::Sign { request, output } => {
-                    handle_msig_sign(wallet_id, &request, &output)?;
-                }
-                MsigCommands::Submit { request, response } => {
-                    handle_msig_submit(&request, &response, &network, &rpc_url)?;
-                }
+        } => match command {
+            // Showing, merging and submitting use no wallet, so they take
+            // none: anyone holding the file can do them.
+            MsigCommands::Show { file } => handle_msig_show(&file)?,
+            MsigCommands::Sign { wallet, file } => {
+                let (wallet_id, _) = find_wallet(&wallet.name)?;
+                handle_msig_sign(wallet_id, &file, &network)?;
             }
-        }
-
-        Commands::Delete => {
-            let (wallet_id, name) = find_wallet(&cli.wallet)?;
-            print!(
-                "Are you sure you want to remove wallet '{}' and all its data? (yes/no): ",
-                name
-            );
-            io::stdout().flush().map_err(|e| e.to_string())?;
-
-            let mut confirmation = String::new();
-            io::stdin()
-                .read_line(&mut confirmation)
-                .map_err(|e| e.to_string())?;
-
-            if confirmation.trim().to_lowercase() == "yes" {
-                let _ = keychain::delete_key(wallet_id);
-                KeyVault::remove_wallet(wallet_id)?;
-                println!("✓ Wallet '{}' removed", name);
-            } else {
-                println!("Operation cancelled");
-            }
-        }
-
-        Commands::Wallet { command } => match command {
-            WalletCommands::List => {
-                let wallets = KeyVault::list_wallets()?;
-                if wallets.is_empty() {
-                    println!("No wallets found. Run 'init' to create one.");
-                } else {
-                    println!("Wallets ({}):\n", wallets.len());
-                    for entry in &wallets {
-                        let wallet_info = KeyVault::read_wallet_info(entry.id)?;
-                        let accounts = KeyVault::get_all_lock_args(entry.id)?;
-                        let data_path =
-                            qpv2_core::db::get_wallet_dir(entry.id).map_err(|e| e.to_string())?;
-
-                        let auth_method_display = match wallet_info.auth_method {
-                            AuthMethod::Password => "Password".to_string(),
-                            AuthMethod::Keychain => keychain::display_name().to_string(),
-                            AuthMethod::Fido2 { .. } => "FIDO2".to_string(),
-                            // The model already names the device, e.g.
-                            // "Trezor Safe 7".
-                            AuthMethod::Trezor { ref model } => model.clone(),
-                        };
-
-                        println!("  [{}] {}", entry.id, entry.name);
-                        println!("      Variant               : {}", wallet_info.spx_variant);
-                        println!("      Authentication        : {}", auth_method_display);
-                        println!(
-                            "      Single-sig convention : {}",
-                            wallet_info.single_sig_convention
-                        );
-                        println!("      Accounts              : {}", accounts.len());
-                        println!("      Path                  : {}", data_path.display());
-                        println!();
-                    }
-                }
-            }
-            WalletCommands::Rename { to } => {
-                let (wallet_id, old_name) = find_wallet(&cli.wallet)?;
-                qpv2_core::db::wallets::rename_wallet(wallet_id, &to).map_err(|e| e.to_string())?;
-                println!("✓ Wallet renamed from '{}' to '{}'", old_name, to);
-            }
+            MsigCommands::Merge { file, others } => handle_msig_merge(&file, &others)?,
+            MsigCommands::Submit { file } => handle_msig_submit(&file, &network, &rpc_url)?,
         },
     }
 

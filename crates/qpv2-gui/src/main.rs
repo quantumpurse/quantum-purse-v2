@@ -3,8 +3,9 @@
 // Release builds on Windows run without a console; debug builds keep it for `cargo run` output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cosign;
 mod fetcher;
+mod multisig_tx;
+mod palette;
 mod poller;
 mod qr_adoption;
 mod transactor;
@@ -14,10 +15,8 @@ mod ui;
 mod utils;
 mod wallet;
 
-use ckb_node::{LocalNodeProcess, NodeConfig, NodeType, QpClient};
+use ckb_node::{LocalNodeProcess, NodeConfig, QpClient};
 use eframe::egui;
-use qpv2_core::types::SpxVariant;
-use qpv2_core::KeyVault;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,7 +27,7 @@ use wallet::{load_last_wallet_id, save_last_wallet_id};
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a non-None status banner stays visible before auto-clearing.
-const STATUS_DURATION: Duration = Duration::from_secs(15);
+const STATUS_DURATION: Duration = Duration::from_secs(30);
 
 /// Cadence for rebuilding the QR-lock adoption series — it pages every
 /// live QR cell, so refresh sparingly; the data is weekly-grained.
@@ -37,10 +36,15 @@ pub(crate) const QR_ADOPTION_INTERVAL: Duration = Duration::from_secs(1800);
 /// shouldn't strand the UI in "Querying..." for the full interval).
 pub(crate) const QR_ADOPTION_RETRY: Duration = Duration::from_secs(300);
 
+/// Wait between two attempts of the light client's lock-script cell-dep
+/// warmup. The poller runs every frame, so without it a failing attempt
+/// would be repeated at the frame rate.
+pub(crate) const QR_LOCK_DEP_WARMUP_RETRY: Duration = Duration::from_secs(5);
+
 use types::{
     AppColors, BalanceChartCache, BalanceResult, DaoQueryResult, DaoView, Fido2AccountCreate,
-    Fido2SignResult, Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate, Screen,
-    Series, Status, Tab, TransactionKind, TransactionSendResult, TransactionStatus,
+    Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate, QrLockDepWarmup, Screen,
+    Series, SignResult, Status, Tab, TransactionKind, TransactionSendResult, TransactionStatus,
     TrezorAccountCreate, TrezorConnectUpdate, TxBuildResult, TxHistoryEvent, TxRecord,
 };
 
@@ -48,6 +52,11 @@ pub(crate) struct App {
     pub(crate) screen: Screen,
     pub(crate) status: Status,
     pub(crate) colors: AppColors,
+    // The colors follow the system's light or dark mode, live.
+    pub(crate) follow_system: bool,
+    // The colors last saved to `colors.json`, so a change is saved once it
+    // settles rather than on every frame of a drag.
+    pub(crate) saved_colors: AppColors,
 
     // Active wallet identity.
     pub(crate) wallet_id: u32,
@@ -55,22 +64,21 @@ pub(crate) struct App {
 
     // Cached wallet registry — populated on startup, refreshed on
     // create/delete/switch so rendering never hits the filesystem.
-    pub(crate) wallet_cache: Vec<types::CurrentWallet>,
+    pub(crate) openable_wallets: Vec<types::CurrentWallet>,
+    /// Wallets whose data can't be read, refreshed with `openable_wallets`.
+    pub(crate) unopenable_wallets: Vec<types::UnreadableWallet>,
 
     // Wallet selector popup state.
     pub(crate) wallet_selector_open: bool,
     pub(crate) wallet_selector_rect: Option<egui::Rect>,
-    // Temporary values for new wallet creation in popup.
-    pub(crate) new_wallet_name: String,
-    pub(crate) new_wallet_variant: SpxVariant,
-    // Whether the mnemonic being imported comes from the Quantum Purse
-    // v1 web wallet, which used a different single-sig address convention.
-    pub(crate) import_from_v1: bool,
+    // The create / import form's inputs, shared by the Welcome screen and
+    // the New Wallet dialog.
+    pub(crate) new_wallet: types::NewWalletForm,
 
     // Wallet create/import modal state.
     pub(crate) wallet_modal: types::WalletModal,
 
-    // Setup screen state: whether its wallet form is in import mode.
+    // Welcome screen state: whether its wallet form is in import mode.
     pub(crate) is_import_mode: bool,
 
     // Unlocked screen state.
@@ -78,6 +86,9 @@ pub(crate) struct App {
     pub(crate) accounts: Vec<qpv2_core::types::SphincsPlusAccount>,
     pub(crate) rename_wallet_id: Option<u32>,
     pub(crate) rename_wallet_buf: String,
+    // The wallet whose DELETE hold completed. It is deleted only once the
+    // user confirms, in the dialog this keeps open, that they have its backup.
+    pub(crate) pending_wallet_delete: Option<u32>,
 
     // Balance cache: lock_args -> balance in shannons (None = not yet fetched).
     pub(crate) balances: HashMap<String, Option<u64>>,
@@ -95,20 +106,8 @@ pub(crate) struct App {
     /// and a fistful of config scalars separately.
     pub(crate) qp_client: QpClient,
 
-    // Editable settings fields (buffered until saved).
-    pub(crate) settings_rpc_url: String,
-    pub(crate) settings_binary_path: String,
-    pub(crate) settings_data_dir: String,
-
     // Receives balance results from background thread.
     pub(crate) balance_receiver: Option<mpsc::Receiver<BalanceResult>>,
-
-    // Node selector popup state.
-    pub(crate) node_selector_open: bool,
-    pub(crate) node_selector_rect: Option<egui::Rect>,
-    // Temporary values for node manager page (buffered until applied).
-    pub(crate) network: ckb_node::NetworkType,
-    pub(crate) node_type: NodeType,
 
     // Transaction state shared by both transfer and DAO flows.
     pub(crate) tx_status: TransactionStatus,
@@ -117,7 +116,7 @@ pub(crate) struct App {
     /// the other flow's transaction as their own. Only meaningful while
     /// `tx_status` is non-Idle.
     pub(crate) active_tx_kind: Option<TransactionKind>,
-    pub(crate) transaction_send_rx: Option<mpsc::Receiver<TransactionSendResult>>,
+    pub(crate) transaction_submission_rx: Option<mpsc::Receiver<TransactionSendResult>>,
     pub(crate) transaction_build_rx: Option<mpsc::Receiver<TxBuildResult>>,
 
     // Transfer form state.
@@ -130,11 +129,11 @@ pub(crate) struct App {
     // DAO state.
     // Each cell is stored with the lock_args of the account that owns it.
     pub(crate) dao_view: DaoView,
-    pub(crate) dao_deposited_cells: Vec<(String, ckb_node::DepositedCell)>,
-    pub(crate) dao_prepared_cells: Vec<(String, ckb_node::PreparedCell)>,
+    pub(crate) dao_deposited_cells: Vec<(String, ckb_node::queries::DepositedCell)>,
+    pub(crate) dao_prepared_cells: Vec<(String, ckb_node::queries::PreparedCell)>,
     // Staging vectors: accumulated during polling, swapped into display on Done.
-    pub(crate) dao_deposited_staging: Vec<(String, ckb_node::DepositedCell)>,
-    pub(crate) dao_prepared_staging: Vec<(String, ckb_node::PreparedCell)>,
+    pub(crate) dao_deposited_staging: Vec<(String, ckb_node::queries::DepositedCell)>,
+    pub(crate) dao_prepared_staging: Vec<(String, ckb_node::queries::PreparedCell)>,
     pub(crate) dao_cells_query_rx: Option<mpsc::Receiver<DaoQueryResult>>,
     // Immutable deposit block headers for DAO interest estimation.
     // Keyed by block number; fetched once per deposit, never expires.
@@ -187,12 +186,13 @@ pub(crate) struct App {
     // running; the poller swaps the result into `set_block_input`.
     pub(crate) earliest_funding_block_rx: Option<mpsc::Receiver<Result<Option<u64>, String>>>,
 
-    // Latched: `true` once `fetch_qr_lock_dep` has confirmed the
-    // QR-lock-script cell dep is in the LC's local store. The poller
-    // retries the warmup on every status tick where this is still
-    // false and the LC is reachable, so the post-spawn race against
-    // RPC readiness is invisible to the user. Reset on backend switch.
-    pub(crate) lc_qr_dep_warmup_done: bool,
+    // `Done` once `fetch_qr_lock_dep` has confirmed the QR-lock-script
+    // cell dep is in the LC's local store. The poller retries the warmup
+    // every `QR_LOCK_DEP_WARMUP_RETRY` until then while the LC is
+    // reachable, so the post-spawn race against RPC readiness is
+    // invisible to the user.
+    // Reset to `Idle` on backend switch.
+    pub(crate) lc_qr_dep_warmup: QrLockDepWarmup,
 
     // `true` while LC script registration needs re-evaluation — set at
     // startup, on wallet switch, and on node config apply; cleared by
@@ -207,7 +207,7 @@ pub(crate) struct App {
     // (Touch ID button vs none) and per-op routing (Touch ID async
     // flow vs synchronous pinentry prompt).
     pub(crate) auth_method: Option<qpv2_core::types::AuthMethod>,
-    // In-flight Trezor connect + account import kicked off from the setup
+    // In-flight Trezor connect + account import kicked off from the Welcome
     // screen. Some(_) means the device is being talked to — the connect
     // button waits and tells the user to look at the device, since a locked
     // Trezor holds the handshake open until its PIN is entered.
@@ -220,14 +220,18 @@ pub(crate) struct App {
     // ACCOUNT. Some(_) while the device is being talked to; the button waits
     // and the accounts panel tells the user to look at the device.
     pub(crate) trezor_new_account_rx: Option<mpsc::Receiver<TrezorAccountCreate>>,
+    // In-flight Trezor signing of a transaction. Some(_) while the previous
+    // transactions stream to the device and it waits for the user's confirm.
+    pub(crate) trezor_sign_rx: Option<mpsc::Receiver<SignResult>>,
     // The security-key counterpart of `trezor_new_account_rx`: Some(_) while the
     // PIN dialog is open or the key waits for a touch or an on-device confirm.
     pub(crate) fido2_new_account_rx: Option<mpsc::Receiver<Fido2AccountCreate>>,
     // In-flight security-key jobs: each asks the key in the background, then
     // signs, co-signs or decrypts the seed phrase. Some(_) while the PIN dialog
     // is open or the key waits for a touch or an on-device confirm.
-    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<Fido2SignResult>>,
-    pub(crate) fido2_cosign_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<SignResult>>,
+    pub(crate) fido2_sign_open_multisig_rx:
+        Option<mpsc::Receiver<Result<qpv2_core::types::PartiallySignedTx, String>>>,
     pub(crate) fido2_export_rx: Option<mpsc::Receiver<Result<qpv2_core::SecureString, String>>>,
     // How the seed-export thread tells the main UI thread it is done. Some while
     // that thread owns the pinentry dialog; the overlay locks the wallet meanwhile.
@@ -257,15 +261,13 @@ pub(crate) struct App {
     pub(crate) needs_initial_fetch: bool,
 
     // ── Multisig account creation modal ──
-    pub(crate) multisig_modal_open: bool,
-    pub(crate) multisig_local_signer_idx: usize,
+    pub(crate) new_multisig_modal_open: bool,
     pub(crate) multisig_threshold: u8,
     pub(crate) multisig_required_first_n: u8,
-    pub(crate) multisig_co_signers: Vec<(String, qpv2_core::types::SpxVariant)>,
+    pub(crate) multisig_signers: Vec<(String, qpv2_core::types::SpxVariant)>,
 
-    // ── Co-signer signing flow (receiving side) ──
-    pub(crate) cosign_request_json: String,
-    pub(crate) cosign_response_json: Option<String>,
+    // ── The multisig transaction open on the Multisig tab ──
+    pub(crate) open_multisig_tx: Option<types::OpenMultisigTx>,
 
     // Periodic polling timer for balances, tx history, and DAO cells.
     pub(crate) last_poll_time: std::time::Instant,
@@ -276,48 +278,79 @@ pub(crate) struct App {
     pub(crate) status_set_at: Option<std::time::Instant>,
 }
 
+/// Flight Deck visuals from `colors`: dark instrument panel, sharp corners,
+/// the accent as the signal color. Run at startup, and again whenever the
+/// colors change, since egui's own widgets read these.
+pub(crate) fn apply_visuals(ctx: &egui::Context, colors: &AppColors) {
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.override_text_color = Some(colors.text);
+    visuals.panel_fill = colors.bg;
+    visuals.window_fill = colors.surface;
+    visuals.window_stroke = egui::Stroke::new(1.0, colors.border2);
+    visuals.faint_bg_color = colors.surface;
+    visuals.extreme_bg_color = colors.bg;
+    visuals.selection.bg_fill = colors.accent_tint;
+    visuals.selection.stroke = egui::Stroke::new(1.0, colors.accent);
+    visuals.hyperlink_color = colors.accent;
+
+    // Sharp corners everywhere — an instrument has no soft edges.
+    visuals.window_corner_radius = egui::CornerRadius::ZERO;
+    visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::ZERO;
+        w.bg_fill = colors.surface2;
+    }
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, colors.border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, colors.border);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, colors.border2);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, colors.accent);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, colors.border2);
+
+    // The rest of egui's colors that reach the screen. Its stock ones are
+    // grays tuned for its own theme, and the dropdowns showed them.
+    // A dropdown at rest is filled like a text field, lighter when
+    // hovered or open.
+    visuals.widgets.inactive.weak_bg_fill = colors.bg;
+    visuals.widgets.hovered.weak_bg_fill = colors.surface2;
+    visuals.widgets.active.weak_bg_fill = colors.surface2;
+    visuals.widgets.open.weak_bg_fill = colors.surface2;
+    // Disabled widgets and hint text fade toward this.
+    visuals.widgets.noninteractive.weak_bg_fill = colors.surface;
+    // Dropdown arrows, checkmarks and the collapsing triangle: muted at
+    // rest, full text color under the pointer.
+    visuals.widgets.noninteractive.fg_stroke.color = colors.text;
+    visuals.widgets.inactive.fg_stroke.color = colors.text_muted;
+    visuals.widgets.hovered.fg_stroke.color = colors.text;
+    visuals.widgets.active.fg_stroke.color = colors.text;
+    visuals.widgets.open.fg_stroke.color = colors.text;
+    visuals.text_cursor.stroke.color = colors.accent;
+    // Anything clickable shows the pointing hand. This covers every egui
+    // Button, the hold buttons and dropdown items included; a disabled one
+    // keeps the arrow. Dropdowns, collapsing headers, checkboxes and the
+    // painted widgets don't read it, so each sets the hand where it's drawn.
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+
+    ctx.set_visuals(visuals);
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Flight Deck visuals: dark instrument panel, sharp corners,
-        // cryo-cyan signal color.
-        let mut visuals = egui::Visuals::dark();
-        let colors = AppColors::default();
+        let (colors, follow_system) = palette::load_colors();
 
-        visuals.override_text_color = Some(colors.text);
-        visuals.panel_fill = colors.bg;
-        visuals.window_fill = colors.surface;
-        visuals.window_stroke = egui::Stroke::new(1.0, colors.border2);
-        visuals.faint_bg_color = colors.surface;
-        visuals.extreme_bg_color = colors.bg;
-        visuals.selection.bg_fill = colors.accent_tint;
-        visuals.selection.stroke = egui::Stroke::new(1.0, colors.accent);
-        visuals.hyperlink_color = colors.accent;
-
-        // Sharp corners everywhere — an instrument has no soft edges.
-        visuals.window_corner_radius = egui::CornerRadius::ZERO;
-        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-        for w in [
-            &mut visuals.widgets.noninteractive,
-            &mut visuals.widgets.inactive,
-            &mut visuals.widgets.hovered,
-            &mut visuals.widgets.active,
-            &mut visuals.widgets.open,
-        ] {
-            w.corner_radius = egui::CornerRadius::ZERO;
-            w.bg_fill = colors.surface2;
-        }
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, colors.border);
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, colors.border);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, colors.border2);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, colors.accent);
-        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, colors.border2);
-
-        // The Flight Deck theme is the app's only theme: never follow
-        // the OS light/dark preference. Without this pin, egui swaps in
-        // its stock white widget visuals (combo boxes, text fields,
-        // dropdown popups) whenever the system is in light mode.
+        // egui's own theme stays dark: the wallet lays its own colors, light
+        // ones included, over egui's dark visuals, and follows the system's
+        // mode itself. Without this pin, egui swaps in its stock white
+        // widget visuals (combo boxes, text fields, dropdown popups)
+        // whenever the system is in light mode.
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
-        cc.egui_ctx.set_visuals(visuals);
+        apply_visuals(&cc.egui_ctx, &colors);
 
         // Register custom fonts. All text is monospace: IBM Plex Mono
         // carries body and data, Martian Mono Condensed carries display
@@ -391,26 +424,43 @@ impl App {
 
         // Discover existing wallets and pick the active one.
         // Last-used wallet is remembered; falls back to the first in the
-        // list. If no wallets exist at all, go straight to Setup.
-        let wallets = KeyVault::list_wallets().unwrap_or_default();
+        // list. If no wallet can be opened, go straight to Welcome.
+        // Wallets that can't be listed at all must say so rather than look
+        // absent: the reason becomes the first status message, below.
+        let (openable_wallets, unopenable_wallets, wallet_list_error) =
+            match Self::current_wallet_cache() {
+                Ok((readable, unreadable)) => (readable, unreadable, None),
+                Err(msg) => {
+                    tracing::error!("{}", msg);
+                    (Vec::new(), Vec::new(), Some(msg))
+                }
+            };
+        // A wallet whose files can't be read must say so rather than open
+        // looking empty: the error becomes the first status message.
+        let mut load_wallet_error = None;
         let (screen, wallet_id, wallet_name, auth_method, accounts, needs_initial_fetch) =
-            if wallets.is_empty() {
-                (Screen::Setup, 0, String::new(), None, Vec::new(), false)
+            if openable_wallets.is_empty() {
+                (Screen::Welcome, 0, String::new(), None, Vec::new(), false)
             } else {
                 let last_id = load_last_wallet_id();
-                let entry = wallets
+                let entry = openable_wallets
                     .iter()
                     .find(|w| Some(w.id) == last_id)
-                    .unwrap_or(&wallets[0]);
+                    .unwrap_or(&openable_wallets[0]);
                 let wid = entry.id;
                 let wname = entry.name.clone();
                 save_last_wallet_id(wid);
 
-                let am = KeyVault::read_wallet_info(wid).ok().map(|w| w.auth_method);
                 // Every wallet type starts behind the cover (see
                 // `show_locked`), with its accounts loaded and the first
                 // fetch running behind it, so showing it is instant.
-                let accs = KeyVault::get_all_accounts(wid).unwrap_or_default();
+                let (am, accs) = match Self::load_wallet(wid) {
+                    Ok((auth_method, accounts)) => (Some(auth_method), accounts),
+                    Err(e) => {
+                        load_wallet_error = Some(e);
+                        (None, Vec::new())
+                    }
+                };
                 (Screen::Locked, wid, wname, am, accs, true)
             };
 
@@ -423,7 +473,7 @@ impl App {
         let mut local_node = LocalNodeProcess::new(node_config.clone());
         let qp_client = QpClient::new(node_config.clone());
 
-        let startup_status = match local_node.spawn() {
+        let mut startup_status = match local_node.spawn() {
             // The cover's NODING boot line says it; errors still show here.
             Ok(()) if screen == Screen::Locked => Status::None,
             Ok(()) => {
@@ -442,51 +492,42 @@ impl App {
                 Status::Error(msg)
             }
         };
-
-        let settings_rpc_url = node_config.rpc_url.clone();
-        let settings_binary_path = node_config
-            .binary_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let settings_data_dir = node_config.data_dir.display().to_string();
-
-        // Store temp values before moving node_config
-        let network = node_config.network;
-        let node_type = node_config.node_type;
-
-        let wallet_cache = Self::current_wallet_cache();
+        // A wallet that can't be read matters more than the node's status.
+        if let Some(e) = load_wallet_error {
+            let msg = format!("Can't open wallet '{}': {}", wallet_name, e);
+            tracing::error!("{}", msg);
+            startup_status = Status::Error(msg);
+        }
+        // So do wallets that can't be listed at all.
+        if let Some(msg) = wallet_list_error {
+            startup_status = Status::Error(msg);
+        }
 
         Self {
             screen,
             status: startup_status,
             colors,
+            follow_system,
+            saved_colors: colors,
             wallet_id,
             wallet_name,
-            wallet_cache,
+            openable_wallets,
+            unopenable_wallets,
             wallet_selector_open: false,
             wallet_selector_rect: None,
-            new_wallet_name: String::new(),
-            new_wallet_variant: types::DEFAULT_SPX_VARIANT,
-            import_from_v1: false,
+            new_wallet: types::NewWalletForm::default(),
             wallet_modal: types::WalletModal::None,
             is_import_mode: false,
             active_tab: Tab::Dashboard,
             accounts,
             rename_wallet_id: None,
             rename_wallet_buf: String::new(),
+            pending_wallet_delete: None,
             balances: HashMap::new(),
             spendable_balances: HashMap::new(),
             local_node,
             qp_client,
-            settings_rpc_url,
-            settings_binary_path,
-            settings_data_dir,
             balance_receiver: None,
-            node_selector_open: false,
-            node_selector_rect: None,
-            network,
-            node_type,
             transfer_recipient: String::new(),
             transfer_amount: String::new(),
             transfer_fee_rate: "1000".to_string(),
@@ -495,7 +536,7 @@ impl App {
             tx_status: TransactionStatus::Idle,
             active_tx_kind: None,
             transaction_build_rx: None,
-            transaction_send_rx: None,
+            transaction_submission_rx: None,
             dao_view: DaoView::Overview,
             dao_deposited_cells: Vec::new(),
             dao_prepared_cells: Vec::new(),
@@ -525,18 +566,19 @@ impl App {
             set_block_input: String::new(),
             set_block_editing: false,
             earliest_funding_block_rx: None,
-            lc_qr_dep_warmup_done: false,
+            lc_qr_dep_warmup: QrLockDepWarmup::Idle,
             lc_script_registration_reeval: false,
             // Auth method is read from meta.json on demand by
-            // each flow that needs it; cached `None` here. Setup screen
+            // each flow that needs it; cached `None` here. Welcome screen
             // doesn't need it; Locked screen reads it before rendering.
             auth_method,
             trezor_connect_rx: None,
             fido2_connect_rx: None,
             trezor_new_account_rx: None,
+            trezor_sign_rx: None,
             fido2_new_account_rx: None,
             fido2_sign_rx: None,
-            fido2_cosign_rx: None,
+            fido2_sign_open_multisig_rx: None,
             fido2_export_rx: None,
             seed_export_dialog_done_rx: None,
             device_status: trezor_connect::DeviceStatus::Working,
@@ -548,13 +590,11 @@ impl App {
             device_popup_open: false,
             device_popup_rect: None,
             needs_initial_fetch,
-            multisig_modal_open: false,
-            multisig_local_signer_idx: 0,
-            multisig_threshold: 2,
+            new_multisig_modal_open: false,
+            multisig_threshold: 1,
             multisig_required_first_n: 0,
-            multisig_co_signers: vec![],
-            cosign_request_json: String::new(),
-            cosign_response_json: None,
+            multisig_signers: vec![],
+            open_multisig_tx: None,
             last_poll_time: std::time::Instant::now(),
             status_seen: Status::None,
             status_set_at: None,
@@ -583,11 +623,41 @@ impl App {
             }
         }
     }
+
+    /// Moves a finished transaction's result to the status bar and clears it
+    /// from the flow, so the form or dialog it came from shows no result. The
+    /// DAO deposit dialog closes on success, since its result now shows
+    /// outside it. On any failure, such as a cancelled unlock, a wrong
+    /// password or a bad amount, it stays open, so the deposit can be tried
+    /// again without typing it in again. Called at the end of each frame,
+    /// after whatever finished it: a poll or a click that failed validation.
+    fn report_finished_tx_status(&mut self, ctx: &egui::Context) {
+        let succeeded = matches!(self.tx_status, TransactionStatus::Success(_));
+        self.status = match &self.tx_status {
+            TransactionStatus::Success(hash) => Status::Sent(hash.clone()),
+            TransactionStatus::Error(e) => Status::Error(e.clone()),
+            _ => return,
+        };
+        self.tx_status = TransactionStatus::Idle;
+        if succeeded && self.dao_view == DaoView::Deposit {
+            self.dao_view = DaoView::Overview;
+        }
+        // The bar was already drawn this frame.
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // egui repaints when the system's mode changes, so the swap is live.
+        if self.follow_system {
+            let colors = palette::system_colors(&ctx);
+            if colors != self.colors {
+                self.colors = colors;
+                apply_visuals(&ctx, &colors);
+            }
+        }
         // First fetch for a wallet just opened: the one App::new starts on,
         // behind the cover, or one switched to. Runs on any screen, so the
         // data is ready by the time the cover is lifted.
@@ -603,7 +673,7 @@ impl eframe::App for App {
 
         self.tick_status(&ctx);
 
-        // Not gated on the screen: these can start on Setup and are what
+        // Not gated on the screen: these can start on Welcome and are what
         // move us off it (they can also start from the New Wallet dialog).
         self.poll_trezor_wallet_setup();
         self.poll_fido2_wallet_setup();
@@ -612,8 +682,9 @@ impl eframe::App for App {
         // answer is a secret, which must not wait in the channel.
         self.poll_trezor_new_account();
         self.poll_fido2_new_account();
+        self.poll_trezor_sign();
         self.poll_fido2_sign();
-        self.poll_fido2_cosign();
+        self.poll_fido2_sign_open_multisig();
         self.poll_fido2_export();
 
         // Device link: probed on its own cadence, polled everywhere. Both are
@@ -629,7 +700,7 @@ impl eframe::App for App {
         if self.screen == Screen::Unlocked {
             self.poll_all_balances();
             self.poll_transaction_build();
-            self.poll_transaction_send();
+            self.poll_transaction_submission();
             self.poll_dao_cells();
             self.poll_deposit_headers();
             self.poll_tx_history();
@@ -647,6 +718,7 @@ impl eframe::App for App {
             self.fetch_tx_history(true);
             self.fetch_dao_cells();
             self.fetch_node_status();
+            self.submit_uncertain();
 
             // Adoption series rebuild, on its own schedule. Every RPC
             // call is bounded by ckb-node's `RPC_TIMEOUT`, so an
@@ -662,12 +734,12 @@ impl eframe::App for App {
         }
 
         // Show popups / modals if open.
-        self.show_node_selector_popup(&ctx);
         self.show_device_popup(&ctx);
         self.show_wallet_selector_popup(&ctx);
         self.show_wallet_modal(&ctx);
-        self.show_multisig_modal(&ctx);
+        self.show_new_multisig_modal(&ctx);
         self.show_dao_deposit_modal(&ctx);
+        self.show_tx_review(&ctx);
         self.show_seed_export_blocking_overlay(&ctx);
 
         // The seed phrase pinentry dialog is a separate process with its own copy of
@@ -681,7 +753,7 @@ impl eframe::App for App {
 
         // Polling main stages of the wallet.
         match self.screen.clone() {
-            Screen::Setup => {
+            Screen::Welcome => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(self.colors.bg))
                     .show(ui, |ui| {
@@ -703,10 +775,18 @@ impl eframe::App for App {
             }
         }
 
+        // After drawing, so it also catches a transaction that a click just
+        // failed (e.g. an empty recipient), not only one a poll finished. Only
+        // while unlocked: the cover keeps the status line empty (`hide_wallet`),
+        // so a result that arrives behind it waits until the wallet shows.
+        if self.screen == Screen::Unlocked {
+            self.report_finished_tx_status(&ctx);
+        }
+
         // Request repaint while an async operation is pending so we poll promptly.
         let async_pending = self.balance_receiver.is_some()
             || self.transaction_build_rx.is_some()
-            || self.transaction_send_rx.is_some()
+            || self.transaction_submission_rx.is_some()
             || self.dao_cells_query_rx.is_some()
             || self.deposit_headers_rx.is_some()
             || self.tx_history_rx.is_some();
@@ -716,9 +796,10 @@ impl eframe::App for App {
         } else if self.trezor_connect_rx.is_some()
             || self.fido2_connect_rx.is_some()
             || self.trezor_new_account_rx.is_some()
+            || self.trezor_sign_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_cosign_rx.is_some()
+            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
             || self.seed_export_dialog_done_rx.is_some()
         {

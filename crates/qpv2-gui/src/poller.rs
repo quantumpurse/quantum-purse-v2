@@ -1,8 +1,8 @@
 //! Async polling for background operations (balances, transactions).
 
 use crate::types::{
-    BalanceResult, DaoQueryEvent, Fido2WalletFlow, Status, TransactionKind, TransactionStatus,
-    TxHistoryEvent, TxKind,
+    BalanceResult, DaoQueryEvent, Fido2WalletFlow, QrLockDepWarmup, Status, SubmissionResult,
+    TransactionStatus, TxHistoryEvent, TxKind,
 };
 use crate::App;
 use qpv2_core::types::AuthMethod;
@@ -23,29 +23,62 @@ impl App {
         };
 
         match rx.try_recv() {
-            Ok(Ok((kind, unsigned_tx, input_cells, lock_args))) => {
+            Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args, fee_rate))) => {
                 self.transaction_build_rx = None;
+                // Before any way of signing runs: a node that lied about the
+                // coins while it was built can make it pay a huge fee or
+                // spend a token as plain CKB (see `pre_sign_check`).
+                let checked = (|| -> Result<(), String> {
+                    let account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.lock_args() == lock_args)
+                        .ok_or_else(|| "Account not found.".to_string())?;
+                    let is_mainnet = self.qp_client.is_mainnet();
+                    let sender_lock = account.config().lock_script(is_mainnet);
+                    let summary = qpv2_core::types::summarize_transaction(
+                        &unsigned_tx,
+                        &input_cells,
+                        &headers,
+                        &sender_lock,
+                        is_mainnet,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "What the transaction does can't be shown, so it was not signed: {}",
+                            e
+                        )
+                    })?;
+                    qpv2_core::types::pre_sign_check(
+                        &unsigned_tx,
+                        &input_cells,
+                        &sender_lock,
+                        &summary,
+                        fee_rate,
+                    )
+                })();
+                if let Err(e) = checked {
+                    tracing::error!("{}", e);
+                    self.tx_status = TransactionStatus::Error(e);
+                    return;
+                }
                 self.tx_status = TransactionStatus::AwaitingSignature;
 
                 match &self.auth_method {
                     Some(AuthMethod::Password) | Some(AuthMethod::Keychain) => {
-                        self.sign_and_broadcast(kind, unsigned_tx, input_cells, lock_args);
+                        self.sign_with_password_or_keychain(
+                            kind,
+                            unsigned_tx,
+                            input_cells,
+                            headers,
+                            lock_args,
+                        );
                     }
                     Some(AuthMethod::Fido2 { .. }) => {
-                        self.sign_and_broadcast_with_fido2(
-                            kind,
-                            unsigned_tx,
-                            input_cells,
-                            lock_args,
-                        );
+                        self.sign_with_fido2(kind, unsigned_tx, input_cells, headers, lock_args);
                     }
                     Some(AuthMethod::Trezor { .. }) => {
-                        self.delegate_trezor_sign_and_send(
-                            kind,
-                            unsigned_tx,
-                            input_cells,
-                            lock_args,
-                        );
+                        self.sign_with_trezor(kind, unsigned_tx, input_cells, headers, lock_args);
                     }
                     None => {
                         tracing::error!("No authentication method set.");
@@ -73,46 +106,50 @@ impl App {
     }
 
     /// Poll the shared transaction send channel and dispatch follow-up work by kind.
-    pub(crate) fn poll_transaction_send(&mut self) {
-        let rx = match &self.transaction_send_rx {
+    pub(crate) fn poll_transaction_submission(&mut self) {
+        let rx = match &self.transaction_submission_rx {
             Some(rx) => rx,
             None => return,
         };
 
         match rx.try_recv() {
-            Ok((kind, Ok(tx_hash))) => {
-                self.transaction_send_rx = None;
-                let hash = tx_hash.trim_start_matches("0x").to_string();
+            Ok((kind, SubmissionResult::Sent(hash))) => {
+                self.transaction_submission_rx = None;
                 self.tx_status = TransactionStatus::Success(hash);
-
-                match kind {
-                    TransactionKind::Transfer => {
-                        self.transfer_recipient.clear();
-                        self.transfer_amount.clear();
-                        self.transfer_all = false;
-                    }
-                    TransactionKind::DaoDeposit
-                    | TransactionKind::DaoPrepare
-                    | TransactionKind::DaoWithdraw => {
-                        self.dao_deposit_amount.clear();
-                        self.dao_deposit_all = false;
-                    }
-                }
+                self.clear_form(kind);
             }
-            Ok((_, Err(e))) => {
-                self.transaction_send_rx = None;
+            Ok((_, SubmissionResult::Failed(e))) => {
+                self.transaction_submission_rx = None;
                 tracing::error!("Transaction send failed: {}", e);
                 self.tx_status = TransactionStatus::Error(e);
             }
+            // Not a failure: the node may have the transaction. It stays
+            // held, and is looked up again after a wait.
+            Ok((kind, SubmissionResult::Uncertain { tx, hash, reason })) => {
+                self.transaction_submission_rx = None;
+                tracing::warn!(
+                    "Send result uncertain for transaction 0x{}: {}",
+                    hash,
+                    reason
+                );
+                self.tx_status = TransactionStatus::Uncertain {
+                    kind,
+                    tx,
+                    hash,
+                    retry_at: std::time::Instant::now() + ckb_node::tx_builder::SUBMIT_WAIT,
+                };
+            }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.transaction_send_rx = None;
+                self.transaction_submission_rx = None;
                 if matches!(self.tx_status, TransactionStatus::Sending) {
                     tracing::error!("Send thread terminated unexpectedly.");
                     self.tx_status = TransactionStatus::Error(
                         "Send thread terminated unexpectedly.".to_string(),
                     );
                 }
+                // A lookup that died leaves `Uncertain` as it was. Its wait
+                // is already over, so the next one starts within a second.
             }
         }
     }
@@ -424,10 +461,11 @@ impl App {
         })
         .map(|store| store.records)
         .unwrap_or_default();
+        // The file holds only confirmed records, so its highest block is
+        // the sync floor.
         self.confirmed_watermark = self
             .tx_history
             .iter()
-            .filter(|r| !r.is_pending)
             .map(|r| r.block_number)
             .max()
             .unwrap_or(0);
@@ -445,6 +483,30 @@ impl App {
             self.status = Status::Error("Local node failed to start.".to_string());
             self.local_node.stop();
         }
+    }
+
+    /// Collect a finished lock-script cell-dep warmup attempt: `Done` on
+    /// success, otherwise wait `QR_LOCK_DEP_WARMUP_RETRY` before the next.
+    fn poll_qr_lock_dep(&mut self) {
+        let QrLockDepWarmup::Running(rx) = &self.lc_qr_dep_warmup else {
+            return;
+        };
+
+        let succeeded = match rx.try_recv() {
+            // `false`: the light client is still fetching the cell.
+            Ok(Ok(fetched)) => fetched,
+            Ok(Err(e)) => {
+                tracing::error!("lc warmup: fetch_qr_lock_dep: {}", e);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        };
+        self.lc_qr_dep_warmup = if succeeded {
+            QrLockDepWarmup::Done
+        } else {
+            QrLockDepWarmup::RetryAt(std::time::Instant::now() + crate::QR_LOCK_DEP_WARMUP_RETRY)
+        };
     }
 
     /// Drain the node-status channel into `self.node_status`. A status
@@ -472,6 +534,7 @@ impl App {
                 }
                 self.node_status = status;
                 self.node_status_rx = None;
+                self.follow_foreign_node_network();
             }
             Ok(Err(e)) => {
                 self.node_status_rx = None;
@@ -491,21 +554,17 @@ impl App {
         // screen. Doing it here gates the call on `online == true`,
         // which is exactly the signal we needed.
         //
-        // Idempotent locally (`fetch_transaction` is a memoized
-        // localhost roundtrip after the first hit), so the worst case
-        // is one cheap RPC per ~10 s tick until `Ok(true)` latches the
-        // flag. Errors are logged, not banner'd — by definition we'll
-        // try again next tick.
+        // Runs on a worker: on mainnet the warmup first asks the public
+        // RPC where the lock's code cell sits now, which can take up to
+        // the RPC timeout, and the window must keep painting meanwhile.
+        // One attempt at a time, retried after `QR_LOCK_DEP_WARMUP_RETRY`
+        // until `Ok(true)` moves the warmup to `Done`. Errors are logged,
+        // not banner'd — by definition we'll try again.
         if self.node_status.online
             && self.qp_client.config().node_type == ckb_node::NodeType::LightClient
         {
-            if !self.lc_qr_dep_warmup_done {
-                match ckb_node::wallet_helpers::lc::fetch_qr_lock_dep(&self.qp_client) {
-                    Ok(true) => self.lc_qr_dep_warmup_done = true,
-                    Ok(false) => {} // pending — retry next tick
-                    Err(e) => tracing::error!("lc warmup: fetch_qr_lock_dep: {}", e),
-                }
-            }
+            self.poll_qr_lock_dep();
+            self.fetch_qr_lock_dep();
 
             // This code is here because half the triggers involve node
             // shutdown and restarts, and light node takes time to start up.
@@ -516,14 +575,14 @@ impl App {
             // new accounts don't skip history; falls back to 0 when no
             // scripts are tracked yet (fresh LC after remove+recreate).
             if !self.lc_script_registration_reeval && !self.accounts.is_empty() {
-                let lock_args: Vec<String> =
-                    self.accounts.iter().map(|a| a.lock_args.clone()).collect();
+                let lock_args: Vec<String> = self
+                    .accounts
+                    .iter()
+                    .map(|a| a.lock_args().to_string())
+                    .collect();
                 let start_block = self.qp_client.synced_block().ok().flatten().unwrap_or(0);
-                match ckb_node::wallet_helpers::lc::register_lock_scripts(
-                    &self.qp_client,
-                    &lock_args,
-                    start_block,
-                ) {
+                match ckb_node::lc::register_lock_scripts(&self.qp_client, &lock_args, start_block)
+                {
                     Ok(()) => self.lc_script_registration_reeval = true,
                     Err(e) => tracing::error!("lc warmup: register_lock_scripts: {}", e),
                 }
@@ -595,7 +654,7 @@ impl App {
 
     /// Pick up the accounts read from a Trezor by `start_create_trezor_watch_only_wallet`
     /// and turn them into a wallet. Runs on every screen, unlike the balance
-    /// pollers: the import can start on the setup screen, where they don't
+    /// pollers: the import can start on the Welcome screen, where they don't
     /// run, and is what moves us off it. It can also start from the New Wallet
     /// dialog once a wallet is open.
     pub(crate) fn poll_trezor_wallet_setup(&mut self) {
@@ -717,8 +776,34 @@ impl App {
         }
     }
 
-    /// Pick up the transaction signed by `sign_and_broadcast_with_fido2` and act
-    /// on it.
+    /// Pick up the transaction signed by `sign_with_trezor` and act on it.
+    pub(crate) fn poll_trezor_sign(&mut self) {
+        let rx = match &self.trezor_sign_rx {
+            Some(rx) => rx,
+            None => return,
+        };
+
+        match rx.try_recv() {
+            Ok((kind, Ok(signed))) => {
+                self.trezor_sign_rx = None;
+                self.forward_signed_tx(kind, signed);
+            }
+            Ok((_, Err(e))) => {
+                self.trezor_sign_rx = None;
+                tracing::error!("{}", e);
+                self.tx_status = TransactionStatus::Error(e);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.trezor_sign_rx = None;
+                let msg = "Trezor signing thread terminated unexpectedly.".to_string();
+                tracing::error!("{}", msg);
+                self.tx_status = TransactionStatus::Error(msg);
+            }
+        }
+    }
+
+    /// Pick up the transaction signed by `sign_with_fido2` and act on it.
     pub(crate) fn poll_fido2_sign(&mut self) {
         let rx = match &self.fido2_sign_rx {
             Some(rx) => rx,
@@ -745,27 +830,27 @@ impl App {
         }
     }
 
-    /// Pick up the co-signer response produced by `co_sign_with_fido2` and
-    /// show it.
-    pub(crate) fn poll_fido2_cosign(&mut self) {
-        let rx = match &self.fido2_cosign_rx {
+    /// Pick up the open multisig transaction signed by `handler_sign_open_multisig_tx`
+    /// on the security key, and keep it.
+    pub(crate) fn poll_fido2_sign_open_multisig(&mut self) {
+        let rx = match &self.fido2_sign_open_multisig_rx {
             Some(rx) => rx,
             None => return,
         };
 
         match rx.try_recv() {
-            Ok(Ok(response)) => {
-                self.fido2_cosign_rx = None;
-                self.show_cosign_response(response);
+            Ok(Ok(tx)) => {
+                self.fido2_sign_open_multisig_rx = None;
+                self.finish_signing_open_multisig_tx(tx);
             }
             Ok(Err(e)) => {
-                self.fido2_cosign_rx = None;
+                self.fido2_sign_open_multisig_rx = None;
                 tracing::error!("{}", e);
                 self.status = Status::Error(e);
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.fido2_cosign_rx = None;
+                self.fido2_sign_open_multisig_rx = None;
                 let msg = "FIDO2 co-signing thread terminated unexpectedly.".to_string();
                 tracing::error!("{}", msg);
                 self.status = Status::Error(msg);

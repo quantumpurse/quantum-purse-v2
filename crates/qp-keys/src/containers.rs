@@ -7,17 +7,18 @@ use zeroize::Zeroize;
 #[cfg(test)]
 pub static ZEROIZED: AtomicBool = AtomicBool::new(false);
 
-/// A secure string type for custom BIP39 menmonic seed words
-/// Used in containing BIP39 component/elemental mnemonic word string
-/// facilitating custom BIP39 for quantumPurse Keyvault
+/// Text that is wiped from memory when dropped, for seed phrases and
+/// passwords.
 #[derive(Clone, Default, PartialEq)]
 pub struct SecureString(String);
 
 impl SecureString {
+    /// An empty string.
     pub fn new() -> Self {
         SecureString(String::new())
     }
 
+    /// Text from bytes. Bytes that aren't valid UTF-8 are wiped and refused.
     pub fn from_utf8(bytes: Vec<u8>) -> Result<Self, String> {
         match String::from_utf8(bytes) {
             Ok(s) => Ok(SecureString(s)),
@@ -29,6 +30,7 @@ impl SecureString {
         }
     }
 
+    /// Takes over an existing string; it's wiped when this is dropped.
     pub fn from_string(s: String) -> Self {
         SecureString(s)
     }
@@ -42,6 +44,7 @@ impl SecureString {
         self.0.push_str(s);
     }
 
+    /// Whether every byte is zero: empty, or wiped.
     pub fn is_uninitialized(&self) -> bool {
         self.0.as_bytes().iter().all(|&byte| byte == 0)
     }
@@ -67,24 +70,28 @@ impl Deref for SecureString {
 //     }
 // }
 
-/// A secure vector that zeroizes its contents when dropped.
-/// Used in containing sensitive bytes like passwords or master seed.
+/// Bytes that are wiped from memory when dropped, for seeds, keys and
+/// passwords.
 #[derive(Clone, PartialEq)]
 pub struct SecureVec(Vec<u8>);
 
 impl SecureVec {
+    /// `len` zero bytes.
     pub fn new_with_length(len: usize) -> Self {
         SecureVec(vec![0u8; len])
     }
 
+    /// Takes over existing bytes; they're wiped when this is dropped.
     pub fn from_vec(vec: Vec<u8>) -> Self {
         SecureVec(vec)
     }
 
+    /// Appends another secure vector's bytes.
     pub fn extend(&mut self, other: SecureVec) {
         self.0.extend_from_slice(&other);
     }
 
+    /// Whether every byte is zero: empty, or wiped.
     pub fn is_uninitialized(&self) -> bool {
         self.0.iter().all(|&byte| byte == 0)
     }

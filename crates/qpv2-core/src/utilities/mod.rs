@@ -1,324 +1,61 @@
-use super::constants::{ENC_SCRYPT, IV_LENGTH, SALT_LENGTH, VAULT_ENC_KEY_HKDF_INFO};
-use super::types::{AuthKey, CipherPayload, ScryptParam, SpxVariant};
-use crate::containers::{SecureString, SecureVec};
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    AeadInPlace, Aes256Gcm, Key, Nonce,
+//! The core's helpers. The cryptography lives in `qp-keys`, and the message
+//! the lock signs in `qr-lock-kit`; both are re-exported here, so callers still
+//! reach them as `utilities::name`.
+
+pub use qp_keys::{
+    decrypt, decrypt_with_key, decrypt_with_password, derive_hkdf_key, derive_scrypt_key,
+    derive_vault_enc_key, encrypt, encrypt_with_key, encrypt_with_password, get_random_bytes,
 };
-use bip39::{Language, Mnemonic};
-use ckb_fips205_utils::{
-    ckb_tx_message_all_from_mock_tx::{generate_ckb_tx_message_all_from_mock_tx, ScriptOrIndex},
-    Hasher,
+pub(crate) use qp_keys::{entropy_to_seed_phrase, seed_phrase_to_entropy};
+pub use qr_lock_kit::{compute_signing_message, get_ckb_tx_message_all};
+
+use crate::SecureString;
+use ckb_sdk::{constants::DAO_TYPE_HASH, Address, AddressPayload, NetworkType};
+use ckb_types::{
+    core::{HeaderView, ScriptHashType},
+    packed::{CellOutput, Script},
+    prelude::*,
 };
-use ckb_mock_tx_types::{MockTransaction, ReprMockTransaction};
-use hex::{decode, encode};
-use hkdf::Hkdf;
-use scrypt::{scrypt, Params};
-use sha2::Sha256;
 #[cfg(test)]
 mod tests;
 
-/// Parses a QPV2 seed phrase into master-seed entropy.
-///
-/// The phrase is the concatenation of `required_bip39_size_in_word_total / 18`
-/// standard BIP39 mnemonics, one per seed component. Each 18-word chunk
-/// carries its own checksum, so a phrase cut at a chunk boundary still
-/// parses chunk by chunk — the total word count is the only check that
-/// catches it, which is why it runs first.
-pub(crate) fn seed_phrase_to_entropy(
-    variant: SpxVariant,
-    seed_phrase: &str,
-) -> Result<SecureVec, String> {
-    let words: Vec<&str> = seed_phrase.split_whitespace().collect();
-    let word_count = words.len();
-
-    if word_count != variant.required_bip39_size_in_word_total() {
-        let msg = format!(
-            "Mismatch: The chosen SPHINCS+ parameter set {} requires {} words whereas the input mnemonic has {} words.",
-            variant,
-            variant.required_bip39_size_in_word_total(),
-            word_count
-        );
-        tracing::error!("{}", msg);
-        return Err(msg);
-    }
-
-    let mut combined_entropy = SecureVec::new_with_length(0);
-    let size = variant.required_bip39_size_in_word_component();
-    for (index, chunk) in (0_u8..).zip(words.chunks(size)) {
-        let chunk_str = SecureString::from_string(chunk.join(" "));
-        let mnemonic = Mnemonic::parse_in(Language::English, &*chunk_str).map_err(|e| {
-            let msg = format!("Invalid mnemonic: Chunk{} index {}: {}", size, index, e);
-            tracing::error!("{}", msg);
-            msg
-        })?;
-        combined_entropy.extend(SecureVec::from_vec(mnemonic.to_entropy()));
-    }
-
-    // The components become sk_seed, sk_prf, and pk_seed, and the last is
-    // part of the public key, so a phrase that repeats a sub-phrase puts a
-    // secret seed on-chain. Each chunk passes its own checksum, so nothing
-    // else catches this.
-    let component = variant.required_entropy_size_component();
-    let (part_1, rest) = combined_entropy.split_at(component);
-    let (part_2, part_3) = rest.split_at(component);
-    if part_1 == part_2 || part_1 == part_3 || part_2 == part_3 {
-        let msg = "Unsafe seed phrase: the three component mnemonics must all differ.".to_string();
-        tracing::error!("{}", msg);
-        return Err(msg);
-    }
-    Ok(combined_entropy)
+/// A header's Nervos DAO accumulated rate: bytes 8 to 16 of its 32-byte DAO
+/// field.
+pub fn accumulated_rate(header: &HeaderView) -> u64 {
+    let dao: [u8; 32] = header.dao().unpack();
+    let mut rate = [0u8; 8];
+    rate.copy_from_slice(&dao[8..16]);
+    u64::from_le_bytes(rate)
 }
 
-/// Inverse of [`seed_phrase_to_entropy`]: renders master-seed entropy as
-/// the space-joined words of its per-component BIP39 mnemonics.
-pub(crate) fn entropy_to_seed_phrase(
-    variant: SpxVariant,
-    entropy: &[u8],
-) -> Result<SecureString, String> {
-    let size = variant.required_entropy_size_component();
-    let mut combined_mnemonic = SecureString::new();
-    for chunk in entropy.chunks(size) {
-        let mnemonic = Mnemonic::from_entropy_in(Language::English, chunk).map_err(|e| {
-            let msg = format!("Export seed error: {}", e);
-            tracing::error!("{}", msg);
-            msg
-        })?;
-        for word in mnemonic.words() {
-            combined_mnemonic.extend(word); //TODO: Pre-allocate SecureString capacity to prevent push_str reallocation from leaking unzeroized copies of the mnemonic in freed heap memory.
+/// Whether a cell is plain (no type script, no data) or a Nervos DAO cell
+/// (the DAO's type script and 8 bytes of data): the only kinds this wallet
+/// spends or creates.
+pub(crate) fn is_plain_or_dao(output: &CellOutput, data: &[u8]) -> bool {
+    match output.type_().to_opt() {
+        None => data.is_empty(),
+        Some(type_script) => {
+            let dao = Script::new_builder()
+                .code_hash(DAO_TYPE_HASH.pack())
+                .hash_type(ScriptHashType::Type)
+                .build();
+            type_script == dao && data.len() == 8
         }
     }
-    Ok(combined_mnemonic)
 }
 
-/// Generates random bytes for cryptographic use.
+/// A lock script as its full CKB address.
 ///
-/// **Parameters**:
-/// - `length: usize` - The number of random bytes to generate.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - A Secure vector of random bytes on success, or an error message on failure.
-pub fn get_random_bytes(length: usize) -> Result<SecureVec, getrandom::Error> {
-    let mut buffer = SecureVec::new_with_length(length);
-    getrandom::fill(&mut buffer)?;
-    Ok(buffer)
-}
-
-/// This function is used for password hashing.
-///
-/// **Parameters**:
-/// - `input: &[u8]` - The input from which the scrypt key is derived.
-/// - `salt: &Vec<u8>` - Salt.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - Scrypt key on success, or an error message on failure.
-///
-/// Warning: Proper zeroization of the input is the responsibility of the caller.
-pub fn derive_scrypt_key(
-    input: &[u8],
-    salt: &[u8],
-    param: &ScryptParam,
-) -> Result<SecureVec, String> {
-    let mut scrypt_key = SecureVec::new_with_length(param.len);
-    let scrypt_param = Params::new(param.log_n, param.r, param.p, param.len)
-        .map_err(|e| format!("Scrypt params error: {:?}", e))?;
-    scrypt(input, salt, &scrypt_param, &mut scrypt_key)
-        .map_err(|e| format!("Scrypt error: {:?}", e))?;
-    Ok(scrypt_key)
-}
-
-/// Derives a key using HKDF-SHA256.
-///
-/// **Parameters**:
-/// - `ikm: &[u8]` - Input key material.
-/// - `info: &[u8]` - Optional context and application specific information.
-/// - `output_len: usize` - Desired output length in bytes.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - Derived key on success, or an error message on failure.
-pub fn derive_hkdf_key(ikm: &[u8], info: &[u8], output_len: usize) -> Result<SecureVec, String> {
-    let hkdf = Hkdf::<Sha256>::new(None, ikm);
-    let mut okm = SecureVec::new_with_length(output_len);
-    hkdf.expand(info, &mut okm)
-        .map_err(|e| format!("HKDF expansion error: {:?}", e))?;
-    Ok(okm)
-}
-
-/// Encrypts data using AES-256-GCM with a pre-derived key.
-///
-/// **Parameters**:
-/// - `key: &[u8]` - The 32-byte AES-256 encryption crypto key.
-/// - `input: &[u8]` - The plaintext data to encrypt.
-///
-/// **Returns**:
-/// - `Result<CipherPayload, String>` - A `CipherPayload` containing the encrypted data, salt (empty), and IV on success, or an error message on failure.
-///
-/// Warning: Proper zeroization of the key and input is the responsibility of the caller.
-pub fn encrypt_with_key(key: &[u8], input: &[u8]) -> Result<CipherPayload, String> {
-    let iv_bytes = get_random_bytes(IV_LENGTH).map_err(|e| e.to_string())?;
-
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(key);
-    let cipher = Aes256Gcm::new(aes_key);
-    let nonce = Nonce::from_slice(&iv_bytes);
-    let cipher_text = cipher
-        .encrypt(nonce, input)
-        .map_err(|e| format!("Encryption error: {:?}", e))?;
-
-    Ok(CipherPayload {
-        salt: String::new(),
-        iv: encode(&*iv_bytes),
-        cipher_text: encode(cipher_text),
-    })
-}
-
-/// Decrypts data using AES-256-GCM with a pre-derived key.
-///
-/// **Parameters**:
-/// - `key: &[u8]` - The 32-byte AES-256 decryption key.
-/// - `payload: CipherPayload` - The encrypted data payload containing IV and ciphertext.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - The decrypted plaintext on success, or an error message on failure.
-///
-/// Warning: Proper zeroization of the key is the responsibility of the caller.
-pub fn decrypt_with_key(key: &[u8], payload: CipherPayload) -> Result<SecureVec, String> {
-    let iv = decode(payload.iv).map_err(|e| format!("IV decode error: {:?}", e))?;
-    let cipher_text =
-        decode(payload.cipher_text).map_err(|e| format!("Ciphertext decode error: {:?}", e))?;
-
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(key);
-    let cipher = Aes256Gcm::new(aes_key);
-    let nonce = Nonce::from_slice(&iv);
-
-    let mut secure_decipher = SecureVec::from_vec(cipher_text);
-    cipher
-        .decrypt_in_place(nonce, b"", &mut secure_decipher)
-        .map_err(|_| "Incorrect key or corrupted data".to_string())?;
-    Ok(secure_decipher)
-}
-
-/// Encrypts data using AES-GCM with a password-derived key (scrypt).
-///
-/// **Parameters**:
-/// - `password: &[u8]` - The password used to derive the encryption key.
-/// - `input: &[u8]` - The plaintext data to encrypt.
-///
-/// **Returns**:
-/// - `Result<CipherPayload, String>` - A `CipherPayload` containing the encrypted data, salt, and IV on success, or an error message on failure.
-///
-/// Warning: Proper zeroization of the password and input is the responsibility of the caller.
-pub fn encrypt_with_password(password: &[u8], input: &[u8]) -> Result<CipherPayload, String> {
-    let mut salt = vec![0u8; SALT_LENGTH];
-    let mut iv = vec![0u8; IV_LENGTH];
-    let random_bytes = get_random_bytes(SALT_LENGTH + IV_LENGTH).map_err(|e| e.to_string())?;
-    salt.copy_from_slice(&random_bytes[0..SALT_LENGTH]);
-    iv.copy_from_slice(&random_bytes[SALT_LENGTH..]);
-
-    let hashed_password = derive_scrypt_key(password, &salt, &ENC_SCRYPT)?;
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(&hashed_password);
-    let cipher = Aes256Gcm::new(aes_key);
-    let nonce = Nonce::from_slice(&iv);
-    let cipher_text = cipher
-        .encrypt(nonce, input)
-        .map_err(|e| format!("Encryption error: {:?}", e))?;
-
-    Ok(CipherPayload {
-        salt: encode(salt),
-        iv: encode(iv),
-        cipher_text: encode(cipher_text),
-    })
-}
-
-/// Decrypts data using AES-GCM with a password-derived key (scrypt).
-///
-/// **Parameters**:
-/// - `password: &[u8]` - The password used to derive the decryption key.
-/// - `payload: CipherPayload` - The encrypted data payload containing salt, IV, and ciphertext.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - The decrypted plaintext on success, or an error message on failure.
-///
-/// Warning: Proper zeroization of the password and input is the responsibility of the caller.
-pub fn decrypt_with_password(password: &[u8], payload: CipherPayload) -> Result<SecureVec, String> {
-    let salt = decode(payload.salt).map_err(|e| format!("Salt decode error: {:?}", e))?;
-    let iv = decode(payload.iv).map_err(|e| format!("IV decode error: {:?}", e))?;
-    let cipher_text =
-        decode(payload.cipher_text).map_err(|e| format!("Ciphertext decode error: {:?}", e))?;
-
-    let hashed_password = derive_scrypt_key(password, &salt, &ENC_SCRYPT)?;
-    let aes_key: &Key<Aes256Gcm> = Key::<Aes256Gcm>::from_slice(&hashed_password);
-    let cipher = Aes256Gcm::new(aes_key);
-    let nonce = Nonce::from_slice(&iv);
-
-    let mut secure_decipher = SecureVec::from_vec(cipher_text);
-    cipher
-        .decrypt_in_place(nonce, b"", &mut secure_decipher)
-        .map_err(|_| "Incorrect password or corrupted data".to_string())?;
-    Ok(secure_decipher)
-}
-
-/// Derives an AES-256 key from PRF output using HKDF-SHA256.
-///
-/// **Parameters**:
-/// - `prf_output: &[u8]` - The 32-byte PRF output from passkey assertion.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - The derived 32-byte AES key on success, or an error on failure.
-pub fn derive_vault_enc_key(prf_output: &[u8]) -> Result<SecureVec, String> {
-    derive_hkdf_key(prf_output, VAULT_ENC_KEY_HKDF_INFO, 32)
-}
-
-/// Encrypts data using the appropriate method based on the authentication key.
-///
-/// **Parameters**:
-/// - `auth: &AuthKey` - The authentication key (password or pre-derived key).
-/// - `input: &[u8]` - The plaintext data to encrypt.
-///
-/// **Returns**:
-/// - `Result<CipherPayload, String>` - The encrypted payload on success, or an error on failure.
-pub fn encrypt(auth: &AuthKey, input: &[u8]) -> Result<CipherPayload, String> {
-    match auth {
-        AuthKey::Password(password) => encrypt_with_password(password.as_ref(), input),
-        AuthKey::CryptoKey(key) => encrypt_with_key(key.as_ref(), input),
-    }
-}
-
-/// Decrypts data using the appropriate method based on the authentication key.
-///
-/// **Parameters**:
-/// - `auth: &AuthKey` - The authentication key (password or pre-derived key).
-/// - `payload: CipherPayload` - The encrypted data payload.
-///
-/// **Returns**:
-/// - `Result<SecureVec, String>` - The decrypted plaintext on success, or an error on failure.
-pub fn decrypt(auth: &AuthKey, payload: CipherPayload) -> Result<SecureVec, String> {
-    match auth {
-        AuthKey::Password(password) => decrypt_with_password(password.as_ref(), payload),
-        AuthKey::CryptoKey(key) => decrypt_with_key(key.as_ref(), payload),
-    }
-}
-
-/// Generates CKB transaction message all hash.
-/// https://github.com/xxuejie/rfcs/blob/cighash-all/rfcs/0000-ckb-tx-message-all/0000-ckb-tx-message-all.md.
-///
-/// **Parameters**:
-/// - `serialized_mock_tx: Vec<u8>` - serialized CKB mock transaction.
-///
-/// **Returns**:
-/// - `Result<Vec<u8>, String>` - The CKB transaction message all hash digest on success, or an error on failure.
-pub fn get_ckb_tx_message_all(serialized_mock_tx: Vec<u8>) -> Result<Vec<u8>, String> {
-    let repr_mock_tx: ReprMockTransaction = serde_json::from_slice(&serialized_mock_tx)
-        .map_err(|e| format!("Deserialization error: {}", e))?;
-    let mock_tx: MockTransaction = repr_mock_tx.into();
-    let mut message_hasher = Hasher::message_hasher();
-    generate_ckb_tx_message_all_from_mock_tx(
-        &mock_tx,
-        ScriptOrIndex::Index(0),
-        &mut message_hasher,
-    )
-    .map_err(|e| format!("CKB_TX_MESSAGE_ALL error: {:?}", e))?;
-    let message = message_hasher.hash();
-    Ok(message.to_vec())
+/// `AddressPayload::from` panics on a hash type CKB doesn't know. Scripts
+/// read through CKB's JSON, from the chain or from a signing request, only
+/// ever carry the known ones.
+pub fn address_of(lock: &Script, is_mainnet: bool) -> String {
+    let network = if is_mainnet {
+        NetworkType::Mainnet
+    } else {
+        NetworkType::Testnet
+    };
+    Address::new(network, AddressPayload::from(lock.clone()), true).to_string()
 }
 
 /// Check strength of a password.
@@ -371,7 +108,10 @@ pub fn validate_password(password: &SecureString) -> Result<u32, String> {
     if !has_punctuation {
         return Err("Password must contain at least one symbol!".to_string());
     }
-    if password.len() < 20 {
+    // Counted in characters, not bytes: what someone has to guess is
+    // characters, and `len()` would count an accented letter as two.
+    let length = password.chars().count();
+    if length < 20 {
         return Err("Password must contain at least 20 characters!".to_string());
     }
 
@@ -397,7 +137,7 @@ pub fn validate_password(password: &SecureString) -> Result<u32, String> {
         size
     };
 
-    let entropy = (password.len() as f64) * (character_set_size as f64).log2();
+    let entropy = (length as f64) * (character_set_size as f64).log2();
     let rounded_entropy = entropy.round() as u32;
     Ok(rounded_entropy)
 }

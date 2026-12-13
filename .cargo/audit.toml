@@ -1,0 +1,8 @@
+[advisories]
+# RUSTSEC-2026-0620: a bug in curve25519-dalek's AVX-512 code. That code is
+# compiled only by a nightly compiler, and releases build with stable. The
+# fix (curve25519-dalek 5.1, through x25519-dalek 3 and
+# trezor-noise-rust-crypto 0.6.3) waits on the vendored firmware's
+# trezor-thp taking trezor-noise-protocol 0.2.1 from crates.io, as upstream
+# Trezor already does; remove this once it does.
+ignore = ["RUSTSEC-2026-0620"]

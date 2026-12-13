@@ -1,26 +1,32 @@
-//! Networks tab: backend selection and live node instrumentation.
+//! Settings tab: backend selection, the wallet's colors and live node
+//! instrumentation.
 
-use ckb_node::{NetworkType, NodeConfig, NodeType};
+use ckb_node::{NetworkType, NodeType};
 use eframe::egui;
 
-use crate::types::{display_font, label_font, Status};
+use crate::palette::{self, ColorRole};
+use crate::types::{display_font, label_font, AppColors, Status};
 use crate::ui::utils::{
-    breathing_dot, ckb_split, data_row, data_row_colored, draw_trend_chart, ghost_button,
-    group_thousands, lerp_color, panel_frame, row_hover, section_header, truncate_middle_to,
-    truncate_tail, value_flash, SectionCounter,
+    data_row, data_row_colored, ghost_button, group_thousands, lerp_color, paint_sync_meter,
+    panel_frame, row_hover, section_header, sync_meter_width, truncate_middle_to, truncate_tail,
+    value_flash, SectionCounter,
 };
 use crate::App;
 
 const DASH: &str = "\u{2014}";
+/// Height of a row in the tracked scripts table.
+const SCRIPTS_ROW_H: f32 = 22.0;
+/// Most tracked scripts shown at once; more scroll.
+const SCRIPTS_MAX_ROWS: usize = 10;
 
 impl App {
-    pub(crate) fn show_node_manager_tab(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn show_settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - 24.0);
 
-                // ── Screen header + network toggle ──────────
+                // ── Screen header ────────────────────────────
                 // While a foreign node holds the port, this page reports
                 // that node instead of one QPV2 manages
                 let foreign_node = self.foreign_node();
@@ -28,7 +34,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("NETWORKS")
+                                egui::RichText::new("SETTINGS")
                                     .font(display_font(16.0))
                                     .color(self.colors.text),
                             );
@@ -55,9 +61,9 @@ impl App {
                         });
                         ui.add_space(2.0);
                         let subtitle = if foreign_node.is_some() {
-                            "Configure and monitor foreign CKB node."
+                            "Set the wallet's colors, and configure and monitor foreign CKB node."
                         } else {
-                            "Configure and monitor your CKB node."
+                            "Set the wallet's colors, and configure and monitor your CKB node."
                         };
                         ui.label(
                             egui::RichText::new(subtitle)
@@ -65,24 +71,33 @@ impl App {
                                 .color(self.colors.text_muted),
                         );
                     });
-                    if foreign_node.is_none() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.draw_network_toggle(ui);
-                        });
-                    }
                 });
 
                 ui.add_space(14.0);
-                let switch_to = self.draw_tab_bar(ui);
-                ui.add_space(12.0);
 
-                let backend = self.qp_client.config().node_type;
                 // Sections are numbered in render order because two of
                 // them are backend-conditional; fixed codes would leave
                 // gaps whenever one is skipped.
                 let mut sec = SectionCounter::new();
 
+                // ── Connection ───────────────────────────────
+                let mut switch_to = None;
+                panel_frame(&self.colors).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    section_header(ui, &self.colors, &sec.next_code(), "Connection");
+                    ui.add_space(6.0);
+                    // A foreign node decides the network, so there is none
+                    // to choose; picking another backend is the way out.
+                    if foreign_node.is_none() {
+                        self.draw_network_row(ui);
+                    }
+                    switch_to = self.draw_backend_row(ui);
+                });
+
+                let backend = self.qp_client.config().node_type;
+
                 // ── Chain ────────────────────────────────────
+                ui.add_space(12.0);
                 panel_frame(&self.colors).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     section_header(ui, &self.colors, &sec.next_code(), "Chain");
@@ -134,90 +149,23 @@ impl App {
                     });
                 }
 
-                // ── QR Lock Adoption ─────────────────────────
+                // ── Colors ───────────────────────────────────
                 ui.add_space(12.0);
                 panel_frame(&self.colors).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.draw_qr_adoption_section(ui, &sec.next_code());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    self.draw_colors_section(ui, &sec.next_code());
                 });
 
                 // Applied after rendering so the frame draws against the
                 // pre-switch state instead of half-updated config.
                 if let Some(backend) = switch_to {
-                    self.switch_to_backend(backend);
+                    let network = self.qp_client.config().network;
+                    self.switch_node(backend, network);
                 }
 
                 ui.add_space(20.0);
             });
         });
-    }
-
-    /// Network-wide adoption of the quantum-resistant lock script:
-    /// headline CKB total plus the weekly chart. Chain telemetry, so it
-    /// lives here with the rest of the node instrumentation — data via
-    /// a public RPC indexer (the light client only sees its registered
-    /// scripts), reconstructed from live cells' creation blocks.
-    fn draw_qr_adoption_section(&mut self, ui: &mut egui::Ui, code: &str) {
-        section_header(ui, &self.colors, code, "QR Lock Adoption");
-        ui.add_space(8.0);
-
-        match self.qr_adoption_series.last().copied() {
-            Some((ts, total)) => {
-                let (int, frac) = ckb_split(total);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(
-                        egui::RichText::new(int)
-                            .font(display_font(20.0))
-                            .color(self.colors.text),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(".{}", &frac[..2]))
-                            .font(display_font(13.0))
-                            .color(self.colors.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("CKB")
-                            .font(label_font(9.0))
-                            .color(self.colors.accent),
-                    );
-                });
-                ui.label(
-                    egui::RichText::new("SECURED BY THE QUANTUM-RESISTANT LOCK · NETWORK-WIDE")
-                        .font(label_font(8.0))
-                        .color(self.colors.text_muted),
-                );
-                ui.add_space(8.0);
-
-                draw_trend_chart(
-                    ui,
-                    &self.colors,
-                    &self.qr_adoption_series,
-                    110.0,
-                    "QUERYING PUBLIC INDEXER",
-                    "Network-wide CKB under the quantum-resistant lock, weekly, \
-                     reconstructed from live cells via public RPC.",
-                );
-
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "VIA PUBLIC RPC · WEEKLY · UPDATED {}",
-                        crate::utils::format_relative_time(ts).to_uppercase()
-                    ))
-                    .font(label_font(7.5))
-                    .color(self.colors.text_muted),
-                );
-            }
-            None => {
-                ui.label(
-                    egui::RichText::new("Querying public indexer...")
-                        .size(11.0)
-                        .color(self.colors.text_muted),
-                );
-            }
-        }
     }
 
     fn backend_label(backend: NodeType) -> &'static str {
@@ -228,121 +176,26 @@ impl App {
         }
     }
 
-    // ── Network toggle ───────────────────────────────────────
+    // ── Connection rows ──────────────────────────────────────
 
-    fn draw_network_toggle(&mut self, ui: &mut egui::Ui) {
+    /// NETWORK: Mainnet or Testnet, as a row of the Connection panel.
+    fn draw_network_row(&mut self, ui: &mut egui::Ui) {
         let current_network = self.qp_client.config().network;
+        let networks = [NetworkType::Mainnet, NetworkType::Testnet];
         let mut selected = current_network;
-
-        let seg_w = 86.0;
-        let seg_h = 26.0;
-        let gap = 6.0;
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(seg_w * 2.0 + gap, seg_h), egui::Sense::hover());
-
-        // Mainnet signals in accent cyan; testnet in caution yellow so the
-        // non-production network is always visually distinct.
-        let segments = [
-            (
-                NetworkType::Mainnet,
-                "MAINNET",
-                self.colors.accent,
-                self.colors.accent_tint,
-            ),
-            (
-                NetworkType::Testnet,
-                "TESTNET",
-                self.colors.warn,
-                self.colors.warn_tint,
-            ),
-        ];
-
-        for (i, &(net, label, signal, tint)) in segments.iter().enumerate() {
-            let cell = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + i as f32 * (seg_w + gap), rect.top()),
-                egui::vec2(seg_w, seg_h),
-            );
-            let resp = ui.interact(cell, ui.id().with(("net-seg", i)), egui::Sense::click());
-            let painter = ui.painter();
-            let is_active = selected == net;
-
-            if is_active {
-                painter.rect_filled(cell, 0.0, tint);
+        setting_row(ui, &self.colors, "Network", |ui| {
+            let chosen = networks
+                .iter()
+                .position(|&n| n == current_network)
+                .unwrap_or(0);
+            if let Some(i) = text_choice(ui, &self.colors, &["MAINNET", "TESTNET"], Some(chosen)) {
+                selected = networks[i];
             }
-            let stroke_color = if is_active {
-                signal
-            } else if resp.hovered() {
-                self.colors.border2
-            } else {
-                self.colors.border
-            };
-            painter.rect_stroke(
-                cell,
-                0.0,
-                egui::Stroke::new(1.0, stroke_color),
-                egui::StrokeKind::Inside,
-            );
-
-            let text_color = if is_active {
-                signal
-            } else if resp.hovered() {
-                self.colors.text
-            } else {
-                self.colors.text_muted
-            };
-            painter.text(
-                cell.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                label_font(9.5),
-                text_color,
-            );
-
-            if resp.clicked() {
-                selected = net;
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
+        });
 
         if selected != current_network {
-            self.network = selected;
-            self.node_type = self.qp_client.config().node_type;
-            if self.node_type == NodeType::PublicRpc {
-                self.settings_rpc_url =
-                    NodeConfig::default_rpc_url_for(self.node_type, self.network).to_string();
-            }
-            self.commit_node_switch();
-        }
-    }
-
-    pub(crate) fn switch_to_backend(&mut self, backend: NodeType) {
-        let current = self.qp_client.config();
-        if current.node_type == backend {
-            return;
-        }
-        self.node_type = backend;
-        self.network = current.network;
-        self.on_node_type_changed();
-        self.commit_node_switch();
-    }
-
-    fn commit_node_switch(&mut self) {
-        let old_network = self.qp_client.config().network;
-        self.local_node.stop();
-        self.apply_node_config();
-        if let Err(e) = self.local_node.spawn() {
-            let msg = format!("Failed to start local node: {}", e);
-            tracing::error!("{}", msg);
-            self.status = Status::Error(msg);
-        }
-        if self.network != old_network {
-            self.tx_history_rx = None;
-            self.load_tx_history_from_disk();
-        }
-        if !matches!(self.status, Status::Error(_)) {
-            self.status = Status::Info("Connecting...".to_string());
+            let node_type = self.qp_client.config().node_type;
+            self.switch_node(node_type, selected);
         }
     }
 
@@ -354,124 +207,99 @@ impl App {
                     _ => 0.0,
                 }
             }
-            NodeType::FullNode => full_node_sync_pct(self.node_status.sync_state.as_ref()),
-            NodeType::PublicRpc => 0.0,
+            NodeType::FullNode | NodeType::PublicRpc => {
+                full_node_sync_pct(self.node_status.sync_state.as_ref())
+            }
         }
     }
 
-    // ── Backend tab bar ──────────────────────────────────────
-
-    fn draw_tab_bar(&mut self, ui: &mut egui::Ui) -> Option<NodeType> {
+    /// BACKEND: which node the wallet talks to, as a row of the Connection
+    /// panel. Returns the one picked this frame, applied by the caller after
+    /// the frame is drawn.
+    fn draw_backend_row(&self, ui: &mut egui::Ui) -> Option<NodeType> {
+        let current = self.qp_client.config().node_type;
         let backends = [
             NodeType::LightClient,
             NodeType::FullNode,
             NodeType::PublicRpc,
         ];
-        let current = self.qp_client.config().node_type;
         let mut switch_to = None;
-
-        let gap = 6.0;
-        let cell_h = 40.0;
-        let total_w = ui.available_width();
-        let seg_w = (total_w - gap * (backends.len() as f32 - 1.0)) / backends.len() as f32;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, cell_h), egui::Sense::hover());
-        let t = ui.input(|i| i.time) as f32;
-
-        for (i, &backend) in backends.iter().enumerate() {
-            let active = current == backend;
-            let cell = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + i as f32 * (seg_w + gap), rect.top()),
-                egui::vec2(seg_w, cell_h),
-            );
-            let resp = ui.interact(cell, ui.id().with(("backend-tab", i)), egui::Sense::click());
-            let painter = ui.painter();
-
-            if active {
-                painter.rect_filled(cell, 0.0, self.colors.accent_tint);
+        setting_row(ui, &self.colors, "Backend", |ui| {
+            let chosen = backends.iter().position(|&b| b == current).unwrap_or(0);
+            let labels = backends.map(Self::backend_label);
+            if let Some(i) = text_choice(ui, &self.colors, &labels, Some(chosen)) {
+                switch_to = Some(backends[i]);
             }
-            let stroke_color = if active {
-                self.colors.accent
-            } else if resp.hovered() {
-                self.colors.border2
-            } else {
-                self.colors.border
-            };
-            painter.rect_stroke(
-                cell,
-                0.0,
-                egui::Stroke::new(1.0, stroke_color),
-                egui::StrokeKind::Inside,
-            );
-
-            let name_color = if active {
-                self.colors.accent
-            } else if resp.hovered() {
-                self.colors.text
-            } else {
-                self.colors.text_muted
-            };
-            painter.text(
-                egui::pos2(cell.center().x, cell.top() + 13.0),
-                egui::Align2::CENTER_CENTER,
-                Self::backend_label(backend),
-                label_font(10.0),
-                name_color,
-            );
-
-            // Status line: breathing dot + state code. The sync
-            // percentage lives in the header's quick node switcher.
-            let (code, status_color, urgent) = self.backend_status(backend, active);
-            let galley = painter.layout_no_wrap(code.to_string(), label_font(8.5), status_color);
-            let dot_w = if active { 11.0 } else { 0.0 };
-            let start_x = cell.center().x - (galley.rect.width() + dot_w) / 2.0;
-            let status_y = cell.bottom() - 12.0;
-            if active {
-                breathing_dot(
-                    painter,
-                    egui::pos2(start_x + 3.0, status_y),
-                    status_color,
-                    t,
-                    urgent,
-                );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(50));
-            }
-            painter.galley(
-                egui::pos2(start_x + dot_w, status_y - galley.rect.height() / 2.0),
-                galley,
-                status_color,
-            );
-
-            if resp.hovered() && !active {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() && !active {
-                switch_to = Some(backend);
-            }
-        }
-
+        });
         switch_to
     }
 
-    /// State code + semantic color + urgency for a backend tab.
-    fn backend_status(
-        &self,
-        backend: NodeType,
-        active: bool,
-    ) -> (&'static str, egui::Color32, bool) {
-        let is_local_node = backend != NodeType::PublicRpc;
-        if !active {
-            ("STANDBY", self.colors.text_muted, false)
-        } else if is_local_node && !self.local_node.has_local_process() {
-            // Whatever else answers on the port is reported by `foreign_node`.
-            ("OFFLINE", self.colors.danger, true)
-        } else if self.node_status.online {
-            ("ONLINE", self.colors.accent2, false)
-        } else if is_local_node {
-            ("STARTING", self.colors.warn, true)
-        } else {
-            ("OFFLINE", self.colors.danger, true)
+    // ── Colors ───────────────────────────────────────────────
+
+    /// The wallet's colors: LIGHT, DARK and SYSTEM, which follows the
+    /// system's light or dark mode, then a row per named color with a swatch
+    /// that opens a picker and the hex code, which can be typed or pasted. A
+    /// change shows at once across the app and is saved when it settles.
+    fn draw_colors_section(&mut self, ui: &mut egui::Ui, code: &str) {
+        section_header(ui, &self.colors, code, "Colors");
+        ui.add_space(6.0);
+        let mut colors = self.colors;
+        let mut follow_system = self.follow_system;
+        setting_row(ui, &self.colors, "Palette", |ui| {
+            // Shared with the top bar's theme button, so the two agree.
+            let chosen = palette::chosen_palette(&colors, follow_system);
+            if let Some(i) = text_choice(ui, &self.colors, &palette::PALETTES, chosen) {
+                (colors, follow_system) = palette::palette_option(ui.ctx(), i);
+            }
+        });
+        for role in ColorRole::ALL {
+            setting_row(ui, &self.colors, role.label(), |ui| {
+                if let Some(c) = color_control(ui, &self.colors, role, role.get(&colors)) {
+                    role.set(&mut colors, c);
+                    // A color set by hand stops following the system.
+                    follow_system = false;
+                }
+            });
         }
+        // Hand-picked colors aren't held to any contrast, so say when the
+        // text has become hard to read, and how to get back.
+        let ratio = palette::contrast(colors.text, colors.bg);
+        if ratio < 4.5 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Text is hard to read on this background ({ratio:.1}:1). \
+                     LIGHT or DARK brings back a readable theme."
+                ))
+                .size(11.0)
+                .color(colors.warn),
+            );
+        }
+
+        if colors != self.colors {
+            self.colors = colors;
+            crate::apply_visuals(ui.ctx(), &colors);
+        }
+        if follow_system != self.follow_system {
+            // Following starts or stops once per click or drag, so it is
+            // saved at once.
+            self.follow_system = follow_system;
+            self.save_colors();
+        } else if self.colors != self.saved_colors && !ui.input(|i| i.pointer.any_down()) {
+            // While a picker is dragged every frame is a change, so save
+            // once the pointer lets go.
+            self.save_colors();
+        }
+    }
+
+    /// Saves the colors in use and whether they follow the system. Not
+    /// retried every frame after a failure: the next change is.
+    pub(crate) fn save_colors(&mut self) {
+        if let Err(e) = palette::save_colors(&self.colors, self.follow_system) {
+            let msg = format!("Couldn't save the colors: {e}");
+            tracing::error!("{}", msg);
+            self.status = Status::Error(msg);
+        }
+        self.saved_colors = self.colors;
     }
 
     /// Detects a node QPV2 did not start answering on its port: a local
@@ -511,7 +339,7 @@ impl App {
 
         // Build a map: wallet_id -> (wallet_name, Vec<lock_args>)
         let mut wallet_accounts: Vec<(String, Vec<String>)> = Vec::new();
-        for cw in &self.wallet_cache {
+        for cw in &self.openable_wallets {
             let accounts = qpv2_core::KeyVault::get_all_lock_args(cw.id).unwrap_or_default();
             wallet_accounts.push((cw.name.clone(), accounts));
         }
@@ -620,59 +448,75 @@ impl App {
             egui::Stroke::new(1.0, c_border),
         );
 
-        let mut prev_wallet = String::new();
-        for entry in &flat {
-            let (rr, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
-            let painter = ui.painter();
-            if resp.hovered() {
-                row_hover(painter, rr, &self.colors);
-            }
-            let cy = rr.center().y;
+        // At most `SCRIPTS_MAX_ROWS` rows show at once, so many scripts
+        // don't stretch the page; the rest scroll under the header, which
+        // stays in place. Inside the page's own scroll area egui would size
+        // this one to the page's visible space left below it, often its
+        // 64 px minimum, so the height is also set as that minimum; a
+        // shorter list still shrinks to fit.
+        let row_pitch = SCRIPTS_ROW_H + ui.spacing().item_spacing.y;
+        let list_h = SCRIPTS_MAX_ROWS as f32 * row_pitch;
+        egui::ScrollArea::vertical()
+            .id_salt("tracked-scripts")
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut prev_wallet = String::new();
+                for entry in &flat {
+                    let (rr, resp) =
+                        ui.allocate_exact_size(egui::vec2(w, SCRIPTS_ROW_H), egui::Sense::hover());
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        row_hover(painter, rr, &self.colors);
+                    }
+                    let cy = rr.center().y;
 
-            let wallet_label = if entry.wallet_name != prev_wallet {
-                prev_wallet = entry.wallet_name.clone();
-                entry.wallet_name.clone()
-            } else {
-                "\u{2502}".to_string()
-            };
-            painter.text(
-                egui::pos2(rr.left() + 6.0, cy),
-                egui::Align2::LEFT_CENTER,
-                wallet_label,
-                egui::FontId::proportional(10.5),
-                entry.wallet_color,
-            );
-            let idx_str = match entry.account_idx {
-                Some(idx) => format!("#{}", idx),
-                None => "?".to_string(),
-            };
-            painter.text(
-                egui::pos2(rr.left() + col_acct, cy),
-                egui::Align2::LEFT_CENTER,
-                idx_str,
-                egui::FontId::proportional(10.5),
-                self.colors.text,
-            );
-            painter.text(
-                egui::pos2(rr.left() + col_args, cy),
-                egui::Align2::LEFT_CENTER,
-                truncate_middle_to(&entry.args, args_chars),
-                egui::FontId::proportional(10.5),
-                c_muted,
-            );
-            painter.text(
-                egui::pos2(rr.right(), cy),
-                egui::Align2::RIGHT_CENTER,
-                format!("#{}", group_thousands(entry.block_number)),
-                egui::FontId::proportional(10.5),
-                self.colors.text,
-            );
-            painter.hline(
-                rr.x_range(),
-                rr.bottom() - 0.5,
-                egui::Stroke::new(1.0, c_border),
-            );
-        }
+                    let wallet_label = if entry.wallet_name != prev_wallet {
+                        prev_wallet = entry.wallet_name.clone();
+                        entry.wallet_name.clone()
+                    } else {
+                        "\u{2502}".to_string()
+                    };
+                    painter.text(
+                        egui::pos2(rr.left() + 6.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        wallet_label,
+                        egui::FontId::proportional(10.5),
+                        entry.wallet_color,
+                    );
+                    let idx_str = match entry.account_idx {
+                        Some(idx) => format!("#{}", idx),
+                        None => "?".to_string(),
+                    };
+                    painter.text(
+                        egui::pos2(rr.left() + col_acct, cy),
+                        egui::Align2::LEFT_CENTER,
+                        idx_str,
+                        egui::FontId::proportional(10.5),
+                        self.colors.text,
+                    );
+                    painter.text(
+                        egui::pos2(rr.left() + col_args, cy),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_middle_to(&entry.args, args_chars),
+                        egui::FontId::proportional(10.5),
+                        c_muted,
+                    );
+                    painter.text(
+                        egui::pos2(rr.right(), cy),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("#{}", group_thousands(entry.block_number)),
+                        egui::FontId::proportional(10.5),
+                        self.colors.text,
+                    );
+                    painter.hline(
+                        rr.x_range(),
+                        rr.bottom() - 0.5,
+                        egui::Stroke::new(1.0, c_border),
+                    );
+                }
+            });
     }
 
     // ── Node metrics ─────────────────────────────────────────
@@ -916,8 +760,6 @@ impl App {
     /// fully synced (the one semantic green).
     fn draw_sync_bar(&self, ui: &mut egui::Ui, backend: NodeType) {
         const SEGS: usize = 20;
-        const SEG_W: f32 = 6.0;
-        const SEG_GAP: f32 = 2.0;
 
         let pct = self.sync_pct(backend);
         let fill = if pct >= 0.999 {
@@ -941,19 +783,11 @@ impl App {
                         .color(fill),
                 );
                 ui.add_space(6.0);
-                let meter_w = SEGS as f32 * (SEG_W + SEG_GAP) - SEG_GAP;
-                let (meter, _) =
-                    ui.allocate_exact_size(egui::vec2(meter_w, 9.0), egui::Sense::hover());
-                let painter = ui.painter();
-                let lit = ((pct * SEGS as f32).round() as usize).min(SEGS);
-                for s in 0..SEGS {
-                    let x = meter.left() + s as f32 * (SEG_W + SEG_GAP);
-                    let cell = egui::Rect::from_min_size(
-                        egui::pos2(x, meter.top()),
-                        egui::vec2(SEG_W, meter.height()),
-                    );
-                    painter.rect_filled(cell, 0.0, if s < lit { fill } else { c_off });
-                }
+                let (meter, _) = ui.allocate_exact_size(
+                    egui::vec2(sync_meter_width(SEGS), 9.0),
+                    egui::Sense::hover(),
+                );
+                paint_sync_meter(ui.painter(), meter, SEGS, pct, fill, c_off);
             });
         });
     }
@@ -1092,6 +926,176 @@ impl App {
 }
 
 // ── Free functions ───────────────────────────────────────────
+
+/// Space either side of the "·" between a choice's options.
+const CHOICE_GAP: f32 = 8.0;
+
+/// A settings row laid out like `data_row`: the label on the left and
+/// `control` on the right, where the values of the rows below sit. The
+/// control is drawn right to left.
+fn setting_row(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    label: &str,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label.to_uppercase())
+                .font(label_font(9.5))
+                .color(colors.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+/// A choice drawn as text, so it reads like the values below it: the
+/// options in a row with "·" between them, in the values' font. The chosen
+/// one is in the accent and underlined; the others are muted until hovered.
+/// With `chosen` None, no option is chosen, so the options work as plain
+/// links, for actions. Returns the option clicked this frame, if it isn't
+/// the chosen one.
+fn text_choice(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    options: &[&str],
+    chosen: Option<usize>,
+) -> Option<usize> {
+    // `data_row`'s value font. Laid out without a colour, so each option can
+    // be painted in its own.
+    let font = egui::FontId::proportional(12.5);
+    let layout = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::PLACEHOLDER)
+    };
+    let galleys: Vec<_> = options.iter().map(|option| layout(option)).collect();
+    let dot = layout("·");
+    let dot_w = dot.size().x + 2.0 * CHOICE_GAP;
+    let text_h = galleys.iter().map(|g| g.size().y).fold(0.0, f32::max);
+    let total = galleys.iter().map(|g| g.size().x).sum::<f32>()
+        + dot_w * options.len().saturating_sub(1) as f32;
+    // Room under the text for the underline.
+    let (area, _) = ui.allocate_exact_size(egui::vec2(total, text_h + 3.0), egui::Sense::hover());
+
+    let mut clicked = None;
+    let mut x = area.left();
+    for (i, (option, galley)) in options.iter().zip(galleys).enumerate() {
+        if i > 0 {
+            ui.painter().galley(
+                egui::pos2(x + CHOICE_GAP, area.top()),
+                dot.clone(),
+                colors.text_muted,
+            );
+            x += dot_w;
+        }
+        let rect = egui::Rect::from_min_size(egui::pos2(x, area.top()), galley.size());
+        x += galley.size().x;
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("choice", *option)),
+            egui::Sense::click(),
+        );
+        let active = chosen == Some(i);
+        let color = if active {
+            colors.accent
+        } else if resp.hovered() {
+            colors.text
+        } else {
+            colors.text_muted
+        };
+        ui.painter().galley(rect.min, galley, color);
+        if active {
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom() + 1.5,
+                egui::Stroke::new(1.0, colors.accent),
+            );
+        } else {
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+    }
+    clicked
+}
+
+/// A color row's control, drawn right to left: the hex code in the values'
+/// font, then a swatch that opens egui's color picker. Returns the color
+/// either one set this frame.
+fn color_control(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    role: ColorRole,
+    current: egui::Color32,
+) -> Option<egui::Color32> {
+    let mut picked = None;
+    ui.push_id(role.label(), |ui| {
+        // While the code is edited, the typed text is kept here and each
+        // valid code shows at once. Leaving the field shows the current
+        // color's code again, so a half-typed one just goes away.
+        let draft_id = ui.id().with("hex-draft");
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(draft_id))
+            .unwrap_or_else(|| palette::to_hex(current));
+        let font = egui::FontId::proportional(12.5);
+        let width = ui
+            .painter()
+            .layout_no_wrap("#000000".to_string(), font.clone(), colors.text)
+            .size()
+            .x;
+        let text_color = if palette::parse_hex(&text).is_some() {
+            colors.text
+        } else {
+            colors.danger
+        };
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .font(font)
+                .text_color(text_color)
+                .frame(egui::Frame::NONE)
+                .desired_width(width)
+                .char_limit(7),
+        );
+        // No box around the code, so an underline shows it can be edited.
+        if edit.has_focus() || edit.hovered() {
+            let line = if edit.has_focus() {
+                colors.accent
+            } else {
+                colors.border2
+            };
+            ui.painter().hline(
+                edit.rect.x_range(),
+                edit.rect.bottom() + 1.5,
+                egui::Stroke::new(1.0, line),
+            );
+        }
+        if edit.has_focus() {
+            if edit.changed() {
+                picked = palette::parse_hex(&text);
+            }
+            ui.data_mut(|d| d.insert_temp(draft_id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(draft_id));
+        }
+
+        ui.add_space(10.0);
+        // A small square, not egui's wide default swatch.
+        ui.spacing_mut().interact_size = egui::vec2(14.0, 14.0);
+        let mut color = current;
+        let swatch = egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut color,
+            egui::color_picker::Alpha::Opaque,
+        );
+        if swatch.on_hover_text(role.description()).changed() {
+            picked = Some(color);
+        }
+    });
+    picked
+}
 
 fn full_node_sync_pct(sync_state: Option<&ckb_jsonrpc_types::SyncState>) -> f32 {
     let Some(s) = sync_state else {

@@ -3,9 +3,11 @@
 
 use eframe::egui;
 use qpv2_core::types::AuthMethod;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::types::{label_font, AppColors, Status, TransactionStatus};
+use crate::types::{label_font, AppColors, ReviewTx, Status, TransactionKind, TransactionStatus};
 use crate::App;
 
 /// Middle-truncate a long identifier so table rows stay one line, keeping
@@ -72,7 +74,7 @@ impl App {
         draw_instrument_bg(ui, &self.colors, true);
     }
 
-    /// Background for the Setup / Locked terminal screens: same grid,
+    /// Background for the Welcome / Locked terminal screens: same grid,
     /// stronger sweep, plus HUD corner brackets framing the viewport.
     pub(crate) fn draw_gradient_bg(&self, ui: &mut egui::Ui, _animate: bool) {
         draw_instrument_bg(ui, &self.colors, true);
@@ -81,34 +83,53 @@ impl App {
     }
 
     /// Render the current status as a single mono log line:
-    /// `[ OK ] message` / `[ERR ] message`, or a dim READY prompt.
-    pub(crate) fn show_status(&self, ui: &mut egui::Ui) {
+    /// `[ OK ] message` / `[ERR ] message`. An error and a sent transaction
+    /// end in a copy icon for the full error or hash.
+    ///
+    /// `one_line` is for the bottom bar, which has room for one line: a long
+    /// message is cut with "…" and shown whole on hover. Otherwise it wraps
+    /// at the caller's width (e.g. the Welcome screen).
+    pub(crate) fn show_status(&self, ui: &mut egui::Ui, one_line: bool) {
         let c = &self.colors;
-        match &self.status {
-            Status::None => {}
-            // `horizontal_wrapped` so long messages wrap at the caller's
-            // allocated width (e.g. the setup panel) instead of running past
-            // it — plain `horizontal` lets labels extend unbounded.
-            Status::Info(msg) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("[ OK ]")
-                            .font(label_font(10.0))
-                            .color(c.accent2),
-                    );
-                    ui.label(egui::RichText::new(msg).size(12.0).color(c.text));
+        let (tag, tag_color, msg, msg_color, copy) = match &self.status {
+            Status::None => return,
+            Status::Info(msg) => ("[ OK ]", c.accent2, msg.clone(), c.text, None),
+            Status::Sent(hash) => (
+                "[ OK ]",
+                c.accent2,
+                format!("Transaction sent 0x{}", truncate_middle(hash, 8, 8)),
+                c.text,
+                Some(format!("0x{}", hash)),
+            ),
+            Status::Error(msg) => ("[ERR ]", c.danger, msg.clone(), c.danger, Some(msg.clone())),
+        };
+        let row = |ui: &mut egui::Ui| {
+            ui.label(
+                egui::RichText::new(tag)
+                    .font(label_font(10.0))
+                    .color(tag_color),
+            );
+            let text = egui::RichText::new(msg).size(12.0).color(msg_color);
+            if one_line {
+                // Leaves room for the copy icon and the bar's clock.
+                let max_w = (ui.available_width() - STATUS_BAR_RESERVED_W).max(0.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(max_w);
+                    ui.add(egui::Label::new(text).truncate());
                 });
+            } else {
+                ui.add(egui::Label::new(text).wrap());
             }
-            Status::Error(msg) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("[ERR ]")
-                            .font(label_font(10.0))
-                            .color(c.danger),
-                    );
-                    ui.label(egui::RichText::new(msg).size(12.0).color(c.danger));
-                });
+            if let Some(copy) = &copy {
+                copy_icon(ui, c, copy);
             }
+        };
+        if one_line {
+            ui.horizontal(row);
+        } else {
+            // Plain `horizontal` would let the label run past the caller's
+            // width instead of wrapping at it.
+            ui.horizontal_wrapped(row);
         }
     }
 
@@ -123,22 +144,31 @@ impl App {
     }
 
     /// TransactionStatus progression rendered as terminal log lines.
-    /// `dao_screen` scopes the log to the calling screen's own flow —
-    /// the status slot is shared, and a DAO transaction's progress must
-    /// not read as a transfer's (or vice versa).
-    pub(crate) fn draw_tx_status_log(&mut self, ui: &mut egui::Ui, dao_screen: bool) {
-        let owns = self
-            .active_tx_kind
-            .is_some_and(|k| k.is_dao() == dao_screen);
-        if matches!(self.tx_status, TransactionStatus::Idle) || !owns {
+    /// `owns` scopes the log to the calling screen's own flows — the status
+    /// slot is shared, and a DAO transaction's progress must not read as a
+    /// transfer's, nor a multisig file's as either. A finished transaction's
+    /// result shows in the status bar instead (`report_finished_tx_status`).
+    pub(crate) fn draw_tx_status_log(
+        &mut self,
+        ui: &mut egui::Ui,
+        owns: fn(TransactionKind) -> bool,
+    ) {
+        let owns = self.active_tx_kind.is_some_and(owns);
+        let finished = matches!(
+            self.tx_status,
+            TransactionStatus::Idle | TransactionStatus::Success(_) | TransactionStatus::Error(_)
+        );
+        if finished || !owns {
             return;
         }
         let c = &self.colors;
         ui.add_space(10.0);
+        let mut stop_checking = false;
 
-        let mut copied_hash: Option<String> = None;
         match &self.tx_status {
-            TransactionStatus::Idle => {}
+            TransactionStatus::Idle
+            | TransactionStatus::Success(_)
+            | TransactionStatus::Error(_) => {}
             TransactionStatus::Building => log_line(
                 ui,
                 "[BUILD]",
@@ -157,36 +187,47 @@ impl App {
                     true,
                 );
                 // A Trezor signs on its own screen and a security key waits
-                // for a touch, so say where to look.
+                // for a touch, so say where to look. Indented to start under
+                // the message, so the tag column holds only tags.
+                let indent = log_line_dot_indent(ui, "[SIGN ]");
                 if matches!(
                     self.auth_method,
                     Some(qpv2_core::types::AuthMethod::Trezor { .. })
                 ) {
                     ui.add_space(4.0);
-                    device_waiting_line(ui, c, TREZOR_WAITING_TEXT);
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        device_waiting_line(ui, c, TREZOR_WAITING_TEXT);
+                    });
                 } else if matches!(
                     self.auth_method,
                     Some(qpv2_core::types::AuthMethod::Fido2 { .. })
                 ) {
                     ui.add_space(4.0);
-                    device_waiting_line(ui, c, FIDO2_WAITING_TEXT);
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        fido2_waiting_line(ui, c);
+                    });
                 }
             }
-            TransactionStatus::AwaitingCoSigners {
-                request,
-                signatures,
-                ..
-            } => log_line(
+            TransactionStatus::Signed { tx, .. } => log_line(
                 ui,
                 "[SIGN ]",
                 c.accent,
-                &format!(
-                    "Awaiting co-signers — {} of {} signatures collected.",
-                    signatures.len(),
-                    request.multisig_config.threshold
-                ),
+                match tx {
+                    ReviewTx::Ready(_) => "Signed, not sent. Broadcast or download it.",
+                    ReviewTx::NeedsSignatures(tx) if tx.signatures().is_empty() => {
+                        "Not signed: this wallet's keys aren't needed. Save the file for the \
+                         other signers."
+                    }
+                    ReviewTx::NeedsSignatures(_) => {
+                        "Signed, not sent: other signers still need to sign. Save the file for them."
+                    }
+                },
                 c.text,
-                true,
+                // Waiting on the user, for as long as they like: not work in
+                // progress, so no animation to keep redrawing.
+                false,
             ),
             TransactionStatus::Sending => log_line(
                 ui,
@@ -196,44 +237,82 @@ impl App {
                 c.text,
                 true,
             ),
-            TransactionStatus::Success(tx_hash) => {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("[ OK  ]")
-                            .font(label_font(10.0))
-                            .color(c.accent2),
-                    );
-                    ui.label(
-                        egui::RichText::new("Transaction sent")
-                            .size(11.5)
-                            .color(c.accent2),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "0x{}…{}",
-                            &tx_hash[..8],
-                            &tx_hash[tx_hash.len() - 8..]
-                        ))
-                        .size(11.5)
-                        .color(c.text_muted),
-                    );
-                    if ui
-                        .add(ghost_button(c, "COPY", egui::vec2(50.0, 20.0)))
-                        .clicked()
-                    {
-                        copied_hash = Some(format!("0x{}", tx_hash));
-                    }
-                });
-            }
-            TransactionStatus::Error(msg) => {
-                log_line(ui, "[ ERR ]", c.danger, msg, c.danger, false)
+            TransactionStatus::Uncertain { hash, .. } => {
+                let message = format!("Send result uncertain. Checking 0x{}...", hash);
+                stop_checking = log_line_with_stop(ui, c, "[SEND ]", c.warn, &message, "Stop");
             }
         }
 
-        if let Some(hash) = copied_hash {
-            ui.ctx().copy_text(hash);
-            self.status = Status::Info("Transaction hash copied!".to_string());
+        if stop_checking {
+            self.stop_checking_submission();
         }
+    }
+}
+
+/// Width the bottom bar keeps free to the right of a one-line status: its
+/// copy icon and the clock.
+const STATUS_BAR_RESERVED_W: f32 = 160.0;
+
+/// How long the copy icon shows a check mark after a click, in seconds.
+const COPIED_FLASH_SECS: f64 = 1.5;
+
+/// A small copy icon for `text`: two overlapping sheets, muted until
+/// hovered. A click turns it into a check mark for a moment, and the line it
+/// sits on stays as it was.
+pub(crate) fn copy_icon(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
+    // Keyed by the text, so a different message starts out unchecked.
+    let id = egui::Id::new(("copy_icon", text));
+    let now = ui.input(|i| i.time);
+    let copied_at = ui
+        .data(|d| d.get_temp::<f64>(id))
+        .filter(|t| now - t < COPIED_FLASH_SECS);
+
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Copy");
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+
+    // A 12 px glyph centred in the 16 px hit area.
+    let origin = rect.center() - egui::vec2(6.0, 6.0);
+    let at = |x: f32, y: f32| origin + egui::vec2(x, y);
+    let painter = ui.painter();
+    if let Some(t) = copied_at {
+        let check = egui::Stroke::new(1.4, colors.accent2);
+        painter.add(egui::Shape::line(
+            vec![at(1.5, 6.5), at(4.5, 9.5), at(10.5, 3.0)],
+            check,
+        ));
+        // Repaint when the flash ends, so the icon turns back on its own.
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(COPIED_FLASH_SECS - (now - t)));
+    } else {
+        let color = if response.hovered() {
+            colors.accent
+        } else {
+            colors.text_muted
+        };
+        let stroke = egui::Stroke::new(1.2, color);
+        // The back sheet: only the edges the front one leaves showing.
+        painter.add(egui::Shape::line(
+            vec![
+                at(4.0, 8.0),
+                at(0.5, 8.0),
+                at(0.5, 0.5),
+                at(8.0, 0.5),
+                at(8.0, 4.0),
+            ],
+            stroke,
+        ));
+        painter.rect_stroke(
+            egui::Rect::from_min_max(at(4.0, 4.0), at(11.5, 11.5)),
+            0.0,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -406,8 +485,9 @@ pub(crate) fn panel_frame(colors: &AppColors) -> egui::Frame {
         .inner_margin(14.0)
 }
 
-/// Pin a [`egui::ComboBox`]'s option list above the modal panel it was
-/// opened from.
+/// Pin a popup above the modal panel it was opened from: a
+/// [`egui::ComboBox`]'s option list, or any [`egui::Popup`] made from the
+/// response of the widget that opens it. `combo` is that widget's response.
 ///
 /// Fixing https://github.com/quantumpurse/quantum-purse-v2/issues/7
 ///
@@ -418,7 +498,7 @@ pub(crate) fn panel_frame(colors: &AppColors) -> egui::Frame {
 /// pass. Both layers must sit at `Order::Foreground`, which is where egui
 /// puts ComboBox popups.
 pub(crate) fn pin_popup_above_modal(ui: &egui::Ui, combo: &egui::Response) {
-    // Only dialogs need this. On the setup screen the form sits on the background layer,
+    // Only dialogs need this. On the Welcome screen the form sits on the background layer,
     // and egui forbids linking that to the dropdown's foreground layer (debug builds abort).
     if ui.layer_id().order != egui::Order::Foreground {
         return;
@@ -504,40 +584,32 @@ pub(crate) fn data_row_colored(
 
 /// Checkbox marking a mnemonic import as coming from the Quantum Purse
 /// v1 web wallet, which used a different single-sig address format.
-/// Shared by the setup screen and the import modal so the two entry
-/// points can never drift apart.
-pub(crate) fn v1_import_checkbox(ui: &mut egui::Ui, colors: &AppColors, checked: &mut bool) {
-    let w = colors.warn;
-    let (fill, stroke, label) = if *checked {
-        (
-            colors.warn_tint,
-            egui::Color32::from_rgba_unmultiplied(w.r(), w.g(), w.b(), 90),
-            colors.warn,
+/// Turns amber when checked, since it changes which addresses the wallet
+/// derives. Shown on the second step of the create / import form.
+pub(crate) fn v1_import_checkbox(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    checked: &mut bool,
+) -> egui::Response {
+    let label = if *checked { colors.warn } else { colors.text };
+    ui.scope(|ui| {
+        if *checked {
+            // Tint the checkmark to match; egui draws it with the
+            // interact-state fg_stroke.
+            let v = ui.visuals_mut();
+            v.widgets.inactive.fg_stroke.color = colors.warn;
+            v.widgets.hovered.fg_stroke.color = colors.warn;
+            v.widgets.active.fg_stroke.color = colors.warn;
+        }
+        ui.checkbox(
+            checked,
+            egui::RichText::new("I'm coming from Quantum Purse v1")
+                .size(11.5)
+                .color(label),
         )
-    } else {
-        (egui::Color32::TRANSPARENT, colors.border, colors.text)
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if *checked {
-                // Tint the checkmark to match; egui draws it with the
-                // interact-state fg_stroke.
-                let v = ui.visuals_mut();
-                v.widgets.inactive.fg_stroke.color = w;
-                v.widgets.hovered.fg_stroke.color = w;
-                v.widgets.active.fg_stroke.color = w;
-            }
-            ui.checkbox(
-                checked,
-                egui::RichText::new("User comes from the Quantum Purse V1 wallet.")
-                    .size(12.0)
-                    .color(label),
-            );
-        });
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 /// A wallet's type as its badges show it: the AUTH column on the Wallets
@@ -570,6 +642,171 @@ pub(crate) fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
+/// One QR module (square), in points: 3 pixels on a Retina screen. A CKB
+/// address (116 characters) makes a 45-module code, 53 modules with its
+/// border, so the code is about an 80-point square.
+const QR_MODULE: f32 = 1.5;
+/// The fewest screen pixels a module may take: below 2, a phone camera
+/// struggles to tell one module from the next.
+const QR_MODULE_MIN_PX: f32 = 2.0;
+/// Light modules around the code, the margin the QR standard asks for so a
+/// scanner can find its edges.
+const QR_BORDER: i32 = 4;
+
+/// The largest side of an address's QR thumbnail, in points: small enough
+/// for a 30-point table row, where it replaces a COPY button.
+const QR_THUMB_MAX: f32 = 24.0;
+
+/// A small copy of the address's QR code, for the end of a table row. It's
+/// drawn in the theme's colours, since a white square on every row would
+/// glare in the dark theme, so it isn't meant for scanning: hovering it shows
+/// the full-size code. The caller acts on a click.
+pub(crate) fn address_qr_thumb(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    address: &str,
+) -> egui::Response {
+    use egui::emath::GuiRounding;
+
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(QR_THUMB_MAX, QR_THUMB_MAX), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A code that can't be made leaves the square empty, and hovering it
+    // says why (see `show_address_qr`).
+    if let Ok(qr) = cached_qr(ui.ctx(), address) {
+        // A module is a whole number of screen pixels where that fits, so
+        // the code stays sharp: one pixel each on a Retina screen, where a
+        // 45-module address code is 22.5 points. On a non-Retina screen a
+        // pixel each doesn't fit, so a module shrinks under a pixel and blurs.
+        let ppp = ui.ctx().pixels_per_point();
+        let n = qr.size() as f32;
+        let px = (QR_THUMB_MAX * ppp / n).floor();
+        let module = if px >= 1.0 {
+            px / ppp
+        } else {
+            QR_THUMB_MAX / n
+        };
+        let side = n * module;
+        let origin = (rect.center() - egui::vec2(side, side) / 2.0).round_to_pixels(ppp);
+        let color = if response.hovered() {
+            colors.text
+        } else {
+            colors.text_muted
+        };
+        paint_qr_modules(ui.painter(), &qr, origin, module, color);
+    }
+    show_address_qr(&response, colors, address);
+    response
+}
+
+/// Shows the address's QR code while `response`, its thumbnail, is hovered.
+/// It opens above the thumbnail, not below where tooltips go: the pointer's
+/// arrow or hand hangs below its tip, so a code shown below would sit partly
+/// under the pointer. Its right edge lines up with the thumbnail's, which
+/// ends a row, so the code never runs off the window. The code is black on
+/// white whatever the theme, since scanners read dark on light most reliably.
+fn show_address_qr(response: &egui::Response, colors: &AppColors, address: &str) {
+    use egui::emath::GuiRounding;
+
+    egui::Popup::from_response(response)
+        .kind(egui::PopupKind::Tooltip)
+        .open(response.hovered())
+        .align(egui::RectAlign::TOP_END)
+        .gap(6.0)
+        .sense(egui::Sense::hover())
+        .show(|ui| {
+            let qr = match cached_qr(ui.ctx(), address) {
+                Ok(qr) => qr,
+                Err(e) => {
+                    ui.label(egui::RichText::new(format!("No QR code: {e}")).color(colors.danger));
+                    return;
+                }
+            };
+            // A module is a whole number of screen pixels, at least two, and
+            // the code starts on a pixel edge. Otherwise module edges blur
+            // into grey on displays scaled by, say, 1.5, which a code this
+            // small can't afford.
+            let ppp = ui.ctx().pixels_per_point();
+            let module = (QR_MODULE * ppp).round().max(QR_MODULE_MIN_PX) / ppp;
+            let n = qr.size();
+            let side = (n + 2 * QR_BORDER) as f32 * module;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let origin = rect.min.round_to_pixels(ppp);
+            let painter = ui.painter();
+            painter.rect_filled(
+                egui::Rect::from_min_size(origin, rect.size()),
+                0.0,
+                egui::Color32::WHITE,
+            );
+            let border = QR_BORDER as f32 * module;
+            paint_qr_modules(
+                painter,
+                &qr,
+                origin + egui::vec2(border, border),
+                module,
+                egui::Color32::BLACK,
+            );
+        });
+}
+
+/// Paints `qr`'s dark modules, `module` points each, from `origin`. Each
+/// row's dark modules are painted as runs, one rectangle per run, so
+/// neighbouring squares meet without hairline seams between them.
+fn paint_qr_modules(
+    painter: &egui::Painter,
+    qr: &qrcodegen::QrCode,
+    origin: egui::Pos2,
+    module: f32,
+    color: egui::Color32,
+) {
+    let n = qr.size();
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if !qr.get_module(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && qr.get_module(x, y) {
+                x += 1;
+            }
+            let min = origin + egui::vec2(start as f32 * module, y as f32 * module);
+            let size = egui::vec2((x - start) as f32 * module, module);
+            painter.rect_filled(egui::Rect::from_min_size(min, size), 0.0, color);
+        }
+    }
+}
+
+/// An address's QR code, or why it couldn't be made into one.
+type QrResult = Result<Arc<qrcodegen::QrCode>, String>;
+
+/// Each address's QR code, filed under the address itself: a lookup compares
+/// the whole address, so a code is only ever found for the address it was
+/// made from. The type is private, so only `cached_qr` can put a code in.
+#[derive(Clone, Default)]
+struct QrCodes(HashMap<String, QrResult>);
+
+/// `address` as a QR code, encoded the first time it's asked for and kept in
+/// memory for the session, never saved. Every row paints its thumbnail every
+/// frame, and one encoding takes about 0.4 ms in a release build, 3 ms in a
+/// debug one, too slow to repeat for every row. A code takes about 2 KB.
+fn cached_qr(ctx: &egui::Context, address: &str) -> QrResult {
+    ctx.data_mut(|d| {
+        let codes = &mut d
+            .get_temp_mut_or_default::<QrCodes>(egui::Id::new("address-qr-codes"))
+            .0;
+        if let Some(qr) = codes.get(address) {
+            return qr.clone();
+        }
+        let qr = qrcodegen::QrCode::encode_text(address, qrcodegen::QrCodeEcc::Medium)
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        codes.insert(address.to_owned(), qr.clone());
+        qr
+    })
+}
+
 /// What a hold button did this frame.
 pub(crate) struct Hold {
     /// How far through the hold the press is, 0 to 1; 0 when not held.
@@ -582,9 +819,10 @@ pub(crate) struct Hold {
 
 /// Ghost button in `color` that fires only after being held for
 /// `hold_secs`, by pointer or by Space or Enter while it has keyboard
-/// focus; a flat progress fill sweeps across while held, so the gesture is
-/// visible at all times. `id` keys the press timer and must be unique per
-/// button.
+/// focus. It doesn't show the progress itself: the caller does, so the
+/// gesture is visible at all times, with `paint_hold_fill` or a drawing of
+/// its own over `Hold::rect`. `id` keys the press timer and must be unique
+/// per button.
 pub(crate) fn hold_button(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -659,12 +897,6 @@ pub(crate) fn hold_button(
         }
         let start = press_start.unwrap_or(now);
         hold.progress = ((now - start) / hold_secs).clamp(0.0, 1.0) as f32;
-        let r = resp.rect;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(r.min, egui::vec2(r.width() * hold.progress, r.height())),
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60),
-        );
         if hold.progress >= 1.0 {
             hold.fired = true;
             ui.ctx().memory_mut(|m| {
@@ -678,6 +910,20 @@ pub(crate) fn hold_button(
         ui.ctx().memory_mut(|m| m.data.remove::<f64>(id));
     }
     hold
+}
+
+/// A hold button's flat progress fill: `hold.progress` of the button from
+/// the left, in `color`. Paint it right after `hold_button`.
+pub(crate) fn paint_hold_fill(ui: &egui::Ui, hold: &Hold, color: egui::Color32) {
+    if hold.progress <= 0.0 {
+        return;
+    }
+    let r = hold.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(r.min, egui::vec2(r.width() * hold.progress, r.height())),
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60),
+    );
 }
 
 /// Primary action button: solid accent fill, near-black uppercase
@@ -716,6 +962,58 @@ pub(crate) fn ghost_button(
     .min_size(size)
 }
 
+/// Tiny uppercase label above a wrapped mono value — used for long
+/// addresses that don't fit a label/value row. A warning is drawn in red.
+pub(crate) fn detail_field(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    label: &str,
+    value: &str,
+    is_warning: bool,
+) {
+    let (label_color, value_color) = if is_warning {
+        (colors.danger, colors.danger)
+    } else {
+        (colors.text_muted, colors.text)
+    };
+    ui.label(
+        egui::RichText::new(label)
+            .font(label_font(9.0))
+            .color(label_color),
+    );
+    ui.label(egui::RichText::new(value).size(11.0).color(value_color));
+    ui.add_space(6.0);
+}
+
+const SYNC_CELL_W: f32 = 6.0;
+const SYNC_CELL_GAP: f32 = 2.0;
+
+/// Width of a sync meter of `cells` cells.
+pub(crate) fn sync_meter_width(cells: usize) -> f32 {
+    cells as f32 * (SYNC_CELL_W + SYNC_CELL_GAP) - SYNC_CELL_GAP
+}
+
+/// Segmented sync meter (htop idiom) filling `rect`, `cells` cells wide: the
+/// share `pct` of them lit in `fill`, the rest in `off`.
+pub(crate) fn paint_sync_meter(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    cells: usize,
+    pct: f32,
+    fill: egui::Color32,
+    off: egui::Color32,
+) {
+    let lit = ((pct * cells as f32).round() as usize).min(cells);
+    for cell in 0..cells {
+        let x = rect.left() + cell as f32 * (SYNC_CELL_W + SYNC_CELL_GAP);
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            egui::vec2(SYNC_CELL_W, rect.height()),
+        );
+        painter.rect_filled(cell_rect, 0.0, if cell < lit { fill } else { off });
+    }
+}
+
 /// Breathing status dot: alpha oscillates slowly around full strength.
 /// Pass `urgent` to double the breathing rate (e.g. offline/red).
 pub(crate) fn breathing_dot(
@@ -742,12 +1040,11 @@ pub(crate) const TREZOR_WAITING_TEXT: &str = "Follow the instructions on your Tr
 
 /// What a pending security-key setup or new account asks of the user. Shared
 /// by wallet setup and the accounts panel.
-pub(crate) const FIDO2_WAITING_TEXT: &str =
-    "Touch your security key when it blinks, or follow its screen.";
+pub(crate) const FIDO2_WAITING_TEXT: &str = "Touch your blinking FIDO2 key, or follow its screen.";
 
 /// The line shown under the create buttons while a Trezor connect or a
 /// security-key setup waits on the device, which is where the user has to
-/// act; `text` says what to do there. Used by the setup screen and the New
+/// act; `text` says what to do there. Used by the Welcome screen and the New
 /// Wallet dialog, by the accounts panel while a new account waits, and by
 /// the transaction log while a Trezor signature is pending.
 pub(crate) fn device_waiting_line(ui: &mut egui::Ui, colors: &AppColors, text: &str) {
@@ -768,22 +1065,64 @@ pub(crate) fn device_waiting_line(ui: &mut egui::Ui, colors: &AppColors, text: &
     });
 }
 
-/// Blinking block cursor (1.2Hz square wave), the terminal idiom used
-/// beside active titles and prompts.
-pub(crate) fn blinking_cursor(
-    painter: &egui::Painter,
-    left_center: egui::Pos2,
-    height: f32,
-    color: egui::Color32,
-    t: f32,
-) {
-    if (t * 1.2).fract() < 0.55 {
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(left_center.x, left_center.y - height / 2.0),
-            egui::vec2(height * 0.55, height),
+/// The waiting line for a security-key request, ending in a small red ✕
+/// that stops the key's wait. It appears only while the key itself waits;
+/// the PIN dialog before that has its own. A key has no screen to decline
+/// on, so without this the only ways out would be the key's own timeout or
+/// unplugging it.
+pub(crate) fn fido2_waiting_line(ui: &mut egui::Ui, colors: &AppColors) {
+    ui.horizontal(|ui| {
+        device_waiting_line(ui, colors, FIDO2_WAITING_TEXT);
+        if !keychain::fido2::cancellable() {
+            return;
+        }
+        ui.add_space(4.0);
+        if stop_cross(ui, colors, "Cancel") {
+            if let Err(e) = keychain::fido2::cancel() {
+                tracing::error!("{}", e);
+            }
+        }
+    });
+}
+
+/// A small red ✕ for a line's stop action, with `hover` as its tooltip.
+/// Returns whether it was clicked.
+///
+/// A hairline glyph in a 16 px hit area, like the copy icon, rather than a
+/// framed button, which read as a second main action beside the panel's
+/// own. Always red: it is the line's stop action. A faint red square behind
+/// it on hover says it can be clicked.
+pub(crate) fn stop_cross(ui: &mut egui::Ui, colors: &AppColors, hover: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+    let red = colors.danger;
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(red.r(), red.g(), red.b(), 32),
         );
-        painter.rect_filled(rect, 0.0, color);
     }
+    let stroke = egui::Stroke::new(1.4, red);
+    let centre = rect.center();
+    let arm = 4.0;
+    ui.painter().line_segment(
+        [
+            centre + egui::vec2(-arm, -arm),
+            centre + egui::vec2(arm, arm),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            centre + egui::vec2(-arm, arm),
+            centre + egui::vec2(arm, -arm),
+        ],
+        stroke,
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
 }
 
 /// Bloomberg-style change flash: remembers `value` under `id` and
@@ -853,6 +1192,23 @@ pub(crate) fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Co
     )
 }
 
+/// How far to indent a `device_waiting_line` so its dot sits under the live
+/// dot of a `log_line` tagged `tag`: the tag's width and the gap after it,
+/// plus 1 px because the log line's dot box is 12 px wide and the waiting
+/// line's is 10.
+fn log_line_dot_indent(ui: &egui::Ui, tag: &str) -> f32 {
+    let tag_w = ui
+        .painter()
+        .layout_no_wrap(
+            tag.to_string(),
+            label_font(10.0),
+            egui::Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    tag_w + ui.spacing().item_spacing.x + 1.0
+}
+
 /// One terminal log line: `[TAG ] message`, with an optional breathing
 /// dot for in-flight states.
 fn log_line(
@@ -866,22 +1222,78 @@ fn log_line(
     // Top-aligned so the tag hugs the first line when a long message
     // (e.g. a node rejection) wraps onto several lines.
     ui.horizontal_top(|ui| {
-        ui.label(
-            egui::RichText::new(tag)
-                .font(label_font(10.0))
-                .color(tag_color),
-        );
-        if live {
-            let t = ui.input(|i| i.time) as f32;
-            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            breathing_dot(ui.painter(), r.center(), tag_color, t, false);
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
-        }
+        log_line_tag(ui, tag, tag_color, live);
         // Wrap instead of running off-screen: the user must be able to
         // read the entire error.
         ui.add(egui::Label::new(egui::RichText::new(msg).size(11.5).color(msg_color)).wrap());
     });
+}
+
+/// A live `log_line` on one line, never wrapped, with a red ✕
+/// (`stop_cross`) right after its message, `hover` as the ✕'s tooltip.
+/// Returns whether the ✕ was clicked. For a message that must stay in one
+/// piece, such as a full transaction hash, and is short enough to fit the
+/// window's minimum width.
+fn log_line_with_stop(
+    ui: &mut egui::Ui,
+    colors: &AppColors,
+    tag: &str,
+    tag_color: egui::Color32,
+    msg: &str,
+    hover: &str,
+) -> bool {
+    ui.horizontal_top(|ui| {
+        log_line_tag(ui, tag, tag_color, true);
+        ui.add(egui::Label::new(egui::RichText::new(msg).size(11.5).color(colors.text)).extend());
+        stop_cross(ui, colors, hover)
+    })
+    .inner
+}
+
+/// The `[TAG ]` that starts a log line, followed by a breathing dot when
+/// `live`.
+fn log_line_tag(ui: &mut egui::Ui, tag: &str, tag_color: egui::Color32, live: bool) {
+    ui.label(
+        egui::RichText::new(tag)
+            .font(label_font(10.0))
+            .color(tag_color),
+    );
+    if live {
+        let t = ui.input(|i| i.time) as f32;
+        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+        breathing_dot(ui.painter(), r.center(), tag_color, t, false);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `text` part-way between noise and legible, for the dashboard's decode
+/// switch: `decode_progress` runs from 0 (all noise) to 1 (plain text), and
+/// each character reads once it passes its own point between 0.1 and 0.9.
+/// Until then it is a noise glyph that changes with `tick`. Spaces stay, and
+/// the fonts are monospace, so the text keeps its width throughout.
+pub(crate) fn decode_text(text: &str, decode_progress: f32, tick: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    const NOISE: &[u8] = b"~!@#$%^&*_+,.<>?;':";
+    if decode_progress >= 1.0 {
+        return text.to_string();
+    }
+    // A fixed 0-to-1 value per character, the same every frame.
+    let unit = |i: usize, salt: u64| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text, i, salt).hash(&mut h);
+        (h.finish() % 10_000) as f32 / 10_000.0
+    };
+    text.chars()
+        .enumerate()
+        .map(|(i, ch)| {
+            if ch == ' ' || decode_progress > 0.1 + 0.8 * unit(i, 0) {
+                ch
+            } else {
+                NOISE[(unit(i, tick + 1) * NOISE.len() as f32) as usize % NOISE.len()] as char
+            }
+        })
+        .collect()
 }
 
 /// A compact trend chart: a single gradient area line coloured by its
@@ -891,8 +1303,9 @@ fn log_line(
 /// change (signed CKB delta, percent, and the window's start date) and a
 /// clean endpoint dot marks the latest value. No axes, gridlines, or
 /// per-point markers; the trend and the one callout sentence carry the
-/// whole story. Shared by the dashboard's balance history and the
-/// Networks screen's QR-adoption (TVL) chart.
+/// whole story. Shared by the dashboard's balance history and its
+/// QR-adoption (TVL) chart.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_trend_chart(
     ui: &mut egui::Ui,
     colors: &AppColors,
@@ -900,26 +1313,48 @@ pub(crate) fn draw_trend_chart(
     height: f32,
     placeholder: &str,
     hover: &str,
+    // The dashboard's switch animation: 0 is all noise with the chart blank,
+    // 1 is plain. In between, the plot is drawn that much of its width from
+    // the left, and its text settles out of noise tinted toward the signal
+    // color (see `decode_text`). 1.0 when nothing is switching.
+    decode_progress: f32,
+    // Paints the whole chart this one color in place of the trend's green,
+    // red or cyan, which None keeps. The arrow and sign still give the
+    // direction.
+    color_override: Option<egui::Color32>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
     );
     resp.on_hover_text(hover);
+    // New noise glyphs every 45 ms rather than every frame.
+    let tick = (ui.input(|i| i.time) / 0.045) as u64;
+    // Text in noise drifts toward the signal color, as if taken over.
+    let noise_tint = |c: egui::Color32| lerp_color(c, colors.signal, 1.0 - decode_progress);
 
     if series.len() < 2 {
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            placeholder,
+            decode_text(placeholder, decode_progress, tick),
             label_font(8.5),
-            colors.text_muted,
+            noise_tint(colors.text_muted),
         );
         return;
     }
 
     let t = ui.input(|i| i.time) as f32;
     let painter = ui.painter();
+    // The plot is cut off at `decode_progress` of its width; the callout
+    // isn't.
+    let plot_painter = painter.with_clip_rect(egui::Rect::from_min_max(
+        rect.left_top() - egui::vec2(8.0, 8.0),
+        egui::pos2(
+            rect.left() - 8.0 + (rect.width() + 16.0) * decode_progress,
+            rect.bottom() + 8.0,
+        ),
+    ));
 
     // The callout claims a header band; the trace takes the rest. The
     // right inset reserves room for the endpoint dot's halo so it never
@@ -959,6 +1394,7 @@ pub(crate) fn draw_trend_chart(
         std::cmp::Ordering::Less => (colors.danger, "\u{2212}", false),
         std::cmp::Ordering::Equal => (colors.accent, "", true),
     };
+    let dir = color_override.unwrap_or(dir);
     let delta = curr_v.abs_diff(first_v);
     let tint = |alpha: u8| egui::Color32::from_rgba_unmultiplied(dir.r(), dir.g(), dir.b(), alpha);
 
@@ -976,25 +1412,25 @@ pub(crate) fn draw_trend_chart(
         mesh.add_triangle(i, i + 1, i + 2);
         mesh.add_triangle(i, i + 2, i + 3);
     }
-    painter.add(egui::Shape::mesh(mesh));
+    plot_painter.add(egui::Shape::mesh(mesh));
     // Baseline hairline grounds the fill.
-    painter.hline(
+    plot_painter.hline(
         plot.x_range(),
         plot.bottom(),
         egui::Stroke::new(1.0, colors.border),
     );
 
     // ── Trace: a soft bloom beneath a crisp stroke. ──
-    painter.add(egui::Shape::line(
+    plot_painter.add(egui::Shape::line(
         points.clone(),
         egui::Stroke::new(4.0, tint(22)),
     ));
-    painter.add(egui::Shape::line(points, egui::Stroke::new(1.0, dir)));
+    plot_painter.add(egui::Shape::line(points, egui::Stroke::new(1.0, dir)));
 
     // ── Endpoint: a clean dot with a gently breathing halo at "now". ──
     let breath = 0.6 + 0.4 * (t * 1.4).sin();
-    painter.circle_filled(last_point, 6.5, tint((70.0 * breath / 3.0) as u8));
-    painter.circle_filled(last_point, 3.0, dir);
+    plot_painter.circle_filled(last_point, 6.5, tint((70.0 * breath / 3.0) as u8));
+    plot_painter.circle_filled(last_point, 3.0, dir);
     ui.ctx().request_repaint_after(Duration::from_millis(50));
 
     // ── Callout: a painted ▲/▼ (font-independent), the signed CKB delta
@@ -1019,16 +1455,24 @@ pub(crate) fn draw_trend_chart(
                 egui::pos2(x + 8.0, ccy - 3.0),
             ]
         };
-        painter.add(egui::Shape::convex_polygon(tri, dir, egui::Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(
+            tri,
+            noise_tint(dir),
+            egui::Stroke::NONE,
+        ));
         x += 13.0;
     }
     let (d_int, d_frac) = ckb_split(delta);
     let r = painter.text(
         egui::pos2(x, ccy),
         egui::Align2::LEFT_CENTER,
-        format!("{}{}.{} CKB", sign, d_int, &d_frac[..1]),
+        decode_text(
+            &format!("{}{}.{} CKB", sign, d_int, &d_frac[..1]),
+            decode_progress,
+            tick,
+        ),
         label_font(10.5),
-        dir,
+        noise_tint(dir),
     );
     x = r.right() + 10.0;
     // Percent, when the baseline is non-zero and the figure stays sane.
@@ -1038,9 +1482,10 @@ pub(crate) fn draw_trend_chart(
             let r = painter.text(
                 egui::pos2(x, ccy),
                 egui::Align2::LEFT_CENTER,
-                format!("{}{:.1}%", sign, pct),
+                decode_text(&format!("{}{:.1}%", sign, pct), decode_progress, tick),
                 label_font(10.5),
-                dir.gamma_multiply(0.85),
+                // Tinted before fading: `lerp_color` takes opaque colors.
+                noise_tint(dir).gamma_multiply(0.85),
             );
             x = r.right() + 10.0;
         }
@@ -1056,9 +1501,9 @@ pub(crate) fn draw_trend_chart(
         painter.text(
             egui::pos2(x, ccy),
             egui::Align2::LEFT_CENTER,
-            since,
+            decode_text(&since, decode_progress, tick),
             label_font(8.5),
-            colors.text_muted,
+            noise_tint(colors.text_muted),
         );
     }
 }

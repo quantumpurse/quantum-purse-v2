@@ -1,11 +1,12 @@
 //! App chrome (telemetry strip, module rail, status line) and the
-//! Setup and cover screens.
+//! Welcome and cover screens.
 
-use crate::types::{label_font, Status, Tab};
+use crate::palette;
+use crate::types::{label_font, Status, Tab, TransactionStatus};
 use crate::ui::cover::{draw_cover, letters_bottom, reserve_stage, restart_cover};
 use crate::ui::utils::{
-    blinking_cursor, breathing_dot, draw_qp_logo_chip, ghost_button, hold_button, panel_frame,
-    value_flash,
+    breathing_dot, draw_qp_logo_chip, ghost_button, hold_button, paint_sync_meter, panel_frame,
+    sync_meter_width, value_flash,
 };
 use crate::ui::wallet_modal::WALLET_FORM_W;
 use crate::App;
@@ -18,6 +19,8 @@ const TELEMETRY_H: f32 = 38.0;
 const STATUSLINE_H: f32 = 26.0;
 /// Width of the left module rail.
 const RAIL_W: f32 = 138.0;
+/// Side of a module's icon in the rail.
+const RAIL_ICON: f32 = 18.0;
 /// Width of a telemetry segment's dropdown caret, glyph plus its 2px offset.
 /// The carets are decoration only — the segment beside each one is the click
 /// target — but the wallet's sits in a right-to-left layout with nothing to its
@@ -100,19 +103,24 @@ impl App {
                             Tab::Dashboard => self.show_dashboard_tab(ui),
                             Tab::Transfer => self.show_transfer_tab(ui),
                             Tab::DaoOperations => self.show_dao_tab(ui),
-                            Tab::NodeManager => self.show_node_manager_tab(ui),
                             Tab::Accounts => self.show_accounts_tab(ui),
                             Tab::Multisig => self.show_multisig_tab(ui),
                             Tab::Wallets => self.show_wallets_tab(ui),
+                            Tab::Settings => self.show_settings_tab(ui),
                         }
                     });
             });
     }
 
-    /// Number keys 1–7 switch modules when no text field is focused and no
-    /// device task is waiting on the user (see `device_task_in_flight`).
+    /// Number keys 1–7 switch modules when no text field is focused, no
+    /// device task is waiting on the user (see `device_task_in_flight`), and
+    /// no signed transaction waits in the review dialog, which stays on the
+    /// screen it was made on.
     fn handle_module_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|m| m.focused().is_some()) || self.device_task_in_flight() {
+        if ctx.memory(|m| m.focused().is_some())
+            || self.device_task_in_flight()
+            || matches!(self.tx_status, TransactionStatus::Signed { .. })
+        {
             return;
         }
         const KEYS: [egui::Key; 7] = [
@@ -146,7 +154,7 @@ impl App {
 
             self.draw_ident_block(ui);
             self.strip_divider(ui);
-            self.draw_node_segment(ui, t);
+            self.draw_sync_segment(ui, t);
             self.strip_divider(ui);
             self.draw_tip_block(ui);
             // Draws its own leading divider, and only when peers are reported.
@@ -170,26 +178,15 @@ impl App {
         );
     }
 
-    /// Node segment — clickable, opens the node selector.
-    fn draw_node_segment(&mut self, ui: &mut egui::Ui, t: f32) {
-        let c_muted = self.colors.text_muted;
-        let node_name = match self.qp_client.config().node_type {
-            NodeType::PublicRpc => "REMOTE",
-            NodeType::LightClient => "LIGHT",
-            NodeType::FullNode => "FULL",
-        };
-        let network = match self.qp_client.config().network {
-            ckb_node::NetworkType::Mainnet => "MAIN",
-            ckb_node::NetworkType::Testnet => "TEST",
-        };
-        let network_color = if self.qp_client.is_mainnet() {
-            self.colors.accent
-        } else {
-            self.colors.warn
-        };
-        // A foreign node on the port is named as what it is, and the
-        // selector is locked: the network it would offer to change is not
-        // the one the wallet is reading from. See `foreign_node`.
+    /// Sync segment: the node's status dot, a compact sync meter with its
+    /// percentage, and the network. A click opens the Settings tab, where the
+    /// node and the network are chosen.
+    fn draw_sync_segment(&mut self, ui: &mut egui::Ui, t: f32) {
+        /// Half the Settings page's meter.
+        const CELLS: usize = 10;
+
+        // A foreign node on the port is named as what it is: the network
+        // shown is the one the wallet is reading from. See `foreign_node`.
         let foreign_node = self.foreign_node();
         let online = self.node_status.online;
         let dot_color = if foreign_node.is_some() {
@@ -199,23 +196,7 @@ impl App {
         } else {
             self.colors.danger
         };
-
-        // Sync percentage rides along for local backends — this is
-        // its home; the Networks tab's backend cards show state only.
-        // Green once fully synced, accent while catching up.
-        let node_type = self.qp_client.config().node_type;
-        let sync_suffix = if online && node_type != NodeType::PublicRpc {
-            let pct = self.sync_pct(node_type);
-            let color = if pct >= 0.999 {
-                self.colors.accent2
-            } else {
-                self.colors.accent
-            };
-            Some((format!("{:.1}%", pct * 100.0), color))
-        } else {
-            None
-        };
-        let node_text = match &foreign_node {
+        let network_text = match &foreign_node {
             Some((backend, network)) => {
                 let backend = match backend {
                     NodeType::LightClient => "LIGHT",
@@ -229,59 +210,92 @@ impl App {
                 };
                 format!("FOREIGN {} {}", backend, network)
             }
-            None => format!("{} / {}", node_name, network),
+            None => match self.qp_client.config().network {
+                ckb_node::NetworkType::Mainnet => "MAIN".to_string(),
+                ckb_node::NetworkType::Testnet => "TEST".to_string(),
+            },
         };
-        let seg = self.strip_segment(
-            ui,
-            "NODE",
-            &node_text,
-            sync_suffix.as_ref().map(|(s, c)| (s.as_str(), *c)),
-            Some((dot_color, !online && foreign_node.is_none())),
-            t,
-        );
-        if foreign_node.is_some() {
-            // No dropdown: the Networks tab is where the foreign node is
-            // explained and where the way out (another node type) lives.
-            if seg.clicked() && !self.device_task_in_flight() {
-                self.active_tab = Tab::NodeManager;
-            }
-            seg.on_hover_text(
-                "Another process holds this node's port, so QPV2 is reading that node \
-                 instead of running its own. Click to open the Networks tab.",
-            );
-            ui.add_space(10.0);
-            self.node_selector_open = false;
-            if !online {
-                ui.ctx().request_repaint();
-            }
-            return;
+        // No meter while offline, or for a remote node that doesn't answer
+        // the sync query. Green once fully synced, accent while catching up.
+        let node_type = self.qp_client.config().node_type;
+        let known = node_type != NodeType::PublicRpc || self.node_status.sync_state.is_some();
+        let sync = (online && known).then(|| {
+            let pct = self.sync_pct(node_type);
+            let color = if pct >= 0.999 {
+                self.colors.accent2
+            } else {
+                self.colors.accent
+            };
+            (pct, format!("{:.1}%", pct * 100.0), color)
+        });
+
+        const LABEL_W: f32 = 24.0;
+        const DOT_W: f32 = 12.0;
+        const GAP: f32 = 6.0;
+        let text_w = |text: &str| text.len() as f32 * 7.2;
+        let meter_w = sync_meter_width(CELLS);
+        let sync_w = sync.as_ref().map_or(0.0, |(_, pct_text, _)| {
+            meter_w + GAP + text_w(pct_text) + GAP
+        });
+        let w = LABEL_W + 4.0 + DOT_W + sync_w + text_w(&network_text) + 10.0;
+        // A click opens Settings, but not while a device task waits on the
+        // user (see `device_task_in_flight`), so it doesn't look clickable then.
+        let locked = self.device_task_in_flight();
+        let (rect, seg) =
+            ui.allocate_exact_size(egui::vec2(w, TELEMETRY_H - 10.0), egui::Sense::click());
+        let painter = ui.painter();
+        if seg.hovered() && !locked {
+            painter.rect_filled(rect, 0.0, self.colors.accent_tint);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui.painter().text(
-            seg.rect.right_center() + egui::vec2(2.0, 2.0),
+
+        let y = rect.center().y;
+        let mut x = rect.left() + 2.0;
+        painter.text(
+            egui::pos2(x, y),
             egui::Align2::LEFT_CENTER,
-            "▾",
-            egui::FontId::proportional(16.0),
-            c_muted,
+            "SYNC",
+            label_font(9.0),
+            self.colors.text_muted,
         );
-        ui.add_space(10.0);
-        self.node_selector_rect = Some(seg.rect);
-        if seg.clicked() {
-            self.node_selector_open = !self.node_selector_open;
-            self.wallet_selector_open = false;
-            self.device_popup_open = false;
-            if self.node_selector_open {
-                let cfg = self.qp_client.config();
-                self.network = cfg.network;
-                self.node_type = cfg.node_type;
-            }
+        x += LABEL_W + 4.0;
+        let urgent = !online && foreign_node.is_none();
+        breathing_dot(painter, egui::pos2(x + 3.0, y), dot_color, t, urgent);
+        x += DOT_W;
+        if let Some((pct, pct_text, color)) = &sync {
+            let meter = egui::Rect::from_min_size(egui::pos2(x, y - 4.5), egui::vec2(meter_w, 9.0));
+            paint_sync_meter(painter, meter, CELLS, *pct, *color, self.colors.border);
+            x += meter_w + GAP;
+            painter.text(
+                egui::pos2(x, y),
+                egui::Align2::LEFT_CENTER,
+                pct_text,
+                egui::FontId::proportional(11.5),
+                *color,
+            );
+            x += text_w(pct_text) + GAP;
         }
-        // Recolor of the network half happens via badge color below
-        // the generic segment; repaint while offline so the dot
-        // breathes.
+        painter.text(
+            egui::pos2(x, y),
+            egui::Align2::LEFT_CENTER,
+            &network_text,
+            egui::FontId::proportional(11.5),
+            self.colors.text,
+        );
+
+        if seg.clicked() && !locked {
+            self.active_tab = Tab::Settings;
+        }
+        seg.on_hover_text(if foreign_node.is_some() {
+            "Another process holds this node's port, so QPV2 is reading that node \
+             instead of running its own. Click to open the Settings tab."
+        } else {
+            "Click to open the Settings tab, where the node and the network are chosen."
+        });
+        // Repaint while offline so the dot breathes.
         if !online {
             ui.ctx().request_repaint();
         }
-        let _ = network_color;
     }
 
     /// Tip block, flashing bright on each new block.
@@ -342,18 +356,19 @@ impl App {
             if ui.add_enabled(!locked, hide).clicked() {
                 self.hide_wallet();
             }
+            self.draw_theme_toggle(ui);
             ui.add_space(10.0);
 
             let wallet_text = self.wallet_name.to_uppercase();
-            // Dropdown arrow, mirroring the node selector's. RTL
+            // Dropdown arrow, mirroring the device segment's. RTL
             // flow: allocated before the segment so it renders to
             // the segment's right, clear of the LOCK button.
             //
-            // Unlike the other two this arrow is a real allocation, because
+            // Unlike the device's this arrow is a real allocation, because
             // RTL leaves no room to its right to paint into. That means
             // egui's 8px item spacing lands between it and the label, which
-            // is what made this gap the widest of the three. Scoped to zero
-            // so the caret sits the same 2px off the label as the others,
+            // is what made this gap the wider of the two. Scoped to zero
+            // so the caret sits the same 2px off the label as the other,
             // without disturbing the LOCK gap or the right margin outside.
             let seg = ui
                 .scope(|ui| {
@@ -369,21 +384,58 @@ impl App {
                         egui::FontId::proportional(16.0),
                         c_muted,
                     );
-                    self.strip_segment(ui, "WALLET", &wallet_text, None, None, t)
+                    self.strip_segment(ui, "WALLET", &wallet_text, None, t)
                 })
                 .inner;
             self.wallet_selector_rect = Some(seg.rect);
             if seg.clicked() {
                 self.wallet_selector_open = !self.wallet_selector_open;
-                self.node_selector_open = false;
                 self.device_popup_open = false;
             }
         });
     }
 
+    /// Square button that steps through the palette options Settings offers,
+    /// LIGHT, DARK and SYSTEM, and shows the one in use: a sun, a moon, or a
+    /// half-filled circle. Hand-picked colors are none of them: they show a
+    /// sun or a moon by their background, and a click goes to SYSTEM, the
+    /// default.
+    fn draw_theme_toggle(&mut self, ui: &mut egui::Ui) {
+        let chosen = palette::chosen_palette(&self.colors, self.follow_system);
+        let (icon, hover) = match chosen {
+            Some(0) => (ThemeIcon::Sun, "Light theme. Click for dark."),
+            Some(1) => (ThemeIcon::Moon, "Dark theme. Click for system."),
+            Some(_) => (ThemeIcon::System, "System theme. Click for light."),
+            None => {
+                let bg = self.colors.bg;
+                let light = palette::contrast(bg, egui::Color32::BLACK)
+                    > palette::contrast(bg, egui::Color32::WHITE);
+                let icon = if light {
+                    ThemeIcon::Sun
+                } else {
+                    ThemeIcon::Moon
+                };
+                (icon, "Custom colors. Click for system.")
+            }
+        };
+        let button = ui
+            .add(ghost_button(&self.colors, "", egui::vec2(22.0, 22.0)))
+            .on_hover_text(hover);
+        let icon_rect = egui::Rect::from_center_size(button.rect.center(), egui::vec2(14.0, 14.0));
+        paint_theme_icon(ui.painter(), icon_rect, self.colors.accent, icon);
+        if button.clicked() {
+            let next = palette::next_palette(chosen);
+            let (colors, follow_system) = palette::palette_option(ui.ctx(), next);
+            self.colors = colors;
+            self.follow_system = follow_system;
+            crate::apply_visuals(ui.ctx(), &colors);
+            self.save_colors();
+        }
+    }
+
     /// Trezor link segment — only for device-backed wallets.
     ///
-    /// Speaks the same grammar as the node segment beside it: breathing dot,
+    /// Speaks the same grammar as the sync segment beside it: breathing dot,
     /// condensed label, clickable. It reports *availability*, not readiness —
     /// whether the device is unlocked cannot be known without starting a
     /// handshake, which would prompt the user and so cannot be polled.
@@ -420,7 +472,7 @@ impl App {
             ),
         };
 
-        let seg = self.strip_segment(ui, "TREZOR", value, None, Some((dot_color, urgent)), t);
+        let seg = self.strip_segment(ui, "TREZOR", value, Some((dot_color, urgent)), t);
         ui.painter().text(
             seg.rect.right_center() + egui::vec2(2.0, 2.0),
             egui::Align2::LEFT_CENTER,
@@ -435,7 +487,6 @@ impl App {
         self.device_popup_rect = Some(seg.rect);
         if seg.clicked() {
             self.device_popup_open = !self.device_popup_open;
-            self.node_selector_open = false;
             self.wallet_selector_open = false;
         }
         if urgent || connecting {
@@ -451,15 +502,13 @@ impl App {
         ui: &mut egui::Ui,
         label: &str,
         value: &str,
-        suffix: Option<(&str, egui::Color32)>,
         dot: Option<(egui::Color32, bool)>,
         t: f32,
     ) -> egui::Response {
         let label_w = label.len() as f32 * 6.0;
         let value_w = value.len() as f32 * 7.2;
-        let suffix_w = suffix.map_or(0.0, |(s, _)| s.len() as f32 * 7.2 + 6.0);
         let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
-        let w = label_w + dot_w + value_w + suffix_w + 10.0;
+        let w = label_w + dot_w + value_w + 10.0;
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(w, TELEMETRY_H - 10.0), egui::Sense::click());
         let painter = ui.painter();
@@ -488,22 +537,13 @@ impl App {
             );
             x += dot_w;
         }
-        let value_rect = painter.text(
+        painter.text(
             egui::pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             value,
             egui::FontId::proportional(11.5),
             self.colors.text,
         );
-        if let Some((text, color)) = suffix {
-            painter.text(
-                egui::pos2(value_rect.right() + 6.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                text,
-                egui::FontId::proportional(11.5),
-                color,
-            );
-        }
 
         response
     }
@@ -532,7 +572,7 @@ impl App {
                             .color(self.colors.text_muted),
                     );
                 }
-                _ => self.show_status(ui),
+                _ => self.show_status(ui, true),
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -546,10 +586,9 @@ impl App {
         });
     }
 
-    /// Slim left rail: numbered module codes, accent active state with
-    /// a blinking cursor.
+    /// Slim left rail: numbered module icons with their names. The active
+    /// one is tinted, barred on the left, and its icon drawn in the accent.
     fn draw_module_rail(&mut self, ui: &mut egui::Ui) {
-        let t = ui.input(|i| i.time) as f32;
         ui.add_space(10.0);
         // The user stays on this module while a device task waits on them:
         // see `device_task_in_flight`.
@@ -580,7 +619,7 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
-            let code_color = if is_active {
+            let icon_color = if is_active {
                 self.colors.accent
             } else if hovered {
                 self.colors.text
@@ -596,27 +635,12 @@ impl App {
                 label_font(8.0),
                 self.colors.text_muted,
             );
-            // Module code.
-            let code_pos = egui::pos2(rect.left() + 34.0, rect.top() + 13.0);
-            painter.text(
-                code_pos,
-                egui::Align2::LEFT_CENTER,
-                tab.code(),
-                label_font(12.0),
-                code_color,
+            // Module icon, on the line above the name.
+            let icon = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 34.0, rect.top() + 13.0 - RAIL_ICON / 2.0),
+                egui::vec2(RAIL_ICON, RAIL_ICON),
             );
-            if is_active {
-                let code_w = tab.code().len() as f32 * 9.0;
-                blinking_cursor(
-                    painter,
-                    egui::pos2(code_pos.x + code_w + 5.0, code_pos.y),
-                    11.0,
-                    self.colors.accent,
-                    t,
-                );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(120));
-            }
+            paint_tab_icon(painter, tab, icon, icon_color);
             // Module name.
             painter.text(
                 egui::pos2(rect.left() + 34.0, rect.top() + 28.0),
@@ -633,55 +657,83 @@ impl App {
     }
 
     // ────────────────────────────────────────────────────────────────
-    // Setup — wallet bootstrap terminal
+    // Welcome — wallet bootstrap terminal
     // ────────────────────────────────────────────────────────────────
 
     pub(crate) fn show_welcome(&mut self, ui: &mut egui::Ui) {
-        // The form matches the dialog's; the extra 30 px is the panel's
-        // padding and border.
-        let panel_w = WALLET_FORM_W + 30.0;
+        // The New Wallet dialog's form, minus its panel and Cancel, centred
+        // on the stage both ways. Its height is only known once it is laid
+        // out, so each frame centres it by the height it had on the last.
+        // When that height changes, as on a change of step, this frame is
+        // laid out at the old height, so it is thrown away and laid out again
+        // at once, before it is shown; see below.
+        let height_id = ui.id().with("welcome_form_height");
+        let last_h: f32 = ui.ctx().data(|d| d.get_temp(height_id)).unwrap_or(0.0);
+        ui.add_space(((ui.available_height() - last_h) / 2.0).max(0.0));
+        let top = ui.cursor().top();
+        let mut form_bottom = top;
 
         ui.vertical_centered(|ui| {
-            ui.add_space(15.0);
-
-            // The qp∞ mark at full size — the one place it gets room.
-            let (logo, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-            draw_qp_logo_chip(ui.painter(), logo, self.colors.accent, self.colors.bg);
-            ui.add_space(10.0);
-
-            ui.label(
-                egui::RichText::new("QUANTUM PURSE // POST-QUANTUM HARDENED // NERVOS CKB")
-                    .font(label_font(10.0))
-                    .color(self.colors.text_muted),
-            );
-
-            ui.add_space(15.0);
-
             ui.allocate_ui_with_layout(
-                egui::vec2(panel_w, 0.0),
+                egui::vec2(WALLET_FORM_W, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    // The New Wallet dialog's form, minus its Cancel.
-                    panel_frame(&self.colors).show(ui, |ui| {
-                        ui.set_width(panel_w - 30.0);
-                        if let Some(is_import) =
-                            self.create_import_wallet_form(ui, self.is_import_mode)
-                        {
-                            self.is_import_mode = is_import;
+                    ui.set_width(WALLET_FORM_W);
+                    if let Some(is_import) =
+                        self.create_import_wallet_form(ui, self.is_import_mode, false)
+                    {
+                        self.is_import_mode = is_import;
+                    }
+                    form_bottom = ui.min_rect().bottom();
+                    // Only an error shows here: it is the one thing the user
+                    // has to act on before trying again. It hangs below the
+                    // form and is left out of the height the form is centred
+                    // by, so the form stays put when an error comes or goes.
+                    if matches!(self.status, Status::Error(_)) {
+                        ui.add_space(18.0);
+                        self.show_status(ui, false);
+                    }
+                    // With no wallet to open, the app lands exactly  here (Only here).
+                    // We can show users some info to let them know about what happened.
+                    if !self.unopenable_wallets.is_empty() {
+                        ui.add_space(18.0);
+                        ui.label(
+                            egui::RichText::new("WALLETS THAT CAN'T BE READ")
+                                .font(label_font(9.5))
+                                .color(self.colors.warn),
+                        );
+                        ui.add_space(4.0);
+                        for wallet in &self.unopenable_wallets {
+                            ui.label(
+                                egui::RichText::new(&wallet.path)
+                                    .size(10.5)
+                                    .color(self.colors.text_muted),
+                            );
                         }
-                    });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Each wallet's seed may still be recoverable from its folder, \
+                                 so keep the folder.",
+                            )
+                            .size(11.0)
+                            .color(self.colors.text_muted),
+                        );
+                    }
                 },
             );
-
-            ui.add_space(16.0);
-            // Same centered block width as the panel above, so the
-            // status line's left edge aligns with the panel's.
-            ui.allocate_ui_with_layout(
-                egui::vec2(panel_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| self.show_status(ui),
-            );
         });
+
+        let h = form_bottom - top;
+        if (h - last_h).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
+            // Shown, this frame would put the new step at the old step's
+            // height for a frame. egui allows only so many redone passes a
+            // frame and may refuse this one; the repaint then corrects it on
+            // the next frame instead.
+            ui.ctx().request_discard("welcome form changed height");
+            ui.ctx().request_repaint();
+        }
     }
 
     // ────────────────────────────────────────────────────────────────
@@ -696,7 +748,7 @@ impl App {
         let panel_w = 520.0;
 
         let variant = self
-            .wallet_cache
+            .openable_wallets
             .iter()
             .find(|w| w.id == self.wallet_id)
             .map(|cw| format!("SPHINCS+ {}", cw.spx_variant))
@@ -783,8 +835,9 @@ impl App {
 
                                 ui.add_space(18.0);
 
-                                // Unlabelled: the label is painted below, once
-                                // the letters' pull is known.
+                                // Unlabelled and unfilled: the label is painted
+                                // below, once the letters' pull is known, and
+                                // its moving letters show the progress.
                                 hold_button(
                                     ui,
                                     egui::Id::new("cover-hold-to-show"),
@@ -800,10 +853,10 @@ impl App {
                 )
                 .inner;
             let cover = draw_cover(ui, stage, &self.colors, &hold);
-            // HOLD TO UNLOCK rides the letters' pull rather than the fill: the
-            // same while held, but it eases back with them on an early
-            // release, and stays right while the logo forms, where the fill
-            // has already reset.
+            // HOLD TO UNLOCK rides the letters' pull rather than the hold's
+            // own progress: the same while held, but it eases back with them
+            // on an early release, and stays right while the logo forms,
+            // where the hold's progress has already reset.
             hold_label(ui, hold.rect, cover.pull, self.colors.accent);
             if cover.done {
                 restart_cover(ui.ctx());
@@ -819,25 +872,44 @@ impl App {
             ui.allocate_ui_with_layout(
                 egui::vec2(panel_w, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| self.show_status(ui),
+                |ui| self.show_status(ui, false),
             );
         });
     }
 }
 
-/// Paints HOLD TO UNLOCK over `button`, `along` (0 to 1) of the way from its
-/// left padding to its right.
+/// Paints HOLD TO UNLOCK over `button`, its letters carried from its left
+/// padding to its right as `along` goes from 0 to 1. The last letter sets off
+/// first and the first one last, so the letters spread apart on the way and
+/// close up again, all reaching the right edge together at 1. Each speeds up
+/// as it goes, so they hit the edge rather than settle against it.
 fn hold_label(ui: &egui::Ui, button: egui::Rect, along: f32, color: egui::Color32) {
+    /// The share of the travel over which the letters set off, last to first.
+    const STAGGER: f32 = 0.5;
+    let font = label_font(11.0);
     let galley = ui
         .painter()
-        .layout_no_wrap("HOLD TO UNLOCK".to_string(), label_font(11.0), color);
+        .layout_no_wrap("HOLD TO UNLOCK".to_string(), font.clone(), color);
+    let Some(row) = galley.rows.first() else {
+        return;
+    };
     let pad = ui.spacing().button_padding.x;
     let room = (button.width() - 2.0 * pad - galley.size().x).max(0.0);
-    let pos = egui::pos2(
-        button.left() + pad + along * room,
-        button.center().y - galley.size().y / 2.0,
-    );
-    ui.painter().galley(pos, galley, color);
+    let top = button.center().y - galley.size().y / 2.0;
+    let last = row.row.glyphs.len().saturating_sub(1).max(1) as f32;
+    for (i, glyph) in row.row.glyphs.iter().enumerate() {
+        // 0 for the last letter, which sets off first; 1 for the first.
+        let wait = STAGGER * (1.0 - i as f32 / last);
+        let own = ((along - wait) / (1.0 - wait)).clamp(0.0, 1.0);
+        let x = button.left() + pad + row.pos.x + glyph.pos.x + room * own * own;
+        ui.painter().text(
+            egui::pos2(x, top),
+            egui::Align2::LEFT_TOP,
+            glyph.chr,
+            font.clone(),
+            color,
+        );
+    }
 }
 
 /// Type-on boot lines in a fixed-size slot: the full text is measured
@@ -880,5 +952,142 @@ fn type_on(
         text.chars().take(shown).collect()
     } else {
         text.to_string()
+    }
+}
+
+/// The drawing on the theme button: the palette option in use.
+#[derive(Clone, Copy)]
+enum ThemeIcon {
+    Sun,
+    Moon,
+    System,
+}
+
+/// The theme toggle's icon on the rail icons' 24-unit grid: a sun, a
+/// crescent moon, or for SYSTEM a circle with its left half filled, the
+/// usual mark for "follows the system". The crescent is a 9-radius circle
+/// with a 7-radius one bitten out of its top right; the two meet at 5° and
+/// 265° on the first.
+fn paint_theme_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: egui::Color32,
+    icon: ThemeIcon,
+) {
+    let scale = rect.width() / 24.0;
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y) * scale;
+    let stroke = egui::Stroke::new(1.5 * scale, color);
+    // Points along a circle, from one angle to the other in degrees.
+    let arc = |x: f32, y: f32, r: f32, from: f32, to: f32| {
+        (0..=24).map(move |i| {
+            let a = (from + (to - from) * i as f32 / 24.0).to_radians();
+            at(x + r * a.cos(), y + r * a.sin())
+        })
+    };
+
+    match icon {
+        ThemeIcon::Moon => {
+            // Two open curves, not one closed outline: egui joins a closed
+            // outline's corners with a miter, and at the crescent's thin tips
+            // that miter shoots out as a long spike.
+            let outer = arc(12.0, 12.0, 9.0, 5.0, 265.0).collect();
+            let inner = arc(16.85, 7.15, 7.0, 216.0, 54.0).collect();
+            painter.add(egui::Shape::line(outer, stroke));
+            painter.add(egui::Shape::line(inner, stroke));
+        }
+        ThemeIcon::Sun => {
+            painter.circle_stroke(at(12.0, 12.0), 4.5 * scale, stroke);
+            for ray in 0..8 {
+                let a = (ray as f32 * 45.0).to_radians();
+                let (dx, dy) = (a.cos(), a.sin());
+                let points = vec![
+                    at(12.0 + 7.5 * dx, 12.0 + 7.5 * dy),
+                    at(12.0 + 10.5 * dx, 12.0 + 10.5 * dy),
+                ];
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
+        ThemeIcon::System => {
+            // The left half, from the bottom (90°) round to the top (270°).
+            let half = arc(12.0, 12.0, 9.0, 90.0, 270.0).collect();
+            painter.add(egui::Shape::convex_polygon(half, color, egui::Stroke::NONE));
+            painter.circle_stroke(at(12.0, 12.0), 9.0 * scale, stroke);
+        }
+    }
+}
+
+/// Paints `tab`'s rail icon into `rect` in `color`: a hairline drawing on a
+/// 24-unit grid, scaled to fit. It's only lines, outlined boxes and circles,
+/// so it needs no image support and takes its color the way text does.
+fn paint_tab_icon(painter: &egui::Painter, tab: Tab, rect: egui::Rect, color: egui::Color32) {
+    let scale = rect.width() / 24.0;
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y) * scale;
+    let stroke = egui::Stroke::new(1.5 * scale, color);
+    let line = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|&(x, y)| at(x, y)).collect();
+        painter.add(egui::Shape::line(points, stroke));
+    };
+    let frame = |x: f32, y: f32, w: f32, h: f32| {
+        let rect = egui::Rect::from_min_size(at(x, y), egui::vec2(w, h) * scale);
+        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+    };
+    let ring = |x: f32, y: f32, r: f32| {
+        painter.circle_stroke(at(x, y), r * scale, stroke);
+    };
+
+    match tab {
+        // A bar chart.
+        Tab::Dashboard => {
+            frame(4.0, 12.0, 4.0, 8.0);
+            frame(10.0, 8.0, 4.0, 12.0);
+            frame(16.0, 4.0, 4.0, 16.0);
+        }
+        // Two arrows, out and back.
+        Tab::Transfer => {
+            line(&[(4.0, 8.0), (19.0, 8.0)]);
+            line(&[(15.0, 4.0), (19.0, 8.0), (15.0, 12.0)]);
+            line(&[(20.0, 16.0), (5.0, 16.0)]);
+            line(&[(9.0, 12.0), (5.0, 16.0), (9.0, 20.0)]);
+        }
+        // A vault with its dial.
+        Tab::DaoOperations => {
+            frame(4.0, 4.0, 16.0, 15.0);
+            ring(12.0, 11.5, 3.5);
+            line(&[(7.0, 19.0), (7.0, 21.0)]);
+            line(&[(17.0, 19.0), (17.0, 21.0)]);
+        }
+        // A key.
+        Tab::Accounts => {
+            ring(8.0, 12.0, 4.0);
+            line(&[(12.0, 12.0), (21.0, 12.0)]);
+            line(&[(17.0, 12.0), (17.0, 15.0)]);
+            line(&[(20.0, 12.0), (20.0, 15.0)]);
+        }
+        // Two signers joining one lock.
+        Tab::Multisig => {
+            ring(6.0, 6.0, 2.5);
+            ring(18.0, 6.0, 2.5);
+            ring(12.0, 18.0, 2.5);
+            line(&[(7.1, 8.2), (10.9, 15.8)]);
+            line(&[(16.9, 8.2), (13.1, 15.8)]);
+        }
+        // A wallet with its flap and clasp.
+        Tab::Wallets => {
+            frame(3.0, 7.0, 18.0, 13.0);
+            line(&[(5.0, 7.0), (16.0, 3.0), (17.3, 7.0)]);
+            frame(14.0, 11.5, 7.0, 4.0);
+        }
+        // Three sliders.
+        Tab::Settings => {
+            line(&[(3.0, 6.0), (13.0, 6.0)]);
+            line(&[(17.0, 6.0), (21.0, 6.0)]);
+            line(&[(3.0, 12.0), (7.0, 12.0)]);
+            line(&[(11.0, 12.0), (21.0, 12.0)]);
+            line(&[(3.0, 18.0), (15.0, 18.0)]);
+            line(&[(19.0, 18.0), (21.0, 18.0)]);
+            frame(13.0, 4.0, 4.0, 4.0);
+            frame(7.0, 10.0, 4.0, 4.0);
+            frame(15.0, 16.0, 4.0, 4.0);
+        }
     }
 }

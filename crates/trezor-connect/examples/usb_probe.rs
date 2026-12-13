@@ -1,7 +1,8 @@
 //! Real-device bring-up probe: enumerate transports, then run the THP
-//! bring-up (channel allocation → Noise handshake → skip-pairing) against the
-//! first device `open()` picks — USB if plugged in, emulator otherwise. No
-//! address export, no signing; it only proves the encrypted session comes up.
+//! bring-up (channel allocation → Noise handshake → pairing) against the
+//! device `open()` picks: the Trezor on USB, or the emulator when
+//! `QPV2_TREZOR_EMULATOR=1` is set. No address export, no signing; it only
+//! proves the encrypted session comes up.
 //!
 //!   RUST_LOG=debug cargo run -p trezor-connect --example usb_probe
 

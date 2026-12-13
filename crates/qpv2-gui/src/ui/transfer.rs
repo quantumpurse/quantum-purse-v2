@@ -70,20 +70,7 @@ impl App {
                 );
 
                 self.draw_order_ticket(ui, is_busy);
-                self.draw_tx_status_log(ui, false);
-
-                // Multisig co-signer coordination — only mid-transaction,
-                // and only for transfers (DAO operations coordinate on
-                // the DAO screen).
-                if matches!(
-                    &self.tx_status,
-                    TransactionStatus::AwaitingCoSigners {
-                        kind: TransactionKind::Transfer,
-                        ..
-                    }
-                ) {
-                    self.show_cosigner_panel(ui);
-                }
+                self.draw_tx_status_log(ui, |kind| kind == TransactionKind::Transfer);
 
                 self.draw_address_book(ui, is_busy);
 
@@ -107,7 +94,7 @@ impl App {
                     "No accounts available".to_string()
                 } else {
                     let idx = self.transfer_from_account.min(self.accounts.len() - 1);
-                    let lock_args = &self.accounts[idx].lock_args;
+                    let lock_args = self.accounts[idx].lock_args();
                     let bal = self
                         .spendable_balances
                         .get(lock_args)
@@ -117,7 +104,7 @@ impl App {
                         Some(b) => format_ckb_balance(b),
                         None => "--".to_string(),
                     };
-                    let ms = if self.accounts[idx].config.signers.len() > 1 {
+                    let ms = if self.accounts[idx].config().signers().len() > 1 {
                         " multisig"
                     } else {
                         ""
@@ -142,10 +129,10 @@ impl App {
                         for (i, account) in self.accounts.iter().enumerate() {
                             let bal = self
                                 .spendable_balances
-                                .get(&account.lock_args)
+                                .get(account.lock_args())
                                 .and_then(|b| b.as_ref())
                                 .copied();
-                            let ms = if account.config.signers.len() > 1 {
+                            let ms = if account.config().signers().len() > 1 {
                                 " multisig"
                             } else {
                                 ""
@@ -165,7 +152,9 @@ impl App {
                             );
                             ui.selectable_value(&mut self.transfer_from_account, i, text);
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 // On account switch, clear send_all and the amount it
                 // filled in — that number is the old account's balance.
                 if self.transfer_from_account != prev_picked_from_account && self.transfer_all {
@@ -247,7 +236,7 @@ impl App {
                         let idx = self.transfer_from_account.min(self.accounts.len() - 1);
                         if let Some(sh) = self
                             .spendable_balances
-                            .get(&self.accounts[idx].lock_args)
+                            .get(self.accounts[idx].lock_args())
                             .copied()
                             .flatten()
                         {
@@ -301,7 +290,9 @@ impl App {
                     .font(egui::FontId::monospace(12.0))
                     .interactive(!is_busy);
                 ui.add(fee_edit);
-            });
+            })
+            .header_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
 
             ui.add_space(12.0);
 
@@ -342,10 +333,10 @@ impl App {
             // wallet has a single tx slot); say whose transaction is
             // actually occupying it.
             let btn = if is_busy {
-                let label = if self.active_tx_kind.is_some_and(|k| k.is_dao()) {
-                    "BUSY — DAO TRANSACTION IN FLIGHT"
-                } else {
-                    "TRANSFER IN PROGRESS"
+                let label = match self.active_tx_kind {
+                    Some(kind) if kind.is_dao() => "BUSY — DAO TRANSACTION IN FLIGHT",
+                    Some(TransactionKind::Multisig) => "BUSY — MULTISIG TRANSACTION IN FLIGHT",
+                    _ => "TRANSFER IN PROGRESS",
                 };
                 ghost_button(&self.colors, label, size)
             } else {

@@ -1,7 +1,7 @@
 //! Integration tests that drive a LIVE Trezor emulator.
 //!
 //! `#[ignore]`d by default so `cargo test` stays green without a device. To run:
-//! start the emulator from `_handy/trezor-firmware/core` (`make build_unix &&
+//! start the emulator from `vendor/trezor-firmware/core` (`make build_unix &&
 //! ./emu.py`) with a passphrase-disabled seed, then:
 //!
 //! ```sh
@@ -115,7 +115,7 @@ fn sign_transfer_verifies() {
             .get_address(0, variant, false, false)
             .expect("get_address");
         let lock = testnet_lock(&addr.lock_args);
-        let config = MultisigConfig::single_sig(variant, addr.pubkey.clone(), TREZOR_CONVENTION);
+        let config = MultisigConfig::new_singlesig(variant, addr.pubkey.clone(), TREZOR_CONVENTION);
         let signing_lock_size = config.max_witness_lock_size();
 
         // Synthetic previous tx: one output locked to our account.
@@ -147,11 +147,16 @@ fn sign_transfer_verifies() {
             .witness(placeholder.as_bytes().pack())
             .build();
 
-        let input_cells = vec![(prev_output, Bytes::new())];
+        let input_cells = vec![ckb_mock_tx_types::MockInput {
+            input: unsigned.inputs().get(0).expect("one input"),
+            output: prev_output,
+            data: Bytes::new(),
+            header: None,
+        }];
         let mut prev_txs: HashMap<H256, TransactionView> = HashMap::new();
         prev_txs.insert(prev_hash.unpack(), prev_tx);
 
-        let digest = ckb_node::compute_signing_message(&unsigned, &input_cells, 0)
+        let digest = qpv2_core::utilities::compute_signing_message(&unsigned, &input_cells, 0)
             .expect("compute_signing_message");
         let signed = dev
             .sign_tx(
@@ -177,7 +182,8 @@ fn sign_transfer_verifies() {
     assert_eq!(&lock_blob[5..5 + 32], pubkey.as_slice(), "witness pubkey");
     let sig = &lock_blob[5 + 32..];
 
-    let ok = qpv2_core::KeyVault::raw_verify(variant, &pubkey, &digest, sig).expect("raw_verify");
+    let ok = qpv2_core::KeyVault::raw_verify(variant, &pubkey, digest.as_bytes(), sig)
+        .expect("raw_verify");
     assert!(ok, "device signature must verify against the host digest");
     println!(
         "sign_tx OK: {}-byte witness lock; signature verifies",

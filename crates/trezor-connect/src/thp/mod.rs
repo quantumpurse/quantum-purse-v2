@@ -129,8 +129,11 @@ impl ThpSession {
 
         // 3. Pairing. When the stored credential was accepted the device sits
         // in its credential phase — confirm the connection and end it; a full
-        // pairing (skip or CodeEntry) runs only on unpaired channels.
+        // pairing (CodeEntry) runs only on unpaired channels. "Paired" is the
+        // device's own word, so it counts only for a device this host holds
+        // a credential for.
         if client.channel.handshake_pairing_state().is_paired() {
+            identity.check_paired_claim(client.channel.remote_static_pubkey())?;
             pairing::finish_credential_phase(&mut client)?;
         } else {
             pairing::run_pairing(&mut client, &props, ux, &mut identity)?;
@@ -210,13 +213,14 @@ impl ThpSession {
             variant: resp.variant(),
         };
 
-        let expected = MultisigConfig::single_sig(variant, out.pubkey.clone(), TREZOR_CONVENTION)
-            .lock_script_args();
-        if expected.as_slice() != out.lock_args.as_slice() {
+        let expected =
+            MultisigConfig::new_singlesig(variant, out.pubkey.clone(), TREZOR_CONVENTION)
+                .lock_script_args();
+        if expected.as_bytes() != out.lock_args.as_slice() {
             return Err(TrezorSignerError::Parity(format!(
                 "lock_args mismatch: device {} vs derived {}",
                 hex::encode(&out.lock_args),
-                hex::encode(expected),
+                expected,
             )));
         }
 

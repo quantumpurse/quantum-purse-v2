@@ -7,6 +7,10 @@ fn wallets_root_dir() -> Result<std::path::PathBuf, KeyVaultDBError> {
     Ok(get_data_dir()?.join("wallets"))
 }
 
+/// The wallets in the data folder, in order of number.
+///
+/// A wallet whose details can't be read is listed too, with no name. Left
+/// out, it would look deleted, while its seed may still be recoverable.
 pub fn list_wallets() -> Result<Vec<WalletEntry>, KeyVaultDBError> {
     let root = wallets_root_dir()?;
     if !root.exists() {
@@ -23,10 +27,7 @@ pub fn list_wallets() -> Result<Vec<WalletEntry>, KeyVaultDBError> {
             Some(n) => n,
             None => continue,
         };
-        let name = match get_wallet_info(id) {
-            Ok(Some(info)) => info.name,
-            _ => continue,
-        };
+        let name = get_wallet_info(id).ok().flatten().map(|info| info.name);
         entries.push(WalletEntry { id, name });
     }
     entries.sort_by_key(|e| e.id);
@@ -68,7 +69,7 @@ pub fn validate_wallet_name(name: &str, exclude_id: Option<u32>) -> Result<(), K
     let wallets = list_wallets()?;
     let conflict = wallets
         .iter()
-        .any(|w| w.name == name && (exclude_id != Some(w.id)));
+        .any(|w| w.name.as_deref() == Some(name) && (exclude_id != Some(w.id)));
     if conflict {
         return Err(KeyVaultDBError::DatabaseError(format!(
             "Wallet name '{}' already exists.",

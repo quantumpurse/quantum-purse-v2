@@ -1,12 +1,12 @@
-//! Accounts tab rendering — single-sig account registry.
+//! Accounts tab rendering — single-sig accounts.
 
 use eframe::egui;
 use qpv2_core::KeyVault;
 
 use super::utils::{
-    accent_button, auth_badge_label, badge, ckb_split, device_waiting_line, ghost_button,
-    panel_frame, row_hover, section_header, truncate_middle, FIDO2_WAITING_TEXT,
-    TREZOR_WAITING_TEXT,
+    accent_button, address_qr_thumb, auth_badge_label, badge, ckb_split, device_waiting_line,
+    fido2_waiting_line, panel_frame, row_hover, section_header, truncate_middle,
+    FIDO2_WAITING_TEXT, TREZOR_WAITING_TEXT,
 };
 use crate::types::{display_font, label_font, AppColors, Status};
 use crate::App;
@@ -91,28 +91,28 @@ impl App {
                     .accounts
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.config.signers.len() == 1)
+                    .filter(|(_, a)| a.config().signers().len() == 1)
                     .map(|(i, a)| {
                         let address = match crate::utils::lock_args_to_address(
-                            &a.lock_args,
+                            a.lock_args(),
                             self.qp_client.is_mainnet(),
                         ) {
                             Ok(addr) => addr.to_string(),
-                            Err(_) => format!("0x{}", a.lock_args),
+                            Err(_) => format!("0x{}", a.lock_args()),
                         };
                         AccountRow {
                             index: i,
                             address,
-                            balance: self.spendable_balances.get(&a.lock_args).copied(),
-                            variant: format!("{}", a.config.signers[0].variant),
-                            pubkey_hex: hex::encode(&a.config.signers[0].pubkey),
+                            balance: self.spendable_balances.get(a.lock_args()).copied(),
+                            variant: format!("{}", a.config().signers()[0].variant()),
+                            pubkey_hex: hex::encode(a.config().signers()[0].pubkey()),
                         }
                     })
                     .collect();
 
                 // Auth method is wallet-wide, so resolve it once and
                 // repeat the badge on every row.
-                let auth_label = KeyVault::read_wallet_info(self.wallet_id)
+                let auth_label = KeyVault::get_meta(self.wallet_id)
                     .ok()
                     .map(|info| auth_badge_label(&info.auth_method));
 
@@ -141,7 +141,7 @@ impl App {
                                     ui,
                                     &self.colors,
                                     "01",
-                                    &format!("Account Registry // {}", rows.len()),
+                                    &format!("Account // {}", rows.len()),
                                 );
                             },
                         );
@@ -151,7 +151,10 @@ impl App {
                             self.create_singlesig_account();
                         }
                     });
-                    if let Some(text) = waiting_on {
+                    if self.fido2_new_account_rx.is_some() {
+                        ui.add_space(8.0);
+                        fido2_waiting_line(ui, &self.colors);
+                    } else if let Some(text) = waiting_on {
                         ui.add_space(8.0);
                         device_waiting_line(ui, &self.colors, text);
                     }
@@ -231,7 +234,6 @@ impl App {
                                 .sense(egui::Sense::click());
                                 let resp = ui
                                     .add(label)
-                                    .on_hover_text(&row.address)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if resp.clicked() {
                                     ui.ctx().copy_text(row.address.clone());
@@ -309,9 +311,7 @@ impl App {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(6.0);
-                            let copy_btn =
-                                ghost_button(&self.colors, "COPY", egui::vec2(52.0, 20.0));
-                            if ui.add(copy_btn).on_hover_text("Copy address").clicked() {
+                            if address_qr_thumb(ui, &self.colors, &row.address).clicked() {
                                 ui.ctx().copy_text(row.address.clone());
                                 self.status = Status::Info("Address copied!".to_string());
                             }
