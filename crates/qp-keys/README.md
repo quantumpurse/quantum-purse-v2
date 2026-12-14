@@ -78,7 +78,12 @@ let (public_key, private_key) = derive_spx_keys(variant, &seed, 0).unwrap();
 
 ### Signing and verifying
 
-```rust
+Signing in an unoptimised (debug) build needs more stack than Windows gives a
+program's main thread, which is 1 MiB. On Windows, sign on a thread with a
+larger stack, such as 8 MiB, or raise the main thread's stack when linking.
+For the same reason, this example is compiled but not run as a test.
+
+```rust,no_run
 use qp_keys::{derive_spx_keys, get_random_bytes, sign, verify, SpxVariant};
 
 let variant = SpxVariant::Sha2128F;
