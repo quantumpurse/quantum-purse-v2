@@ -5117,7 +5117,7 @@ dependencies = [
 
 [[package]]
 name = "qr-lock-kit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ckb-gen-types",
  "ckb-hash",

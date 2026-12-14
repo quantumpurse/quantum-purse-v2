@@ -1,6 +1,6 @@
 [package]
 name = "qr-lock-kit"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "QR Lock account constructions and ckb_tx_message_all signing message"
 license = "MIT"
