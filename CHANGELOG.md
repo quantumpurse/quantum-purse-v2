@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added — GUI
-- Governance section on the Nervos DAO tab, chosen with POSITIONS · GOVERNANCE under the position summary: bind this wallet's addresses to a CKB DAO v2 account with a binding API key from the DAO website. The wallet checks the server's event before signing (account key, account id, address list, time window, block height against its own node), signs every address after one authentication, checks the server's ack, and asks where to save the receipt; a cancelled save stays in that section until the receipt is saved. Not available for Trezor wallets or wallets using the v1 address format.
+- Governance section on the Nervos DAO tab, chosen with POSITIONS · GOVERNANCE under the position summary: bind this wallet's addresses to a CKB DAO v2 account from the DAO website's Bind page. Paste the page's Khie pairing code to pair. The page then reads this wallet's addresses and asks it to prove control of the ones being bound; the wallet shows them as one approval, with the site and account they are for, and signs them after one authentication. A paired page can have nothing else signed: a transaction that is not such a proof is refused. Not available for Trezor wallets.
 
 ## [2.0.0-rc.8] - 2026-12-13
 

@@ -337,7 +337,8 @@ impl App {
         // An open multisig transaction belongs to the wallet it's open in.
         // Its file, if saved, is kept as it is.
         self.open_multisig_tx = None;
-        // So does a binding in progress, with its job.
+        // So does a pairing with a web page: it offered that wallet's
+        // addresses.
         self.governance.reset();
 
         self.dao_deposited_cells.clear();
@@ -527,6 +528,9 @@ impl App {
                         .to_string(),
                 );
             }
+            // So does a pairing with a web page: it offered the old
+            // network's addresses.
+            self.governance.reset();
         }
 
         // Replace the manager + client with fresh ones bound to the

@@ -8,6 +8,7 @@
 mod bip174;
 pub mod constants;
 pub mod db;
+pub mod lock_proof;
 mod master_seed;
 pub mod pinentry;
 #[cfg(test)]

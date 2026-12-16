@@ -3,8 +3,8 @@
 // Release builds on Windows run without a console; debug builds keep it for `cargo run` output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod daov2;
 mod fetcher;
+mod governance;
 mod multisig_tx;
 mod palette;
 mod poller;
@@ -240,7 +240,7 @@ pub(crate) struct App {
     // that thread owns the pinentry dialog; the overlay locks the wallet meanwhile.
     pub(crate) seed_export_dialog_done_rx: Option<mpsc::Receiver<Result<(), String>>>,
     // ── DAO v2 address binding (Nervos DAO tab, Governance section) ──
-    pub(crate) governance: daov2::Governance,
+    pub(crate) governance: governance::Governance,
     // ── Trezor link status (device-backed wallets only) ──
     // What the last probe saw. Never a live connection: the host opens a THP
     // session per operation, so this is polled presence, not a held link.
@@ -587,7 +587,7 @@ impl App {
             fido2_sign_open_multisig_rx: None,
             fido2_export_rx: None,
             seed_export_dialog_done_rx: None,
-            governance: daov2::Governance::new(),
+            governance: governance::Governance::new(),
             device_status: trezor_connect::DeviceStatus::Working,
             device_status_rx: None,
             device_status_probed_at: None,
@@ -655,6 +655,21 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before every frame, and also while the window is covered or
+    /// minimised, when `ui` does not run. After approving proofs the user
+    /// goes back to the browser, which may cover this window, and the page
+    /// must still get its signatures.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_governance();
+        if self.governance.signing().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.governance.end_for_exit();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // egui repaints when the system's mode changes, so the swap is live.
@@ -693,7 +708,6 @@ impl eframe::App for App {
         self.poll_fido2_sign();
         self.poll_fido2_sign_open_multisig();
         self.poll_fido2_export();
-        self.poll_governance();
 
         // Device link: probed on its own cadence, polled everywhere. Both are
         // no-ops unless the open wallet is device-backed.

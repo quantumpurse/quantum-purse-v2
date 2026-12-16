@@ -1,7 +1,7 @@
 [workspace]
 members = [
-	"crates/daov2",
 	"crates/keychain",
+	"crates/khie",
 	"crates/qp-keys",
 	"crates/qpv2-cli",
 	"crates/qpv2-core",

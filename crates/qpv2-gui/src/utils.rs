@@ -94,9 +94,8 @@ pub(crate) fn format_ckb_balance(shannons: u64) -> String {
     }
 }
 
-/// A file the user should keep, such as a signed transaction or a binding
-/// receipt, held until they choose where it goes. The app never picks the
-/// location itself.
+/// A file the user should keep, such as a signed transaction, held until
+/// they choose where it goes. The app never picks the location itself.
 pub(crate) struct UnsavedFile {
     /// Suggested file name for the Save dialog.
     pub(crate) name: String,

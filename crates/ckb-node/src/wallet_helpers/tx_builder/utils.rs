@@ -45,18 +45,23 @@ pub fn cell_dep_resolver_from_rpc(
         .trim_start_matches("0x")
         .parse()
         .map_err(|e| NodeManagerError::RpcError(format!("Invalid QR lock code_hash: {}", e)))?;
-    let dep_out_point: OutPoint =
-        crate::wallet_helpers::utils::locate_qr_lock_dep(qp_client)?.into();
-
     let script_id = ScriptId::new(code_hash.clone(), hash_type);
-    let cell_dep = CellDep::new_builder()
-        .out_point(dep_out_point)
-        .dep_type(DepType::Code)
-        .build();
+    let cell_dep = qr_lock_cell_dep(qp_client)?;
 
     resolver.insert(script_id, cell_dep, "Quantum resistant lock".to_string());
 
     Ok(resolver)
+}
+
+/// The cell dep that brings the quantum-resistant lock's code into a
+/// transaction, at the out point its code cell sits at now
+/// (`locate_qr_lock_dep`). May ask a node, so call it off the UI thread.
+pub fn qr_lock_cell_dep(qp_client: &QpClient) -> Result<CellDep, NodeManagerError> {
+    let out_point: OutPoint = crate::wallet_helpers::utils::locate_qr_lock_dep(qp_client)?.into();
+    Ok(CellDep::new_builder()
+        .out_point(out_point)
+        .dep_type(DepType::Code)
+        .build())
 }
 
 /// Converts a fee rate into an absolute fee in shannons, rounding up.

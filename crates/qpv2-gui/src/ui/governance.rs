@@ -1,14 +1,15 @@
 //! Governance section of the Nervos DAO tab, shown from its section choice:
-//! bind this wallet's addresses to a DAO v2 account, and the address picker
-//! that confirms which ones.
+//! pair this wallet with the DAO site's Bind page, and the dialogs that
+//! answer what the paired page asks.
 
 use eframe::egui;
 
 use super::utils::{
-    accent_button, data_row, device_waiting_line, ghost_button, panel_frame, section_header,
-    truncate_middle, unsaved_file_row, FIDO2_WAITING_TEXT,
+    accent_button, data_row, device_waiting_line, fido2_waiting_line, ghost_button, panel_frame,
+    section_header, truncate_middle,
 };
-use crate::types::{display_font, label_font};
+use crate::governance::ProofRequest;
+use crate::types::{display_font, label_font, AppColors, Screen};
 use crate::App;
 
 impl App {
@@ -29,133 +30,142 @@ impl App {
                 .color(self.colors.text_muted),
             );
             ui.add_space(12.0);
-            self.draw_binding_form(ui);
-            self.draw_receipt_row(ui);
+            if let Some(reason) = self.governance_blocker() {
+                ui.label(
+                    egui::RichText::new(reason)
+                        .size(11.5)
+                        .color(self.colors.danger),
+                );
+            } else if self.governance.pairing.is_some() {
+                self.draw_pairing(ui);
+            } else {
+                self.draw_pairing_form(ui);
+            }
         });
     }
 
-    fn draw_binding_form(&mut self, ui: &mut egui::Ui) {
-        if let Some(reason) = self.governance_blocker() {
-            ui.label(
-                egui::RichText::new(reason)
-                    .size(11.5)
-                    .color(self.colors.danger),
-            );
-            return;
-        }
-        let busy = self.governance.busy() || self.governance.picker.is_some();
-
-        field_label(ui, &self.colors.text_muted, "DAO SERVER");
-        ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(&mut self.governance.server_url)
-                .desired_width(ui.available_width())
-                .font(egui::FontId::monospace(11.5)),
-        );
-        ui.add_space(10.0);
-
-        field_label(ui, &self.colors.text_muted, "API KEY");
-        ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(&mut self.governance.api_key)
-                .password(true)
-                .hint_text("dao_…")
+    /// Where the page's pairing code, a link, is pasted.
+    fn draw_pairing_form(&mut self, ui: &mut egui::Ui) {
+        field_label(ui, &self.colors.text_muted, "PAIRING CODE");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.governance.link)
+                .hint_text("https://app.ckbccc.com/#khie?…")
                 .desired_width(ui.available_width())
                 .font(egui::FontId::monospace(11.5)),
         );
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Generate a binding API key on the DAO website. It is valid for 60 seconds \
-                 and works for one binding.",
+                "On the DAO site, open Bind, choose Khie as the wallet, and copy the \
+                 pairing code it shows. A code works once.",
             )
             .size(11.0)
             .color(self.colors.text_muted),
         );
         ui.add_space(12.0);
-
-        // A new binding's receipt would replace an unsaved one, so the last
-        // receipt must be saved first.
-        let receipt_unsaved = self.governance.unsaved_receipt.is_some();
-        let can_start = !busy && !receipt_unsaved && !self.governance.api_key.trim().is_empty();
+        let can_pair = !self.governance.link.trim().is_empty();
         if ui
             .add_enabled(
-                can_start,
-                accent_button(&self.colors, "Start", egui::vec2(140.0, 30.0)),
+                can_pair,
+                accent_button(&self.colors, "Pair", egui::vec2(140.0, 30.0)),
             )
             .clicked()
         {
-            self.start_governance_binding();
+            self.start_governance_pairing();
         }
-        if receipt_unsaved {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Save your last binding receipt before binding again.")
+    }
+
+    /// The open pairing: who it is with, and the way out.
+    fn draw_pairing(&mut self, ui: &mut egui::Ui) {
+        let Some(pairing) = &self.governance.pairing else {
+            return;
+        };
+        let network = if self.qp_client.is_mainnet() {
+            "Mainnet"
+        } else {
+            "Testnet"
+        };
+        let leave = if pairing.paired {
+            data_row(ui, &self.colors, "Page", &page_label(&pairing.page_name));
+            data_row(ui, &self.colors, "Network", network);
+            ui.add_space(4.0);
+            if pairing.reachable {
+                ui.label(
+                    egui::RichText::new(
+                        "Paired. Carry on in the page: what it asks for opens here to approve.",
+                    )
                     .size(11.0)
                     .color(self.colors.text_muted),
-            );
-        }
-        if self.governance.prepare_rx.is_some() {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Reading your DAO account…")
-                    .font(label_font(10.0))
+                );
+            } else {
+                device_waiting_line(ui, &self.colors, "The page is not reachable. Trying again…");
+                ui.label(
+                    egui::RichText::new(
+                        "If you closed or reloaded the page, disconnect and pair with its new \
+                         code.",
+                    )
+                    .size(11.0)
                     .color(self.colors.text_muted),
-            );
-        }
-    }
-
-    /// The last binding's receipt: a Save row while it is unsaved, its path
-    /// once saved. Drawn whatever the form shows, because an unsaved receipt
-    /// outlives a switch to a wallet that cannot bind.
-    fn draw_receipt_row(&mut self, ui: &mut egui::Ui) {
-        if self.governance.unsaved_receipt.is_some() {
-            ui.add_space(12.0);
-            if unsaved_file_row(ui, &self.colors, "binding receipt") {
-                self.save_governance_receipt("", false);
+                );
             }
-        } else if let Some(receipt) = &self.governance.last_receipt {
-            ui.add_space(12.0);
-            data_row(
-                ui,
-                &self.colors,
-                "Last receipt",
-                &receipt.display().to_string(),
-            );
+            "Disconnect"
+        } else {
+            device_waiting_line(ui, &self.colors, "Reaching the page…");
+            "Cancel"
+        };
+        ui.add_space(12.0);
+        if ui
+            .add(ghost_button(&self.colors, leave, egui::vec2(140.0, 30.0)))
+            .clicked()
+        {
+            self.end_governance_pairing();
         }
     }
 
-    /// The address picker, drawn over everything while a binding is open.
+    /// What the paired page asks, drawn over everything so it is seen from
+    /// any tab: its request to connect, or the proofs it wants signed.
+    /// Only on the open wallet: behind the cover it waits, unseen.
     pub(crate) fn show_governance_modal(&mut self, ctx: &egui::Context) {
-        if self.governance.picker.is_none() {
+        if self.screen != Screen::Unlocked {
             return;
         }
-        let binding = self.governance.bind_rx.is_some();
+        let pairing = self.governance.pairing.as_ref();
+        let signing = self.governance.signing();
+        let asks_connect = pairing.is_some_and(|p| p.connect_requested());
+        let page_name = pairing.and_then(|p| p.page_name.clone());
+        let reachable = pairing.is_none_or(|p| p.reachable);
+        let proofs: &[ProofRequest] = pairing.map_or(&[], |p| &p.proofs);
+        if !asks_connect && proofs.is_empty() && signing.is_none() {
+            return;
+        }
 
         let screen_rect = ctx.input(|i| i.viewport_rect());
-        let backdrop_clicked = egui::Area::new(egui::Id::new("governance_backdrop"))
+        // The backdrop takes the clicks but closes nothing: each request
+        // needs an answer, not a stray click.
+        egui::Area::new(egui::Id::new("governance_backdrop"))
             .fixed_pos(screen_rect.min)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
                 ui.painter().rect_filled(
                     rect,
                     0.0,
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
                 );
-                response.clicked()
-            })
-            .inner;
+            });
 
         let modal_width = 520.0;
         let modal_pos = egui::pos2(
             (screen_rect.width() - modal_width) / 2.0,
             screen_rect.height() * 0.12,
         );
+        let network = if self.qp_client.is_mainnet() {
+            "Mainnet"
+        } else {
+            "Testnet"
+        };
 
-        let mut confirm = false;
-        let mut cancel = false;
+        let mut answer = None;
         egui::Area::new(egui::Id::new("governance_area"))
             .fixed_pos(modal_pos)
             .order(egui::Order::Foreground)
@@ -167,122 +177,168 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(modal_width);
                         let colors = &self.colors;
-                        let Some(picker) = &mut self.governance.picker else {
+                        let proofs_title = |ui: &mut egui::Ui| {
+                            modal_title(
+                                ui,
+                                colors,
+                                "PROVE YOU CONTROL YOUR ADDRESSES",
+                                "You sign a statement for a site, not a payment: nothing leaves \
+                                 this wallet.",
+                            );
+                        };
+                        // The batch being signed comes first and alone: what
+                        // the page asks meanwhile waits for it to finish.
+                        if let Some(uses_fido2) = signing {
+                            proofs_title(ui);
+                            if uses_fido2 {
+                                fido2_waiting_line(ui, colors);
+                            } else {
+                                device_waiting_line(ui, colors, "Signing…");
+                            }
+                            return;
+                        }
+                        if asks_connect {
+                            modal_title(
+                                ui,
+                                colors,
+                                "CONNECT TO A WEB PAGE",
+                                "The page will see this wallet's addresses and can ask you to \
+                                 prove you control them. It cannot move funds.",
+                            );
+                            data_row(ui, colors, "Page", &page_label(&page_name));
+                            data_row(ui, colors, "Network", network);
+                            ui.add_space(14.0);
+                            answer = answer_buttons(ui, colors, "Connect");
+                            return;
+                        }
+                        let Some(first) = proofs.first() else {
                             return;
                         };
 
-                        ui.label(
-                            egui::RichText::new("CONFIRM ADDRESS BINDING")
-                                .font(display_font(16.0))
-                                .color(colors.text),
-                        );
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Each selected address signs a challenge proving you own it.",
-                            )
-                            .size(11.0)
-                            .color(colors.text_muted),
-                        );
-                        ui.add_space(14.0);
-
-                        let account = &picker.prepared.account;
-                        let none = "—".to_string();
+                        proofs_title(ui);
+                        let message = first.proof.message();
+                        data_row(ui, colors, "Site", &message.domain);
                         data_row(
                             ui,
                             colors,
-                            "Username",
-                            account.username.as_ref().unwrap_or(&none),
+                            "Account",
+                            &truncate_middle(&message.account, 20, 12),
                         );
-                        data_row(ui, colors, "Email", account.email.as_ref().unwrap_or(&none));
-                        data_row(ui, colors, "User ID", &account.user_id);
+                        data_row(ui, colors, "Network", network);
                         ui.add_space(12.0);
-
-                        let total = picker.candidates.len();
-                        let selected = picker.candidates.iter().filter(|c| c.selected).count();
-                        ui.horizontal(|ui| {
-                            field_label(
-                                ui,
-                                &colors.text_muted,
-                                &format!("ADDRESSES ({} OF {})", selected, total),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let all = selected == total;
-                                    let text = if all { "Deselect All" } else { "Select All" };
-                                    if ui
-                                        .add_enabled(
-                                            !binding,
-                                            ghost_button(colors, text, egui::vec2(110.0, 22.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        for c in &mut picker.candidates {
-                                            c.selected = !all;
-                                        }
-                                    }
-                                },
-                            );
-                        });
+                        field_label(
+                            ui,
+                            &colors.text_muted,
+                            &format!("ADDRESSES ({})", proofs.len()),
+                        );
                         ui.add_space(6.0);
-                        for candidate in &mut picker.candidates {
-                            ui.add_enabled(
-                                !binding,
-                                egui::Checkbox::new(
-                                    &mut candidate.selected,
-                                    egui::RichText::new(truncate_middle(
-                                        &candidate.address,
-                                        16,
-                                        10,
+                        // Scrolls, so a page that asks for many addresses
+                        // can't push the buttons off the window.
+                        egui::ScrollArea::vertical()
+                            .max_height(screen_rect.height() * 0.45)
+                            .show(ui, |ui| {
+                                for request in proofs {
+                                    let other = request.proof.message();
+                                    // One bind asks for one site and account.
+                                    // A proof for another is shown as such,
+                                    // so it cannot ride along unseen.
+                                    let same_request = other.domain == message.domain
+                                        && other.account == message.account;
+                                    let address = truncate_middle(&request.address, 16, 10);
+                                    let line = if same_request {
+                                        address
+                                    } else {
+                                        format!(
+                                            "{}  for {} · {}",
+                                            address,
+                                            other.domain,
+                                            truncate_middle(&other.account, 10, 6)
+                                        )
+                                    };
+                                    ui.label(egui::RichText::new(line).size(11.5).color(
+                                        if same_request {
+                                            colors.text
+                                        } else {
+                                            colors.warn
+                                        },
                                     ))
-                                    .size(11.5)
-                                    .color(colors.text),
-                                ),
-                            )
-                            .on_hover_text(&candidate.address);
-                        }
+                                    .on_hover_text(&request.address);
+                                }
+                            });
                         ui.add_space(14.0);
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !binding,
-                                    ghost_button(colors, "Cancel", egui::vec2(100.0, 30.0)),
+                        if !reachable {
+                            ui.label(
+                                egui::RichText::new(
+                                    "The page is not reachable right now. It gets what you \
+                                     sign only if it comes back.",
                                 )
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                            let label = format!("Confirm & Sign ({})", selected);
-                            if ui
-                                .add_enabled(
-                                    !binding && selected > 0,
-                                    accent_button(colors, &label, egui::vec2(200.0, 30.0)),
-                                )
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                        });
-                        if binding {
-                            ui.add_space(10.0);
-                            let text = if self.governance.bind_uses_fido2 {
-                                FIDO2_WAITING_TEXT
-                            } else {
-                                "Checking the server's event, signing and binding…"
-                            };
-                            device_waiting_line(ui, colors, text);
+                                .size(11.0)
+                                .color(colors.warn),
+                            );
+                            ui.add_space(8.0);
                         }
+                        let label = format!("Sign ({})", proofs.len());
+                        answer = answer_buttons(ui, colors, &label);
                     });
             });
 
-        if confirm {
-            self.confirm_governance_binding();
-        } else if cancel || (backdrop_clicked && !binding) {
-            self.cancel_governance_binding();
+        // No answer is taken while a batch is being signed, so the buttons
+        // clicked are those of the connect request if there is one.
+        match (answer, asks_connect) {
+            (Some(approve), true) => self.answer_governance_connect(approve),
+            (Some(true), false) => self.approve_governance_proofs(),
+            (Some(false), false) => self.reject_governance_proofs(),
+            (None, _) => {}
         }
     }
+}
+
+/// The page's own name for itself, marked as its claim.
+fn page_label(page_name: &Option<String>) -> String {
+    match page_name {
+        Some(name) => format!("calls itself \"{}\"", name),
+        None => "gave no name".to_string(),
+    }
+}
+
+fn modal_title(ui: &mut egui::Ui, colors: &AppColors, title: &str, note: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .font(display_font(16.0))
+            .color(colors.text),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(note)
+            .size(11.0)
+            .color(colors.text_muted),
+    );
+    ui.add_space(14.0);
+}
+
+/// Reject and an approving button. Returns the one clicked: `true` for
+/// approval.
+fn answer_buttons(ui: &mut egui::Ui, colors: &AppColors, approve_label: &str) -> Option<bool> {
+    let mut answer = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add(ghost_button(colors, "Reject", egui::vec2(100.0, 30.0)))
+            .clicked()
+        {
+            answer = Some(false);
+        }
+        if ui
+            .add(accent_button(
+                colors,
+                approve_label,
+                egui::vec2(200.0, 30.0),
+            ))
+            .clicked()
+        {
+            answer = Some(true);
+        }
+    });
+    answer
 }
 
 fn field_label(ui: &mut egui::Ui, color: &egui::Color32, text: &str) {
