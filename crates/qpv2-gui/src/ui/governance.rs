@@ -5,7 +5,7 @@
 use eframe::egui;
 
 use super::utils::{
-    accent_button, data_row, device_waiting_line, fido2_waiting_line, ghost_button, panel_frame,
+    accent_button, device_waiting_line, fido2_waiting_line, ghost_button, panel_frame,
     section_header, truncate_middle,
 };
 use crate::governance::ProofRequest;
@@ -85,17 +85,21 @@ impl App {
         } else {
             "Testnet"
         };
-        let leave = if pairing.paired {
-            data_row(ui, &self.colors, "Page", &page_label(&pairing.page_name));
-            data_row(ui, &self.colors, "Network", network);
-            ui.add_space(4.0);
+        // Until the user has approved the connection, the dialog is where
+        // they act, so this shows no button of its own while it is open.
+        let leave = if pairing.paired && pairing.connected {
             if pairing.reachable {
+                let site = match &pairing.page_name {
+                    Some(name) => name.as_str(),
+                    None => "a site",
+                };
                 ui.label(
-                    egui::RichText::new(
-                        "Paired. Carry on in the page: what it asks for opens here to approve.",
-                    )
-                    .size(11.0)
-                    .color(self.colors.text_muted),
+                    egui::RichText::new(format!(
+                        "Connected to {} on {}. What it asks for opens here to approve.",
+                        site, network
+                    ))
+                    .size(12.5)
+                    .color(self.colors.text),
                 );
             } else {
                 device_waiting_line(ui, &self.colors, "The page is not reachable. Trying again…");
@@ -108,17 +112,26 @@ impl App {
                     .color(self.colors.text_muted),
                 );
             }
-            "Disconnect"
+            Some("Disconnect")
+        } else if pairing.connect_requested() {
+            ui.label(
+                egui::RichText::new("Approve or reject the connection in the dialog.")
+                    .size(11.0)
+                    .color(self.colors.text_muted),
+            );
+            None
         } else {
             device_waiting_line(ui, &self.colors, "Reaching the page…");
-            "Cancel"
+            Some("Cancel")
         };
-        ui.add_space(12.0);
-        if ui
-            .add(ghost_button(&self.colors, leave, egui::vec2(140.0, 30.0)))
-            .clicked()
-        {
-            self.end_governance_pairing();
+        if let Some(leave) = leave {
+            ui.add_space(12.0);
+            if ui
+                .add(ghost_button(&self.colors, leave, egui::vec2(140.0, 30.0)))
+                .clicked()
+            {
+                self.end_governance_pairing();
+            }
         }
     }
 
@@ -198,16 +211,17 @@ impl App {
                             return;
                         }
                         if asks_connect {
+                            let title = match &page_name {
+                                Some(name) => format!("CONNECT TO {} {}", name, network),
+                                None => format!("CONNECT TO A SITE ON {}", network),
+                            };
                             modal_title(
                                 ui,
                                 colors,
-                                "CONNECT TO A WEB PAGE",
+                                &title.to_uppercase(),
                                 "The page will see this wallet's addresses and can ask you to \
                                  prove you control them. It cannot move funds.",
                             );
-                            data_row(ui, colors, "Page", &page_label(&page_name));
-                            data_row(ui, colors, "Network", network);
-                            ui.add_space(14.0);
                             answer = answer_buttons(ui, colors, "Connect");
                             return;
                         }
@@ -217,14 +231,14 @@ impl App {
 
                         proofs_title(ui);
                         let message = first.proof.message();
-                        data_row(ui, colors, "Site", &message.domain);
-                        data_row(
+                        info_row(ui, colors, "Site", &message.domain);
+                        info_row(
                             ui,
                             colors,
                             "Account",
                             &truncate_middle(&message.account, 20, 12),
                         );
-                        data_row(ui, colors, "Network", network);
+                        info_row(ui, colors, "Network", network);
                         ui.add_space(12.0);
                         field_label(
                             ui,
@@ -293,12 +307,21 @@ impl App {
     }
 }
 
-/// The page's own name for itself, marked as its claim.
-fn page_label(page_name: &Option<String>) -> String {
-    match page_name {
-        Some(name) => format!("calls itself \"{}\"", name),
-        None => "gave no name".to_string(),
-    }
+/// Width of the label column, so the values line up.
+const INFO_LABEL_WIDTH: f32 = 90.0;
+
+/// A label and its value, the value left-aligned in a column after the
+/// label.
+fn info_row(ui: &mut egui::Ui, colors: &AppColors, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        let label = ui.label(
+            egui::RichText::new(label.to_uppercase())
+                .font(label_font(9.5))
+                .color(colors.text_muted),
+        );
+        ui.add_space((INFO_LABEL_WIDTH - label.rect.width()).max(8.0));
+        ui.label(egui::RichText::new(value).size(12.5).color(colors.text));
+    });
 }
 
 fn modal_title(ui: &mut egui::Ui, colors: &AppColors, title: &str, note: &str) {
@@ -320,23 +343,29 @@ fn modal_title(ui: &mut egui::Ui, colors: &AppColors, title: &str, note: &str) {
 /// approval.
 fn answer_buttons(ui: &mut egui::Ui, colors: &AppColors, approve_label: &str) -> Option<bool> {
     let mut answer = None;
+    // Right-aligned with the approving button last, as in the app's other
+    // dialogs. Laid out right to left, so it comes first here, and inside a
+    // row so the buttons stay on one line's height.
     ui.horizontal(|ui| {
-        if ui
-            .add(ghost_button(colors, "Reject", egui::vec2(100.0, 30.0)))
-            .clicked()
-        {
-            answer = Some(false);
-        }
-        if ui
-            .add(accent_button(
-                colors,
-                approve_label,
-                egui::vec2(200.0, 30.0),
-            ))
-            .clicked()
-        {
-            answer = Some(true);
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(accent_button(
+                    colors,
+                    approve_label,
+                    egui::vec2(140.0, 30.0),
+                ))
+                .clicked()
+            {
+                answer = Some(true);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(ghost_button(colors, "Reject", egui::vec2(140.0, 30.0)))
+                .clicked()
+            {
+                answer = Some(false);
+            }
+        });
     });
     answer
 }

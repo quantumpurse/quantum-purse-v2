@@ -53,6 +53,8 @@ pub(crate) struct PagePairing {
     events: Receiver<Event>,
     /// Whether the page has accepted the pairing.
     pub(crate) paired: bool,
+    /// Whether the user has approved the page's request to connect.
+    pub(crate) connected: bool,
     /// Whether the paired page can be reached now. A page that was closed
     /// or reloaded without saying goodbye stays unreachable.
     pub(crate) reachable: bool,
@@ -396,6 +398,7 @@ impl App {
                     node,
                     events,
                     paired: false,
+                    connected: false,
                     reachable: true,
                     page_name: None,
                     connect: None,
@@ -412,14 +415,21 @@ impl App {
         self.status = Status::Info("Disconnected from the page.".to_string());
     }
 
+    /// Connect, or Reject. Rejecting ends the pairing: a site the user
+    /// turned away has nothing left to ask.
     pub(crate) fn answer_governance_connect(&mut self, approve: bool) {
-        let answer = self
-            .governance
-            .pairing
-            .as_mut()
-            .and_then(|p| p.connect.take());
-        if let Some(answer) = answer {
-            let _ = answer.send(approve);
+        let Some(pairing) = &mut self.governance.pairing else {
+            return;
+        };
+        let Some(answer) = pairing.connect.take() else {
+            return;
+        };
+        let _ = answer.send(approve);
+        if approve {
+            pairing.connected = true;
+        } else {
+            self.governance.pairing = None;
+            self.status = Status::Info("Connection rejected.".to_string());
         }
     }
 
@@ -554,7 +564,11 @@ impl App {
                     tracing::error!("{}", e);
                     ended = Some(Status::Error(e));
                 }
-                Ok(Event::Connect(answer)) => pairing.connect = Some(answer),
+                // A new request to connect withdraws the last approval.
+                Ok(Event::Connect(answer)) => {
+                    pairing.connected = false;
+                    pairing.connect = Some(answer);
+                }
                 Ok(Event::Proof(request)) => pairing.proofs.push(*request),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
