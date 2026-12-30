@@ -32,9 +32,8 @@ use serde::{Deserialize, Serialize};
 /// So each signature held has been checked against its signer's key and the
 /// request's message, and there is at most one per signer.
 ///
-/// Its JSON is the signing request's, with a `signatures` list added. An
-/// older wallet reads it as a plain request and ignores the list, and a
-/// request file without the list reads as one with no signatures yet.
+/// Its JSON has two parts: `request`, the signing request, and
+/// `signatures`, the list collected so far.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "ReprPartiallySignedTx", into = "ReprPartiallySignedTx")]
 pub struct PartiallySignedTx {
@@ -44,11 +43,15 @@ pub struct PartiallySignedTx {
 
 /// The JSON form of a [`PartiallySignedTx`]. Reading one goes through the
 /// `TryFrom` below, which checks every signature it carries.
+///
+/// Reading refuses a field this wallet doesn't know, here and in the
+/// wallet's own types below, so two wallets never read one file
+/// differently. CKB's types in the file are read as CKB reads them (see
+/// `ReprSigningRequest`).
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReprPartiallySignedTx {
-    #[serde(flatten)]
     request: SigningRequest,
-    #[serde(default)]
     signatures: Vec<MsigSignature>,
 }
 
@@ -622,26 +625,6 @@ mod tests {
         assert!(err.contains("lists two signatures from S1"), "{err}");
     }
 
-    /// A request file from before signatures travelled reads as a file with
-    /// none yet, and an older wallet reads the new file as its request.
-    #[test]
-    fn old_request_files_and_new_files_read_both_ways() {
-        let signers = signers();
-        let config = multisig(&signers, 0, 2);
-        let request = send_request(&config, 100);
-
-        let old_file = serde_json::to_string(&request).unwrap();
-        let tx: PartiallySignedTx = serde_json::from_str(&old_file).unwrap();
-        assert!(tx.signatures().is_empty());
-        assert_eq!(tx.request().signing_message(), request.signing_message());
-
-        let mut tx = tx;
-        tx.add_signature(sign_as(&request, &signers, 0)).unwrap();
-        let new_file = serde_json::to_string(&tx).unwrap();
-        let as_request: SigningRequest = serde_json::from_str(&new_file).unwrap();
-        assert_eq!(as_request.signing_message(), request.signing_message());
-    }
-
     /// Merging keeps one signature per signer: a signer both copies hold
     /// keeps the one already there.
     #[test]
@@ -718,8 +701,8 @@ mod tests {
         let mut tx = PartiallySignedTx::new(request.clone());
         tx.add_signature(sign_as(&request, &signers, 0)).unwrap();
         let mut json = serde_json::to_value(&tx).unwrap();
-        let newer = json["version"].as_u64().unwrap() + 1;
-        json["version"] = newer.into();
+        let newer = json["request"]["version"].as_u64().unwrap() + 1;
+        json["request"]["version"] = newer.into();
 
         let err = serde_json::from_value::<PartiallySignedTx>(json)
             .unwrap_err()

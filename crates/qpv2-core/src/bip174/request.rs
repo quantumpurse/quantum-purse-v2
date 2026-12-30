@@ -22,8 +22,10 @@ use std::fmt;
 pub(crate) const REQUEST_VERSION: u8 = 1;
 
 /// The requester's own description of a transaction, which nothing checks.
-/// Co-signers see the summary built from the transaction instead.
+/// Co-signers see the summary built from the transaction instead. Reading
+/// one refuses a field this wallet doesn't know.
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SigningMetadata {
     /// Sender address (bech32m).
     pub from_address: String,
@@ -104,7 +106,14 @@ impl fmt::Debug for SigningRequest {
 /// through the checks in the `TryFrom` below, which `new()` also goes
 /// through; writing turns a request back with the `From`. Never use it as a
 /// request anywhere else.
+///
+/// Reading refuses a field this wallet doesn't know, here and in the
+/// wallet's own types below it, so two wallets never read one file
+/// differently. The rest are CKB's types, read as CKB reads them: those
+/// inside the transaction refuse such a field too, while an input cell and
+/// a header read past it.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReprSigningRequest {
     version: u8,
     unsigned_tx: ckb_jsonrpc_types::Transaction,

@@ -37,8 +37,11 @@ pub struct Signer {
 }
 
 /// A `Signer` as written in JSON. Reading one goes through [`Signer::new`],
-/// so a saved key of the wrong length is refused like a typed one.
+/// so a saved key of the wrong length is refused like a typed one. A field
+/// this crate doesn't know is refused too, so two programs never read one
+/// signer differently.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReprSigner {
     index: u8,
     variant: SpxVariant,
@@ -167,8 +170,10 @@ pub struct MultisigConfig {
 /// A `MultisigConfig` as written in JSON. Reading one goes through the
 /// `TryFrom` below, which places the signers by index and checks the lock
 /// script's rules, the same as [`MultisigConfig::new_multisig`]. One signer
-/// is accepted here: a single-sig account is saved as a 1-of-1.
+/// is accepted here: a single-sig account is saved as a 1-of-1. A field this
+/// crate doesn't know is refused.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReprMultisigConfig {
     required_first_n: u8,
     threshold: u8,
@@ -583,8 +588,10 @@ pub struct LocalSigner {
 
 /// One signer's signature for a multisig spend: the signer's place in the
 /// config and the raw SPHINCS+ signature, as
-/// [`MultisigConfig::assemble_multisig_witness`] takes it.
+/// [`MultisigConfig::assemble_multisig_witness`] takes it. Reading one from
+/// JSON refuses a field this crate doesn't know.
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct MsigSignature {
     /// Index of the signer within the multisig config's signers array.
     pub signer_index: usize,
@@ -698,6 +705,34 @@ mod tests {
                 .contains(&format!("got {}", SHA2_128S_PK_LEN - 1)),
             "{err}"
         );
+    }
+
+    /// A config, a signer or a signature holding a field this crate doesn't
+    /// know is refused. Reading past it would let two programs take one
+    /// JSON differently, and writing it back would drop the field.
+    #[test]
+    fn json_with_an_unknown_field_is_refused() {
+        let config = MultisigConfig::new_multisig(1, 2, vec![key(0, 1), key(1, 2)]).unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+
+        let mut edited = json.clone();
+        edited["unknown_field"] = serde_json::json!(1);
+        let err = serde_json::from_value::<MultisigConfig>(edited).unwrap_err();
+        assert!(err.to_string().contains("unknown_field"), "{err}");
+
+        let mut edited = json;
+        edited["signers"][0]["unknown_field"] = serde_json::json!(1);
+        let err = serde_json::from_value::<MultisigConfig>(edited).unwrap_err();
+        assert!(err.to_string().contains("unknown_field"), "{err}");
+
+        let signature = MsigSignature {
+            signer_index: 0,
+            signature: vec![1],
+        };
+        let mut edited = serde_json::to_value(&signature).unwrap();
+        edited["unknown_field"] = serde_json::json!(1);
+        let err = serde_json::from_value::<MsigSignature>(edited).unwrap_err();
+        assert!(err.to_string().contains("unknown_field"), "{err}");
     }
 
     /// Single-sig accounts are saved as 1-of-1 configs, in either

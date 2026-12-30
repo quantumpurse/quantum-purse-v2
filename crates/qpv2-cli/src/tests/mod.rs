@@ -1360,6 +1360,102 @@ fn multisig_merge_should_combine_copies_signed_by_different_wallets() {
     assert_eq!(fs::read(copies[2].path()).unwrap(), others[1]);
 }
 
+/// Every multisig command should refuse a file holding a field this wallet
+/// doesn't know, in any object the wallet defines, and name the field.
+///
+/// A wallet that skips a field it doesn't know shows a signer less than the
+/// file says, and a wallet that does know the field may show something else:
+/// two signers would approve one file while reading it differently. A merge
+/// that skipped it would also write the file back without it. Here a file
+/// with S1's signature gets one unknown field in each of its objects in turn:
+/// the top level, the request, the description, the multisig, a signer and a
+/// signature. Each command that reads a file is then given it: `show`,
+/// `sign`, `merge` (as the file merged into and as a copy merged from) and
+/// `submit`. The transaction, a spent cell and a header are left out: those
+/// are CKB's own types, and the wallet reads them as CKB does.
+#[test]
+fn multisig_commands_should_refuse_a_file_with_a_field_they_do_not_know() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let s1 = keychain_wallet("s1");
+    let s2 = keychain_wallet("s2");
+    let unsigned = unsigned_multisig_tx(&multisig_of(&[s1, s2], 0, 2), false);
+    let changed = TestFile::new("multisig-unknown-field");
+    let other = TestFile::new("multisig-unknown-field-other");
+    write_multisig_tx(&signed_by(&unsigned, 0, s1), &changed);
+    let as_written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(changed.path()).unwrap()).unwrap();
+    let others_copy = signed_by(&unsigned, 1, s2);
+    // The file as written is shown, so a refusal below comes from the added
+    // field.
+    qp(&["multisig", "show", changed.path()], &[]).unwrap();
+    let places = [
+        ("the top level", ""),
+        ("the request", "/request"),
+        ("the description", "/request/metadata"),
+        ("the multisig", "/request/multisig_config"),
+        ("a signer", "/request/multisig_config/signers/0"),
+        ("a signature", "/signatures/0"),
+    ];
+    let mut accepted = Vec::new();
+
+    for (place, pointer) in places {
+        let mut json = as_written.clone();
+        json.pointer_mut(pointer)
+            .and_then(|object| object.as_object_mut())
+            .unwrap()
+            .insert("unknown_field".to_string(), 1.into());
+        let with_unknown_field = serde_json::to_string_pretty(&json).unwrap();
+        let commands: [(&str, Vec<&str>); 5] = [
+            ("show", vec!["multisig", "show", changed.path()]),
+            (
+                "sign",
+                vec!["multisig", "sign", changed.path(), "--wallet", "s2"],
+            ),
+            (
+                "merge into it",
+                vec!["multisig", "merge", changed.path(), other.path()],
+            ),
+            (
+                "merge from it",
+                vec!["multisig", "merge", other.path(), changed.path()],
+            ),
+            // The node address is one where nothing listens, should the
+            // command get as far as the network.
+            (
+                "submit",
+                vec![
+                    "multisig",
+                    "submit",
+                    changed.path(),
+                    "--rpc-url",
+                    "http://127.0.0.1:1",
+                ],
+            ),
+        ];
+        for (command, args) in commands {
+            // Written again for each command: a merge that accepted the file
+            // saves over it.
+            fs::write(changed.path(), &with_unknown_field).unwrap();
+            write_multisig_tx(&others_copy, &other);
+            // "no" answers `sign`'s question, should it get that far.
+            let refused = match qp(&args, &["no"]) {
+                Err(e) => e.contains("unknown_field"),
+                Ok(()) => false,
+            };
+            if !refused {
+                accepted.push(format!("{command}: {place}"));
+            }
+        }
+    }
+
+    assert!(
+        accepted.is_empty(),
+        "an unknown field was accepted by:\n{}",
+        accepted.join("\n")
+    );
+}
+
 /// `multisig submit` should refuse a file without enough signatures, before
 /// reaching the network.
 ///
