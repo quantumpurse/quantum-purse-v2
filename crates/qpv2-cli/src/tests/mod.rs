@@ -138,6 +138,7 @@ fn message_signature_by(id: u32, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
             None,
             account.lock_args().to_string(),
             message.to_vec(),
+            None,
         )
         .unwrap()
 }
@@ -952,6 +953,69 @@ fn what_util_sign_prints_should_verify_with_util_verify() {
     assert!(qp(&verify, &[]).is_ok());
 }
 
+/// A message signed with `--context` should verify with that context only.
+///
+/// The context says what a signature is for, such as confirming a multisig's
+/// setup. If either command ignored it, a signature made for one purpose
+/// would pass for another, and one made elsewhere with the context would fail.
+#[test]
+fn a_message_signed_with_a_context_should_verify_with_that_context_only() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let mine = keychain_wallet("mine");
+    let account = KeyVault::get_all_lock_args(mine).unwrap().remove(0);
+    let message = hex::encode(b"a message");
+    let context = ["--context", "ckb-multisig-setup/v1"];
+    printed::take();
+
+    let sign = ["util", "sign", "--account", &account, "--message", &message];
+    qp(&[&sign[..], &context].concat(), &[]).unwrap();
+
+    let (out, _) = printed::take();
+    let values: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .collect();
+    assert_eq!(values.len(), 2, "util sign printed:\n{out}");
+    let verify = [
+        "util",
+        "verify",
+        "--variant",
+        "Sha2128F",
+        "--public-key",
+        values[1],
+        "--message",
+        &message,
+        "--signature",
+        values[0],
+    ];
+    assert!(qp(&[&verify[..], &context].concat(), &[]).is_ok());
+    assert!(qp(&[&verify[..], &["--context", "another/v1"]].concat(), &[]).is_err());
+    assert!(qp(&verify, &[]).is_err());
+}
+
+/// `util sign` should refuse an empty context and print no signature.
+///
+/// A transaction is signed with an empty context. Someone could hand a user a
+/// transaction's hash as the message and ask for an empty context, and the
+/// signature would then move the user's coins.
+#[test]
+fn util_sign_should_refuse_an_empty_context() {
+    let _store = TestStore::new();
+    let _keychain = MockKeychain::new();
+    let mine = keychain_wallet("mine");
+    let account = KeyVault::get_all_lock_args(mine).unwrap().remove(0);
+    let message = hex::encode([7u8; 32]);
+    let sign = ["util", "sign", "--account", &account, "--message", &message];
+    printed::take();
+
+    assert!(qp(&[&sign[..], &["--context", ""]].concat(), &[]).is_err());
+
+    assert_eq!(printed::take().0, "");
+    // The same command without the context works, so the refusal is for it.
+    assert!(qp(&sign, &[]).is_ok());
+}
+
 /// What `util sign` prints should not pass as a transaction's signature.
 ///
 /// A transaction is approved by a signature over its 32-byte hash. Someone
@@ -990,7 +1054,14 @@ fn what_util_sign_prints_should_not_pass_as_a_transactions_signature() {
     let (signature, public_key) = (&values[0], &values[1]);
     let variant = SpxVariant::Sha2128F;
     assert_eq!(
-        KeyVault::verify_message(variant, public_key, &message, signature),
+        KeyVault::verify_message(variant, public_key, &message, signature, None),
+        Ok(true)
+    );
+    // The context used when none is given, written out: with another one,
+    // signatures made by earlier versions would no longer verify.
+    let default_context = Some("quantum-purse-v2/signed-message/v1");
+    assert_eq!(
+        KeyVault::verify_message(variant, public_key, &message, signature, default_context),
         Ok(true)
     );
     assert_eq!(

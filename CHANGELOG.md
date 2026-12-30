@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `qp util sign` and `qp util verify` take a `--context` that names what the signature is for. Without it the context is `quantum-purse-v2/signed-message/v1`, as before; an empty one is refused.
+
 ## [2.0.0-rc.8] - 2026-12-13
 
 ### Upgrading from RC7

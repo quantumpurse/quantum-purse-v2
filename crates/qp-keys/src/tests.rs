@@ -416,19 +416,17 @@ fn fixed_seed(variant: SpxVariant) -> Vec<u8> {
 /// is.
 const SIGNED_BYTES: [u8; 32] = [7u8; 32];
 
-/// The header given to `ckb_sign` in the tests below: a single-sig account's.
-const HEADER: [u8; 4] = [0x80, 1, 1, 1];
+/// The context every set signs `SIGNED_BYTES` with as a message.
+const CONTEXT: &[u8] = b"context/v1";
 
 /// What one parameter set makes of `SIGNED_BYTES` with each signing function.
 struct Signed {
     variant: SpxVariant,
     public_key: Vec<u8>,
-    /// From `sign`.
+    /// From `raw_sign`.
     raw_signature: Vec<u8>,
     /// From `sign_message`.
     message_signature: Vec<u8>,
-    /// From `ckb_sign`, with `HEADER`.
-    witness_lock: Vec<u8>,
 }
 
 /// The stack each signing thread gets: what a program's main thread has.
@@ -436,20 +434,24 @@ struct Signed {
 /// because unoptimised code keeps every local value on the stack.
 const SIGNING_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-// `ckb_sign` is deprecated but still published, so it keeps its tests until
-// it is removed.
-#[allow(deprecated)]
 fn signed_by(variant: SpxVariant) -> Signed {
     let (public_key, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
-    let (raw_signature, _) = sign(variant, &private_key, &SIGNED_BYTES).unwrap();
-    let (message_signature, _) = sign_message(variant, &private_key, &SIGNED_BYTES).unwrap();
-    let witness_lock = ckb_sign(variant, &private_key, &SIGNED_BYTES, HEADER).unwrap();
+    let (raw_signature, raw_signer) = raw_sign(variant, &private_key, &SIGNED_BYTES).unwrap();
+    let (message_signature, message_signer) =
+        sign_message(variant, &private_key, &SIGNED_BYTES, CONTEXT).unwrap();
+    // The key given back with a signature must be the account's: whoever
+    // checks the signature is handed that one.
+    assert_eq!(raw_signer[..], public_key[..], "{variant}: raw_sign");
+    assert_eq!(
+        message_signer[..],
+        public_key[..],
+        "{variant}: sign_message"
+    );
     Signed {
         variant,
         public_key: public_key.to_vec(),
         raw_signature,
         message_signature,
-        witness_lock,
     }
 }
 
@@ -479,45 +481,10 @@ fn signed_by_every_set() -> &'static [Signed] {
     })
 }
 
-/// `ckb_sign` should give, for every parameter set, the header, that set's
-/// signed flag, the public key, then a signature `verify` accepts.
+/// A message signature should not pass as a transaction signature, nor a
+/// transaction's as a message signature, for every parameter set.
 ///
-/// This is the layout the lock script reads a single-sig witness in. Anything
-/// else is refused by the chain, and the coins of every account of that set
-/// could not move. The flags are written out from the lock script's own
-/// numbering of the sets, 48 to 59: that number doubled, plus one to say a
-/// signature follows.
-#[test]
-fn test_ckb_sign_gives_the_witness_lock_the_lock_script_reads() {
-    let signed_flags = [97, 99, 101, 103, 105, 107, 109, 111, 113, 115, 117, 119];
-    for (signed, flag) in signed_by_every_set().iter().zip(signed_flags) {
-        let Signed {
-            variant,
-            public_key,
-            witness_lock,
-            ..
-        } = signed;
-        let key_end = 5 + public_key.len();
-        assert_eq!(witness_lock[..4], HEADER, "{variant}");
-        assert_eq!(witness_lock[4], flag, "{variant}");
-        assert_eq!(witness_lock[5..key_end], public_key[..], "{variant}");
-        assert_eq!(
-            verify(
-                *variant,
-                public_key,
-                &SIGNED_BYTES,
-                &witness_lock[key_end..]
-            ),
-            Ok(true),
-            "{variant}"
-        );
-    }
-}
-
-/// A message signature should not pass as a raw signature, nor a raw one as a
-/// message signature, for every parameter set.
-///
-/// A raw signature over a transaction's hash is what moves coins. If a
+/// A signature over a transaction's hash is what moves coins. If a
 /// message signature passed as one, anybody could get a transaction signed by
 /// calling its hash a message. The other way round, a signature taken from a
 /// transaction must not be shown as the account's word on something else.
@@ -532,19 +499,19 @@ fn test_message_and_raw_signatures_do_not_pass_as_each_other() {
             ..
         } = signed;
         assert_eq!(
-            verify(*variant, public_key, &SIGNED_BYTES, message_signature),
+            raw_verify(*variant, public_key, &SIGNED_BYTES, message_signature),
             Ok(false),
-            "{variant}: a message signature passed as a raw one"
+            "{variant}: a message signature passed as a transaction's"
         );
         assert_eq!(
-            verify_message(*variant, public_key, &SIGNED_BYTES, raw_signature),
+            verify_message(*variant, public_key, &SIGNED_BYTES, raw_signature, CONTEXT),
             Ok(false),
-            "{variant}: a raw signature passed as a message signature"
+            "{variant}: a transaction signature passed as a message signature"
         );
     }
 }
 
-/// What `sign` makes should pass `verify`, and what `sign_message` makes
+/// What `raw_sign` makes should pass `raw_verify`, and what `sign_message` makes
 /// should pass `verify_message`, for every parameter set.
 ///
 /// Each set has its own code path for signing and for checking. One that
@@ -562,49 +529,99 @@ fn test_what_each_signing_function_makes_passes_its_own_check() {
             ..
         } = signed;
         assert_eq!(
-            verify(*variant, public_key, &SIGNED_BYTES, raw_signature),
+            raw_verify(*variant, public_key, &SIGNED_BYTES, raw_signature),
             Ok(true),
-            "{variant}: sign"
+            "{variant}: raw_sign"
         );
         assert_eq!(
-            verify_message(*variant, public_key, &SIGNED_BYTES, message_signature),
+            verify_message(
+                *variant,
+                public_key,
+                &SIGNED_BYTES,
+                message_signature,
+                CONTEXT
+            ),
             Ok(true),
             "{variant}: sign_message"
         );
     }
 }
 
-/// The label a message signature carries should not change.
+/// A message signed with a context of the caller's should verify with that
+/// context only.
 ///
-/// Whoever checks a message signature outside this crate gives the SPHINCS+
-/// library the label as its context, written out as it is below. If the label
-/// changed, or stopped being passed as the context, every message signature
-/// made before would fail, here and for every outside checker. So the check
-/// is made the way an outsider makes it: with the library directly.
+/// The context says what a signature is for. If it were dropped on the way, a
+/// signature made for one purpose would pass for another, or as a
+/// transaction's. If it were changed on the way, other apps' signatures would
+/// fail here and ours there, so it is also checked as an outsider does: with
+/// the library directly.
 #[test]
-fn test_message_signature_verifies_with_the_label_written_out() {
+fn test_message_signature_verifies_with_its_own_context_only() {
     use fips205::slh_dsa_sha2_128f::{PublicKey, PK_LEN, SIG_LEN};
     use fips205::traits::{SerDes, Verifier};
     let variant = SpxVariant::Sha2128F;
     let (_, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
     let message = b"a message";
 
-    let (signature, public_key) = sign_message(variant, &private_key, message).unwrap();
+    let (signature, public_key) =
+        sign_message(variant, &private_key, message, b"context/v1").unwrap();
+
+    let with_context = |context| verify_message(variant, &public_key, message, &signature, context);
+    assert_eq!(with_context(b"context/v1"), Ok(true));
+    assert_eq!(with_context(b"context/v2"), Ok(false));
+    assert_eq!(
+        raw_verify(variant, &public_key, message, &signature),
+        Ok(false)
+    );
 
     let public_key: [u8; PK_LEN] = public_key[..].try_into().unwrap();
     let signature: [u8; SIG_LEN] = signature[..].try_into().unwrap();
     let public_key = PublicKey::try_from_bytes(public_key).unwrap();
-    assert!(public_key.verify(message, &signature, b"quantum-purse-v2/signed-message/v1"));
+    assert!(public_key.verify(message, &signature, b"context/v1"));
 }
 
-/// `sign` and `ckb_sign` should refuse a private key of the wrong length,
+/// A message should be neither signed nor checked with an empty context, or
+/// with one above 255 bytes.
+///
+/// A transaction is signed with an empty context. Someone could pass its hash
+/// off as a message, and a signature with an empty context would then
+/// authorise it. The shortest and the longest context that can be used should
+/// work for both.
+#[test]
+fn test_message_contexts_that_cannot_be_used_are_refused() {
+    let variant = SpxVariant::Sha2128F;
+    let (_, private_key) = derive_spx_keys(variant, &fixed_seed(variant), 0).unwrap();
+    let message = [7u8; 32];
+    let (raw_signature, public_key) = raw_sign(variant, &private_key, &message).unwrap();
+
+    assert!(sign_message(variant, &private_key, &message, b"").is_err());
+    // Signing with a longer context is left out: the library refuses that by
+    // itself, so it would not show that ours does.
+    for context in [vec![], vec![b'a'; 256]] {
+        let len = context.len();
+        assert!(
+            verify_message(variant, &public_key, &message, &raw_signature, &context).is_err(),
+            "checked with a {len}-byte context"
+        );
+    }
+    for context in [vec![b'a'; 1], vec![b'a'; 255]] {
+        let len = context.len();
+        let (signature, _) = sign_message(variant, &private_key, &message, &context).unwrap();
+        assert_eq!(
+            verify_message(variant, &public_key, &message, &signature, &context),
+            Ok(true),
+            "a {len}-byte context"
+        );
+    }
+}
+
+/// `raw_sign` should refuse a private key of the wrong length,
 /// with an error and not a crash.
 ///
 /// A key cut short in storage, or one that belongs to another parameter set,
 /// must stop the signing with a message the wallet can show. For every set: no
 /// key at all, a byte short and a byte long.
 #[test]
-#[allow(deprecated)]
 fn test_signing_refuses_a_private_key_of_the_wrong_length() {
     for variant in ALL_VARIANTS {
         // A private key is four values of the set's size: 64, 96 or 128 bytes.
@@ -612,18 +629,14 @@ fn test_signing_refuses_a_private_key_of_the_wrong_length() {
         for len in [0, size - 1, size + 1] {
             let key = vec![1u8; len];
             assert!(
-                sign(variant, &key, b"a message").is_err(),
-                "{variant}: sign took a {len}-byte key"
-            );
-            assert!(
-                ckb_sign(variant, &key, b"a message", HEADER).is_err(),
-                "{variant}: ckb_sign took a {len}-byte key"
+                raw_sign(variant, &key, b"a message").is_err(),
+                "{variant}: raw_sign took a {len}-byte key"
             );
         }
     }
 }
 
-/// `verify` should refuse a public key or signature of the wrong length, with
+/// `raw_verify` should refuse a public key or signature of the wrong length, with
 /// an error and not a crash.
 ///
 /// What is checked comes from outside: a file, a co-signer, another program.
@@ -637,20 +650,20 @@ fn test_verify_refuses_a_key_or_signature_of_the_wrong_length() {
         let signature_len = variant.signature_len();
         for len in [0, key_len - 1, key_len + 1] {
             assert!(
-                verify(
+                raw_verify(
                     variant,
                     &vec![1u8; len],
                     b"a message",
                     &vec![1u8; signature_len]
                 )
                 .is_err(),
-                "{variant}: verify took a {len}-byte key"
+                "{variant}: raw_verify took a {len}-byte key"
             );
         }
         for len in [0, signature_len - 1, signature_len + 1] {
             assert!(
-                verify(variant, &vec![1u8; key_len], b"a message", &vec![1u8; len]).is_err(),
-                "{variant}: verify took a {len}-byte signature"
+                raw_verify(variant, &vec![1u8; key_len], b"a message", &vec![1u8; len]).is_err(),
+                "{variant}: raw_verify took a {len}-byte signature"
             );
         }
     }

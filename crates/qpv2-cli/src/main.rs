@@ -72,6 +72,15 @@ struct VariantArg {
     variant: SpxVariant,
 }
 
+/// The `--context` argument: what a message signature is for. One definition,
+/// so signing and verifying describe it the same way.
+#[derive(clap::Args)]
+struct ContextArg {
+    /// SPHINCS+ context as plain text, not hex, 1 to 255 bytes: what the signature is for. It is not stored in the signature, so verifying needs the same one. Without it, `quantum-purse-v2/signed-message/v1`
+    #[arg(long)]
+    context: Option<String>,
+}
+
 /// The file a multisig transaction goes to when no `--output` names one. The
 /// help text of `--output` below repeats the name, as a help text can't
 /// read a constant: change both together.
@@ -511,12 +520,18 @@ enum AccountCommands {
 
 #[derive(Subcommand)]
 enum UtilCommands {
-    /// Sign any message with an account's key, for use outside CKB
+    /// Sign a message, not a transaction, with an account's key
     ///
-    /// The signature is a SPHINCS+ one made with the context
-    /// `quantum-purse-v2/signed-message/v1`. A transaction's signature has no
-    /// context, so this one can never authorise a transaction. Check it with
-    /// `util verify`, or elsewhere by verifying with the same context.
+    /// For use outside CKB. Transactions are signed by `transfer`, `dao` and
+    /// `multisig sign`.
+    ///
+    /// The signature is a SPHINCS+ one that always carries a context. A
+    /// transaction's signature has none, so this one can never authorise a
+    /// transaction. Check it with `util verify`, or elsewhere, by giving the
+    /// same context.
+    ///
+    /// The message is signed as given. Nothing checks that it is what the context
+    /// says, so read it before you sign with a context someone gave you.
     ///
     /// Prints the signature, then the public key, one per line.
     Sign {
@@ -527,8 +542,13 @@ enum UtilCommands {
         /// Message to sign (hex-encoded)
         #[arg(long)]
         message: String,
+        #[command(flatten)]
+        context: ContextArg,
     },
-    /// Verify a signature made by `util sign`
+    /// Verify a message signature made by `util sign`, not a transaction's
+    ///
+    /// A transaction's signature always fails here, as it has no context.
+    /// `multisig show` checks those on a multisig transaction.
     Verify {
         #[command(flatten)]
         variant: VariantArg,
@@ -541,6 +561,8 @@ enum UtilCommands {
         /// Signature to verify (hex-encoded)
         #[arg(long)]
         signature: String,
+        #[command(flatten)]
+        context: ContextArg,
     },
     /// Get the CKB transaction message hash of a mock transaction
     TxMessage {
@@ -2389,6 +2411,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 wallet,
                 account: AccountArg { lock_args },
                 message,
+                context: ContextArg { context },
             } => {
                 let (wallet_id, _) = find_wallet(&wallet.name)?;
                 let variant = KeyVault::get_spx_variant(wallet_id)?;
@@ -2398,7 +2421,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 let auth = resolve_auth_key(wallet_id, "sign the message")?;
 
                 let (signature, pub_key) =
-                    vault.sign_message(auth, None, lock_args, message_bytes)?;
+                    vault.sign_message(auth, None, lock_args, message_bytes, context.as_deref())?;
                 print_result("Signature", hex::encode(signature));
                 print_result("Public Key", hex::encode(pub_key));
             }
@@ -2408,6 +2431,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                 public_key,
                 message,
                 signature,
+                context: ContextArg { context },
             } => {
                 let message_bytes = hex::decode(&message).map_err(|e| e.to_string())?;
                 let public_key_bytes = hex::decode(&public_key).map_err(|e| e.to_string())?;
@@ -2418,6 +2442,7 @@ fn run_command(cli: Cli) -> Result<(), String> {
                     &public_key_bytes,
                     &message_bytes,
                     &signature_bytes,
+                    context.as_deref(),
                 )?;
                 // An invalid signature is a failure, not a result: scripts check
                 // the exit code, and a zero would let them carry on.

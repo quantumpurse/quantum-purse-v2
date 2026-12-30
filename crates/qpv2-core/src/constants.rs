@@ -13,3 +13,9 @@ pub use qr_lock_kit::constants::{
     CKB_TESTNET_CELL_DEP_TX_HASH, CKB_TESTNET_CODE_HASH, CKB_TESTNET_HASH_TYPE,
     MULTISIG_RESERVED_FIELD_VALUE,
 };
+
+/// The SPHINCS+ context of a message signed without one of its own. It says
+/// the signature is for a message, where a transaction's has an empty context.
+/// Changing it makes every message signature made with it before fail its
+/// check.
+pub const SIGNED_MESSAGE_CONTEXT: &[u8] = b"quantum-purse-v2/signed-message/v1";

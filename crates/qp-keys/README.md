@@ -13,7 +13,7 @@ witnesses for the quantum-resistant lock script.
 
 ```toml
 [dependencies]
-qp-keys = "1"
+qp-keys = "2"
 ```
 
 Pure Rust, with no CKB dependencies. Randomness comes from the operating
@@ -27,9 +27,8 @@ system, on desktop, Android and iOS alike.
 | `entropy_to_seed_phrase`, `seed_phrase_to_entropy` | Seed to seed phrase and back |
 | `apply_passphrase` | Mixes an optional passphrase into the seed, before keys are derived |
 | `derive_spx_keys` | Account N's public and private key, from the seed |
-| `sign`, `verify` | A raw SPHINCS+ signature, and its check |
-| `sign_message`, `verify_message` | A signature over any message, and its check. It carries the label `constants::SIGNED_MESSAGE_CONTEXT` as its SPHINCS+ context, so it can never authorise a transaction |
-| `ckb_sign` | Deprecated: sign with `sign`, then build the witness lock with `qr-lock-kit`'s `MultisigConfig::assemble_multisig_witness` |
+| `raw_sign`, `raw_verify` | A raw SPHINCS+ signature, with an empty context, and its check. Transactions are signed this way, so it can move the account's coins: use `sign_message` for anything else |
+| `sign_message`, `verify_message` | A signature over any message, and its check, with a SPHINCS+ context you choose, 1 to 255 bytes. An empty one is refused, because transactions are signed with an empty context, so the signature could be used to spend the account's coins |
 | `SpxVariant` | The 12 parameter sets, with their seed, seed phrase, key and signature sizes |
 | `SecureVec`, `SecureString` | Bytes and text that are wiped from memory when dropped |
 | `encrypt`, `decrypt` | Encrypts a seed for storage under a password or a key (AES-256-GCM) |
@@ -84,16 +83,27 @@ larger stack, such as 8 MiB, or raise the main thread's stack when linking.
 For the same reason, this example is compiled but not run as a test.
 
 ```rust,no_run
-use qp_keys::{derive_spx_keys, get_random_bytes, sign, verify, SpxVariant};
+use qp_keys::{
+    derive_spx_keys, get_random_bytes, raw_sign, raw_verify, sign_message, verify_message,
+    SpxVariant,
+};
 
 let variant = SpxVariant::Sha2128F;
 let seed = get_random_bytes(variant.required_entropy_size_total()).unwrap();
 let (public_key, private_key) = derive_spx_keys(variant, &seed, 0).unwrap();
 
-let message = [7u8; 32];
-let (signature, signer) = sign(variant, &private_key, &message).unwrap();
+// A transaction: sign the 32 bytes `qr-lock-kit`'s `compute_signing_message`
+// gives for it, not the transaction's own hash, which the lock script refuses.
+let signing_message = [7u8; 32];
+let (signature, signer) = raw_sign(variant, &private_key, &signing_message).unwrap();
 assert_eq!(&signer[..], &public_key[..]);
-assert!(verify(variant, &public_key, &message, &signature).unwrap());
+assert!(raw_verify(variant, &public_key, &signing_message, &signature).unwrap());
+
+// Anything else is a message, with a context that says what it is for.
+let text = b"I own this address.";
+let context = b"my-app/address-proof/v1";
+let (signature, _) = sign_message(variant, &private_key, text, context).unwrap();
+assert!(verify_message(variant, &public_key, text, &signature, context).unwrap());
 ```
 
 ### Encrypting a seed for storage
@@ -112,6 +122,16 @@ let opened = decrypt(&key, stored).unwrap();
 assert_eq!(&opened[..], &seed[..]);
 ```
 
+## Upgrading from 1.x
+
+Keys and signatures don't change, only the calls:
+
+| 1.x | 2.0 |
+|---|---|
+| `sign`, `verify` | `raw_sign`, `raw_verify` |
+| `sign_message`, `verify_message` | The same, with a context as the last argument: `b"quantum-purse-v2/signed-message/v1"` for the signatures 1.x makes |
+| `ckb_sign` | `raw_sign`, then `qr-lock-kit`'s `MultisigConfig::assemble_multisig_witness` |
+
 ## Matching Quantum Purse
 
 The same seed phrase gives the same keys only with the same choices:
@@ -124,6 +144,10 @@ The same seed phrase gives the same keys only with the same choices:
 The seed phrase is three standard BIP39 phrases in a row (36, 54 or 72
 words), one for each of the three seeds SPHINCS+ keys are made from. Standard
 BIP39 wallets can't import it, since a BIP39 phrase has at most 24 words.
+
+A message signed in Quantum Purse has the context
+`quantum-purse-v2/signed-message/v1`, unless its user gave another. Pass the
+same one to `verify_message`.
 
 ## License
 

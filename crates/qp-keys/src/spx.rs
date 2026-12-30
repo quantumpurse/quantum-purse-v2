@@ -1,7 +1,7 @@
 //! SPHINCS+ (FIPS 205) operations on keys and signatures, for every
 //! parameter set the wallet supports.
 
-use crate::constants::{KDF_PATH_PREFIX, SIGNED_MESSAGE_CONTEXT};
+use crate::constants::KDF_PATH_PREFIX;
 use crate::{SecureVec, SpxVariant};
 use fips205::{
     traits::{KeyGen, SerDes, Signer, Verifier},
@@ -57,7 +57,7 @@ macro_rules! spx_keygen {
 }
 
 macro_rules! raw_spx_sign {
-    ($module:ident, $pri_key:expr, $message_vec:expr, $variant:expr, $context:expr) => {{
+    ($module:ident, $pri_key:expr, $message_vec:expr, $context:expr) => {{
         let pri_key_ref: &[u8; $module::SK_LEN] = $pri_key
             .as_ref()
             .try_into()
@@ -143,46 +143,39 @@ impl SpxVariant {
     }
 }
 
-/// Raw SPHINCS+ verify
-/// **Parameters**:
-/// - `variant: SpxVariant` - The parameter set the key and signature belong to.
-/// - `public_key: &[u8]` - SPHINCS+ public key associated with the signature.
-/// - `message: &[u8]` - The message from which the signature was created.
-/// - `signature: &[u8]` - The SPHINCS+ signature to verify.
-///
-/// **Returns**:
-/// - `Result<bool, String>` - `true` if the signature is valid for the message and key, `false` if not, or an error when the key or signature has the wrong length for `variant`.
-pub fn verify(
+/// Checks a raw SPHINCS+ signature, made by [`raw_sign`]: `true` if it is valid
+/// for `message` and `public_key`, `false` if not, or an error when the key or
+/// signature has the wrong length for `variant`. A signature made by
+/// [`sign_message`] is not valid here.
+pub fn raw_verify(
     variant: SpxVariant,
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, String> {
-    verify_with_context(variant, public_key, message, signature, &[])
+    spx_verify(variant, public_key, message, signature, &[])
 }
 
-/// Checks a signature made by [`sign_message`]: `true` if it is valid for
-/// `message` and `public_key`, `false` if not, or an error when the key or
-/// signature has the wrong length for `variant`. A raw signature, such as a
-/// transaction's, is not valid here.
+/// Checks a signature made by [`sign_message`] with the same `context`: `true`
+/// if it is valid for `message` and `public_key`, `false` if not or if it was
+/// made with another context, or an error when the key or signature has the
+/// wrong length for `variant` or `context` is not 1 to 255 bytes. A raw
+/// signature, such as a transaction's, is not valid here.
 pub fn verify_message(
     variant: SpxVariant,
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
+    context: &[u8],
 ) -> Result<bool, String> {
-    verify_with_context(
-        variant,
-        public_key,
-        message,
-        signature,
-        SIGNED_MESSAGE_CONTEXT,
-    )
+    check_context(context)?;
+    spx_verify(variant, public_key, message, signature, context)
 }
 
-/// Verifies with `context`, the label the signature was made with: none for
-/// a raw signature.
-fn verify_with_context(
+/// The SPHINCS+ check itself, with any `context`, even the empty one of a
+/// raw signature. A message is checked through [`verify_message`], which refuses
+/// an empty one.
+fn spx_verify(
     variant: SpxVariant,
     public_key: &[u8],
     message: &[u8],
@@ -229,59 +222,61 @@ fn verify_with_context(
     }
 }
 
-/// Sign and produce a valid signature for the CKB Blockchain Quantum Resistant Lock Script:
-/// the whole witness lock of a single-sig account, `header` (the lock's
-/// `[S, R, M, N]` bytes), the parameter id with the signed flag, the public
-/// key, then the signature.
-#[deprecated(
-    since = "1.1.0",
-    note = "sign with `sign`, then build the witness lock with qr-lock-kit's \
-            `MultisigConfig::assemble_multisig_witness`"
-)]
-pub fn ckb_sign(
-    variant: SpxVariant,
-    private_key: &[u8],
-    message: &[u8],
-    header: [u8; 4],
-) -> Result<Vec<u8>, String> {
-    let (signature, public_key) = sign(variant, private_key, message)?;
-    let param_id_and_sign_flag: u8 = (variant << 1) | 1;
-    Ok([
-        &header[..],
-        &[param_id_and_sign_flag],
-        &public_key[..],
-        &signature[..],
-    ]
-    .concat())
-}
-
-/// Raw SPHINCS+ sign: the bare signature of `message` and the public key, as
-/// a multisig witness takes them from each of its signers.
-pub fn sign(
+/// Raw SPHINCS+ signing, with an empty context: the bare signature of `message`
+/// and the public key.
+///
+/// This is how a CKB transaction is signed. `message` is then the 32 bytes from
+/// `qr-lock-kit`'s `compute_signing_message`, not the transaction's own hash:
+/// they also cover the spent cells and the witnesses, and the lock script
+/// refuses a signature over anything else. Such a signature can move the
+/// account's coins, and nothing here checks what `message` is, so sign anything
+/// else with [`sign_message`].
+pub fn raw_sign(
     variant: SpxVariant,
     private_key: &[u8],
     message: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    sign_with_context(variant, private_key, message, &[])
+    spx_sign(variant, private_key, message, &[])
 }
 
 /// Signs any message for use outside CKB: the signature and the public key.
-/// The signature carries the label [`SIGNED_MESSAGE_CONTEXT`] as its SPHINCS+
-/// context, which a transaction's signature never does, so the lock script
-/// refuses it: nobody can have a transaction signed by passing its hash off
-/// as a message. Check it with [`verify_message`], or anywhere else by
-/// verifying with the same context.
+///
+/// `context` is the SPHINCS+ context, 1 to 255 bytes, and says what the
+/// signature is for; any other length is an error. A
+/// transaction's signature has an empty one, so the lock script refuses this
+/// signature: nobody can have a transaction signed by passing its hash off as
+/// a message. Check it with [`verify_message`], or anywhere else by verifying
+/// with the same context.
 pub fn sign_message(
     variant: SpxVariant,
     private_key: &[u8],
     message: &[u8],
+    context: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    sign_with_context(variant, private_key, message, SIGNED_MESSAGE_CONTEXT)
+    check_context(context)?;
+    spx_sign(variant, private_key, message, context)
 }
 
-/// Signs with `context`, the label mixed into what is signed: none for a raw
-/// signature.
-fn sign_with_context(
+/// Refuses a context a message can't be signed with: it must be 1 to 255 bytes.
+/// A transaction is signed with an empty one, so a message signed that way
+/// could authorise a transaction. SPHINCS+ takes no context above 255 bytes.
+fn check_context(context: &[u8]) -> Result<(), String> {
+    if context.is_empty() {
+        return Err("The context must not be empty: a transaction is signed with an empty one, so the signature could authorise a transaction.".to_string());
+    }
+    if context.len() > 255 {
+        return Err(format!(
+            "The context must be at most 255 bytes, but this one is {}.",
+            context.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The SPHINCS+ signing itself, with any `context`, even the empty one of a
+/// raw signature. A message is signed through [`sign_message`], which refuses an
+/// empty one.
+fn spx_sign(
     variant: SpxVariant,
     private_key: &[u8],
     message: &[u8],
@@ -289,40 +284,40 @@ fn sign_with_context(
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     match variant {
         SpxVariant::Sha2128S => {
-            raw_spx_sign!(slh_dsa_sha2_128s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_128s, private_key, message, context)
         }
         SpxVariant::Sha2128F => {
-            raw_spx_sign!(slh_dsa_sha2_128f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_128f, private_key, message, context)
         }
         SpxVariant::Shake128S => {
-            raw_spx_sign!(slh_dsa_shake_128s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_128s, private_key, message, context)
         }
         SpxVariant::Shake128F => {
-            raw_spx_sign!(slh_dsa_shake_128f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_128f, private_key, message, context)
         }
         SpxVariant::Sha2192S => {
-            raw_spx_sign!(slh_dsa_sha2_192s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_192s, private_key, message, context)
         }
         SpxVariant::Sha2192F => {
-            raw_spx_sign!(slh_dsa_sha2_192f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_192f, private_key, message, context)
         }
         SpxVariant::Shake192S => {
-            raw_spx_sign!(slh_dsa_shake_192s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_192s, private_key, message, context)
         }
         SpxVariant::Shake192F => {
-            raw_spx_sign!(slh_dsa_shake_192f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_192f, private_key, message, context)
         }
         SpxVariant::Sha2256S => {
-            raw_spx_sign!(slh_dsa_sha2_256s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_256s, private_key, message, context)
         }
         SpxVariant::Sha2256F => {
-            raw_spx_sign!(slh_dsa_sha2_256f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_sha2_256f, private_key, message, context)
         }
         SpxVariant::Shake256S => {
-            raw_spx_sign!(slh_dsa_shake_256s, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_256s, private_key, message, context)
         }
         SpxVariant::Shake256F => {
-            raw_spx_sign!(slh_dsa_shake_256f, private_key, message, variant, context)
+            raw_spx_sign!(slh_dsa_shake_256f, private_key, message, context)
         }
     }
 }

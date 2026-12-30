@@ -552,7 +552,7 @@ impl KeyVault {
         // the layout the lock script reads, from the account's config in
         // `qr-lock-kit`. The config's public key is the one just checked
         // against the key that signs.
-        let (signature, _) = qp_keys::sign(self.variant, &pri_key, &message)?;
+        let (signature, _) = qp_keys::raw_sign(self.variant, &pri_key, &message)?;
         account.config().assemble_multisig_witness(&[MsigSignature {
             signer_index: 0,
             signature,
@@ -590,10 +590,10 @@ impl KeyVault {
         let pri_key = Self::derive_verified_private_key(&seed, &account)?;
 
         // Signing lives in `qp-keys`; the wallet supplies the key.
-        qp_keys::sign(self.variant, &pri_key, &message)
+        qp_keys::raw_sign(self.variant, &pri_key, &message)
     }
 
-    /// Raw SPHINCS+ verify, as `qp_keys::verify`: `true` if `signature` is
+    /// Raw SPHINCS+ verify, as `qp_keys::raw_verify`: `true` if `signature` is
     /// valid for `message` and `public_key`, `false` if not, or an error when
     /// the key or signature has the wrong length for `variant`.
     pub fn raw_verify(
@@ -604,15 +604,19 @@ impl KeyVault {
     ) -> Result<bool, String> {
         // Verifying lives in `qp-keys`; kept here so callers still reach it
         // as `KeyVault::raw_verify`.
-        qp_keys::verify(variant, public_key, message, signature)
+        qp_keys::raw_verify(variant, public_key, message, signature)
     }
 
     /// Signs any message with an account's key, for use outside CKB: the
     /// signature and the public key. Unlike [`Self::raw_sign`], the signature
-    /// carries the label `qp_keys::constants::SIGNED_MESSAGE_CONTEXT`, which a
-    /// transaction's signature never does. The lock script therefore refuses
-    /// it, so nobody can have a transaction signed by passing its hash off as
-    /// a message. Check it with [`Self::verify_message`].
+    /// always carries a context, which a transaction's signature never does. The
+    /// lock script therefore refuses it, so nobody can have a transaction
+    /// signed by passing its hash off as a message. Check it with
+    /// [`Self::verify_message`].
+    ///
+    /// `context` says what the signature is for, in 1 to 255 bytes; any other
+    /// length is refused. `None` is
+    /// [`constants::SIGNED_MESSAGE_CONTEXT`].
     ///
     /// `lock_args` names the single-sig account that signs.
     pub fn sign_message(
@@ -621,6 +625,7 @@ impl KeyVault {
         passphrase: Option<&str>,
         lock_args: String,
         message: Vec<u8>,
+        context: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         Self::validate_auth(&auth)?;
 
@@ -636,21 +641,25 @@ impl KeyVault {
 
         let pri_key = Self::derive_verified_private_key(&seed, &account)?;
 
-        qp_keys::sign_message(self.variant, &pri_key, &message)
+        let context = context.map_or(constants::SIGNED_MESSAGE_CONTEXT, str::as_bytes);
+        qp_keys::sign_message(self.variant, &pri_key, &message, context)
     }
 
-    /// Checks a signature made by [`Self::sign_message`], as
-    /// `qp_keys::verify_message`: `true` if `signature` is valid for
-    /// `message` and `public_key`, `false` if not, or an error when the key
-    /// or signature has the wrong length for `variant`. A raw signature, such
-    /// as a transaction's, is not valid here.
+    /// Checks a signature made by [`Self::sign_message`] with the same
+    /// `context`, as `qp_keys::verify_message`: `true` if `signature`
+    /// is valid for `message` and `public_key`, `false` if not or if it was
+    /// made with another context, or an error when the key or signature has the
+    /// wrong length for `variant` or `context` is not 1 to 255 bytes. A raw
+    /// signature, such as a transaction's, is not valid here.
     pub fn verify_message(
         variant: SpxVariant,
         public_key: &[u8],
         message: &[u8],
         signature: &[u8],
+        context: Option<&str>,
     ) -> Result<bool, String> {
-        qp_keys::verify_message(variant, public_key, message, signature)
+        let context = context.map_or(constants::SIGNED_MESSAGE_CONTEXT, str::as_bytes);
+        qp_keys::verify_message(variant, public_key, message, signature, context)
     }
 
     /// Supporting wallet recovery - quickly derives a list of lock script arguments (processed public keys).

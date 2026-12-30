@@ -14,8 +14,8 @@ signatures its lock accepts.
 
 ```toml
 [dependencies]
-qr-lock-kit = "1"
-qp-keys = "1"
+qr-lock-kit = "2"
+qp-keys = "2"
 # CKB's own types, which the API takes and returns. Any 1.x release works,
 # but every CKB crate in your project must come from the same one: Cargo
 # allows a 1.0 and 1.1 mix, which doesn't compile. Your lockfile keeps them
@@ -80,7 +80,7 @@ let lock = account.lock_script(false); // `true` for mainnet
 ```rust
 use ckb_mock_tx_types::MockInput;
 use ckb_types::core::TransactionView;
-use qp_keys::{sign, SpxVariant};
+use qp_keys::{raw_sign, SpxVariant};
 use qr_lock_kit::{compute_signing_message, MsigSignature, MultisigConfig};
 
 /// The witness lock for `tx`, which spends cells of the single-sig `account`.
@@ -94,15 +94,19 @@ fn witness_lock(
     // `0` is the position of an input locked by `account`; this example
     // assumes it's the first input.
     let message = compute_signing_message(tx, input_cells, 0)?;
-    let (signature, _) = sign(variant, private_key, message.as_bytes())?;
+    let (signature, _) = raw_sign(variant, private_key, message.as_bytes())?;
     account.assemble_multisig_witness(&[MsigSignature { signer_index: 0, signature }])
 }
 ```
 
-Before computing the message, the transaction needs the lock script's cell
-dep (see `constants`) and a `WitnessArgs` at the account's first input, or
-`compute_signing_message` fails. That witness's `lock` can be empty: the
-message doesn't cover it. Then put the result in that `lock` field.
+Before computing the message, the transaction needs:
+
+- **The lock script's cell dep** (see `constants`). Nothing here checks for it,
+  but the chain refuses the transaction without it, and adding it after
+  signing makes the signature invalid.
+- **A `WitnessArgs` at the account's first input**, or
+  `compute_signing_message` fails. Its `lock` can be empty: the message doesn't
+  cover it. Then put the result in that `lock` field.
 
 ### Multisig
 
@@ -120,8 +124,8 @@ let signers = vec![
 let multisig = MultisigConfig::new_multisig(1, 2, signers).unwrap();
 
 // Each signer signs the message from `compute_signing_message` with
-// `qp_keys::sign` (the raw signature, not `ckb_sign`); collect each
-// signature with the signer's place.
+// `qp_keys::raw_sign`; collect each signature with the signer's
+// place.
 let collected: Vec<MsigSignature> = Vec::new();
 if multisig.can_submit(&collected) {
     let witness_lock = multisig.assemble_multisig_witness(&collected).unwrap();
