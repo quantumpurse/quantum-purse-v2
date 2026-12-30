@@ -144,6 +144,10 @@ The same seed phrase gives the same accounts only with the same choices:
   deriving keys (`qp_keys::apply_passphrase`).
 - **Account numbers**: account N uses key N, counting from 0.
 
+## Changelog
+
+What changed in each version, and how to upgrade: [CHANGELOG.md](https://github.com/quantumpurse/quantum-purse-v2/blob/main/crates/qr-lock-kit/CHANGELOG.md).
+
 ## License
 
 MIT

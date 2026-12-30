@@ -122,16 +122,6 @@ let opened = decrypt(&key, stored).unwrap();
 assert_eq!(&opened[..], &seed[..]);
 ```
 
-## Upgrading from 1.x
-
-Keys and signatures don't change, only the calls:
-
-| 1.x | 2.0 |
-|---|---|
-| `sign`, `verify` | `raw_sign`, `raw_verify` |
-| `sign_message`, `verify_message` | The same, with a context as the last argument: `b"quantum-purse-v2/signed-message/v1"` for the signatures 1.x makes |
-| `ckb_sign` | `raw_sign`, then `qr-lock-kit`'s `MultisigConfig::assemble_multisig_witness` |
-
 ## Matching Quantum Purse
 
 The same seed phrase gives the same keys only with the same choices:
@@ -148,6 +138,10 @@ BIP39 wallets can't import it, since a BIP39 phrase has at most 24 words.
 A message signed in Quantum Purse has the context
 `quantum-purse-v2/signed-message/v1`, unless its user gave another. Pass the
 same one to `verify_message`.
+
+## Changelog
+
+What changed in each version, and how to upgrade: [CHANGELOG.md](https://github.com/quantumpurse/quantum-purse-v2/blob/main/crates/qp-keys/CHANGELOG.md).
 
 ## License
 
