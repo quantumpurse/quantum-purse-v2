@@ -309,10 +309,12 @@ fn withdrawal_interest(
 }
 
 /// A node might lie to the wallet about how much its coins hold, raising the
-/// fee, or hide a token or data on them. Using `input_cells`, which must be
+/// fee, hide a token or data on them, or name another owner for a DAO
+/// deposit. Using `input_cells`, which must be
 /// the coins fetched for signing, it refuses the transaction when:
 ///
-/// - an input isn't `sender_lock`'s plain or Nervos DAO coin, or
+/// - an input isn't `sender_lock`'s plain or Nervos DAO coin,
+/// - a DAO withdrawal request it creates isn't `sender_lock`'s, or
 /// - input capacity + DAO interest − output capacity is more than the fee
 ///   rate × the transaction's size ÷ 1000, rounded up.
 pub fn pre_sign_check(
@@ -335,6 +337,21 @@ pub fn pre_sign_check(
                 "Input {} carries a token or data, which this wallet never spends, so the \
                  transaction was refused. The node may have reported it as plain CKB.",
                 i
+            ));
+        }
+    }
+
+    // Whoever owns the request collects the whole deposit, and this wallet
+    // only makes one for the account that made the deposit.
+    for cell in &summary.to {
+        if let (CellKind::DaoWithdrawalRequest, Recipient::Other(address)) =
+            (cell.kind, &cell.recipient)
+        {
+            return Err(format!(
+                "The DAO withdrawal request of {} would belong to {}, not this account, so the \
+                 transaction was refused. The node may have reported the deposit's owner wrongly.",
+                ckb_amount(cell.shannons),
+                address
             ));
         }
     }
@@ -529,5 +546,37 @@ mod tests {
             check(coin(account.clone(), None, vec![1; 4])).is_err(),
             "data"
         );
+    }
+
+    /// A built transaction should be refused when it hands a DAO withdrawal
+    /// request to someone else, and pass when the account keeps it.
+    ///
+    /// Whoever owns the request collects the whole deposit later. The wallet
+    /// only ever moves a deposit on for the account that holds it, so another
+    /// owner means the node lied while the transaction was built.
+    #[test]
+    fn built_transaction_is_refused_when_its_withdrawal_request_is_not_the_accounts() {
+        let account = lock(1);
+        let check = |owner: Script| {
+            let (output, data) = coin(account.clone(), Some(dao()), vec![0; 8]);
+            let input = CellInput::new(OutPoint::new([1u8; 32].pack(), 0), 0);
+            let tx = TransactionBuilder::default()
+                .input(input.clone())
+                .output(output.clone().as_builder().lock(owner).build())
+                .output_data(Bytes::from(7u64.to_le_bytes().to_vec()).pack())
+                .build();
+            let input_cells = vec![MockInput {
+                input,
+                output,
+                data: Bytes::from(data),
+                header: None,
+            }];
+            let summary = summarize_transaction(&tx, &input_cells, &[], &account, false).unwrap();
+            pre_sign_check(&tx, &input_cells, &account, &summary, 1000)
+        };
+
+        assert_eq!(check(account.clone()), Ok(()));
+        let err = check(lock(2)).unwrap_err();
+        assert!(err.contains("withdrawal request"), "{err}");
     }
 }

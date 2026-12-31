@@ -4,7 +4,7 @@ use crate::client::QpClient;
 use crate::error::NodeManagerError;
 use ckb_sdk::{
     constants::DAO_TYPE_HASH,
-    traits::CellDepResolver,
+    traits::{CellCollector, CellDepResolver, HeaderDepResolver, TransactionDependencyProvider},
     tx_builder::{
         dao::{
             DaoDepositBuilder, DaoDepositReceiver, DaoPrepareBuilder, DaoPrepareItem,
@@ -288,6 +288,40 @@ impl<'a> QpDaoDepositBuilder<'a> {
     }
 }
 
+/// The first step of a DAO prepare: each deposit moved on to a withdrawal
+/// request owned by `owner_lock`, before the fee is paid.
+fn build_dao_withdraw_phase1(
+    owner_lock: &Script,
+    deposit_out_points: Vec<OutPoint>,
+    cell_collector: &mut dyn CellCollector,
+    cell_dep_resolver: &dyn CellDepResolver,
+    header_dep_resolver: &dyn HeaderDepResolver,
+    tx_dep_provider: &dyn TransactionDependencyProvider,
+) -> Result<TransactionView, NodeManagerError> {
+    // Override the owner lock with the account's own. By default the SDK copies
+    // it from the deposit cell in the node's response, and a node could lie
+    // about it, sending the withdrawal request, and so the deposit, to someone
+    // else.
+    let deposit_cells = deposit_out_points
+        .into_iter()
+        .map(|out_point| DaoPrepareItem {
+            input: CellInput::new(out_point, 0),
+            lock_script: Some(owner_lock.clone()),
+        })
+        .collect();
+
+    DaoPrepareBuilder::new(deposit_cells)
+        .build_base(
+            cell_collector,
+            cell_dep_resolver,
+            header_dep_resolver,
+            tx_dep_provider,
+        )
+        .map_err(|e| {
+            NodeManagerError::RpcError(format!("Failed to build DAO prepare base: {:?}", e))
+        })
+}
+
 /// Builder for DAO prepare (withdraw phase 1) transactions.
 pub struct QpDaoPrepareBuilder<'a> {
     qp_client: &'a QpClient,
@@ -330,14 +364,6 @@ impl<'a> QpDaoPrepareBuilder<'a> {
     ) -> Result<TransactionView, NodeManagerError> {
         let lock_script = Script::from(from_address.payload());
 
-        // Create prepare items from deposit outpoints.
-        let items = deposit_out_points
-            .into_iter()
-            .map(|out_point| DaoPrepareItem::from(CellInput::new(out_point, 0)))
-            .collect::<Vec<_>>();
-
-        let prepare_builder = DaoPrepareBuilder::new(items);
-
         // The SDK's DaoPrepareBuilder.build_base produces a transaction with
         // the deposited DAO cell as input 0 (using the user's lock script) but
         // sets no witnesses. The CapacityBalancer then detects the lock script
@@ -354,28 +380,26 @@ impl<'a> QpDaoPrepareBuilder<'a> {
         let header_dep_resolver = self.qp_client.header_dep_resolver();
         let tx_dep_provider = self.qp_client.tx_dep_provider();
 
-        let base_tx = prepare_builder
-            .build_base(
-                &mut *cell_collector,
-                &cell_dep_resolver,
-                &*header_dep_resolver,
-                &*tx_dep_provider,
-            )
-            .map_err(|e| {
-                NodeManagerError::RpcError(format!("Failed to build DAO prepare base: {:?}", e))
-            })?;
+        let phase1_tx = build_dao_withdraw_phase1(
+            &lock_script,
+            deposit_out_points,
+            &mut *cell_collector,
+            &cell_dep_resolver,
+            &*header_dep_resolver,
+            &*tx_dep_provider,
+        )?;
 
         // Inject WitnessArgs with lock placeholder at witness 0.
         let placeholder_witness = WitnessArgs::new_builder()
             .lock(Some(Bytes::from(vec![0u8; self.placeholder_lock_size])).pack())
             .build();
-        let mut witnesses: Vec<_> = base_tx.witnesses().into_iter().collect();
+        let mut witnesses: Vec<_> = phase1_tx.witnesses().into_iter().collect();
         // Pad witnesses to match input count (build_base sets none).
-        while witnesses.len() < base_tx.inputs().len() {
+        while witnesses.len() < phase1_tx.inputs().len() {
             witnesses.push(Default::default());
         }
         witnesses[0] = placeholder_witness.as_bytes().pack();
-        let patched_tx = base_tx
+        let patched_tx = phase1_tx
             .as_advanced_builder()
             .set_witnesses(witnesses)
             .build();
@@ -512,5 +536,127 @@ impl<'a> QpDaoWithdrawBuilder<'a> {
             self.placeholder_lock_size,
             Some(0),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ckb_sdk::traits::{DefaultCellCollector, TransactionDependencyError};
+    use ckb_types::{
+        core::{EpochNumberWithFraction, HeaderBuilder, HeaderView},
+        packed::{Byte32, CellDep},
+    };
+
+    /// A lock script whose args are `fill` repeated, standing for one account.
+    fn lock(fill: u8) -> Script {
+        Script::new_builder()
+            .args(Bytes::from(vec![fill; 32]).pack())
+            .build()
+    }
+
+    /// A node that reports every cell as the one it holds.
+    struct OneCell(CellOutput);
+
+    #[async_trait::async_trait]
+    impl TransactionDependencyProvider for OneCell {
+        async fn get_transaction_async(
+            &self,
+            _: &Byte32,
+        ) -> Result<TransactionView, TransactionDependencyError> {
+            unimplemented!("not needed to build a prepare")
+        }
+
+        async fn get_cell_async(
+            &self,
+            _: &OutPoint,
+        ) -> Result<CellOutput, TransactionDependencyError> {
+            Ok(self.0.clone())
+        }
+
+        async fn get_cell_data_async(
+            &self,
+            _: &OutPoint,
+        ) -> Result<Bytes, TransactionDependencyError> {
+            unimplemented!("not needed to build a prepare")
+        }
+
+        async fn get_header_async(
+            &self,
+            _: &Byte32,
+        ) -> Result<HeaderView, TransactionDependencyError> {
+            unimplemented!("not needed to build a prepare")
+        }
+
+        async fn get_block_extension_async(
+            &self,
+            _: &Byte32,
+        ) -> Result<Option<ckb_types::packed::Bytes>, TransactionDependencyError> {
+            unimplemented!("not needed to build a prepare")
+        }
+    }
+
+    /// Finds the same block for every transaction.
+    struct AnyHeader;
+
+    #[async_trait::async_trait]
+    impl HeaderDepResolver for AnyHeader {
+        async fn resolve_by_tx_async(
+            &self,
+            _: &Byte32,
+        ) -> Result<Option<HeaderView>, anyhow::Error> {
+            let epoch = EpochNumberWithFraction::new(1, 0, 1000);
+            Ok(Some(
+                HeaderBuilder::default().number(7u64).epoch(epoch).build(),
+            ))
+        }
+
+        async fn resolve_by_number_async(
+            &self,
+            _: u64,
+        ) -> Result<Option<HeaderView>, anyhow::Error> {
+            unimplemented!("not needed to build a prepare")
+        }
+    }
+
+    /// Finds a cell dep for every script.
+    struct AnyCellDep;
+
+    impl CellDepResolver for AnyCellDep {
+        fn resolve(&self, _: &Script) -> Option<CellDep> {
+            Some(CellDep::default())
+        }
+    }
+
+    /// A withdrawal request should belong to the account that asked for it,
+    /// whatever lock the node reports on the deposit.
+    ///
+    /// The request's owner is the one who collects the deposit later. A node
+    /// that reports the deposit under its own lock would get the whole
+    /// deposit, if the wallet took the lock from its answer.
+    #[test]
+    fn withdrawal_request_belongs_to_the_account_whatever_the_node_reports() {
+        let account = lock(1);
+        let dao = Script::new_builder()
+            .code_hash(DAO_TYPE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .build();
+        let reported = CellOutput::new_builder()
+            .lock(lock(2))
+            .type_(Some(dao).pack())
+            .build();
+
+        let tx = build_dao_withdraw_phase1(
+            &account,
+            vec![OutPoint::default()],
+            // Never asked: a prepare's base spends only the deposits given.
+            &mut DefaultCellCollector::new("http://127.0.0.1:1"),
+            &AnyCellDep,
+            &AnyHeader,
+            &OneCell(reported),
+        )
+        .unwrap();
+
+        assert_eq!(tx.output(0).unwrap().lock(), account);
     }
 }

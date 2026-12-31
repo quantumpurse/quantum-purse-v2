@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A multisig transaction file now keeps its request under a `request` key, next to `signatures`. A file made by 2.0.0-rc.8 doesn't open in this version, and a file made by this version doesn't open in 2.0.0-rc.8. Before upgrading, finish or abandon every multisig transaction in progress, and have every signer upgrade.
 - A multisig transaction file holding a field the wallet doesn't know is refused, and the error names the field. This covers every part of the file the wallet defines; a spent cell and a header are read as CKB's library reads them.
 
+### Security
+- A node can no longer redirect a DAO deposit when its withdrawal is requested. The request's owner used to be taken from the node's answer, so a malicious node could name its own; it is now always the account's own, and a request belonging to anyone else is refused before signing.
+
 ## [2.0.0-rc.8] - 2026-12-13
 
 ### Upgrading from RC7
