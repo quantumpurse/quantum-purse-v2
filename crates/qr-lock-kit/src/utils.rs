@@ -54,6 +54,5 @@ impl io::Write for Hasher {
 /// shifted left, with the lowest bit set when a signature follows. Upstream
 /// takes its own `ParamId`, which shares `SpxVariant`'s numbers.
 pub(crate) fn construct_flag(variant: SpxVariant, has_signature: bool) -> u8 {
-    let value: u8 = variant as u8;
-    (value << 1) | if has_signature { 1 } else { 0 }
+    (variant << 1) | if has_signature { 1 } else { 0 }
 }

@@ -213,8 +213,10 @@ impl ThpSession {
             variant: resp.variant(),
         };
 
+        // Refuses a public key of the wrong length for its parameter set.
         let expected =
             MultisigConfig::new_singlesig(variant, out.pubkey.clone(), TREZOR_CONVENTION)
+                .map_err(TrezorSignerError::Parity)?
                 .lock_script_args();
         if expected.as_bytes() != out.lock_args.as_slice() {
             return Err(TrezorSignerError::Parity(format!(

@@ -285,20 +285,19 @@ impl MultisigConfig {
     /// (`required_first_n: 1`), with threshold 1 of 1 total. See
     /// <https://github.com/nervosnetwork/quantum-resistant-lock-script/blob/main/docs/simple.md>.
     /// `SingleSigConvention::V1` deviates with `required_first_n: 0`.
+    ///
+    /// A key of the wrong length is refused, like in [`Signer::new`]: no
+    /// signature could ever unlock what is sent to its address.
     pub fn new_singlesig(
         variant: SpxVariant,
         pubkey: Vec<u8>,
         convention: SingleSigConvention,
-    ) -> Self {
-        MultisigConfig {
+    ) -> Result<Self, String> {
+        Ok(MultisigConfig {
             required_first_n: convention.required_first_n(),
             threshold: 1,
-            signers: vec![Signer {
-                index: 0,
-                variant,
-                pubkey,
-            }],
-        }
+            signers: vec![Signer::new(0, variant, pubkey)?],
+        })
     }
 
     /// How many of the first N signers must always provide a signature (R).
@@ -623,6 +622,24 @@ mod tests {
         }
     }
 
+    /// A single-sig account is built through the same check, so its address
+    /// can't come from a key no signature matches.
+    #[test]
+    fn single_sig_needs_a_key_of_its_variants_length() {
+        let single = |len| {
+            MultisigConfig::new_singlesig(
+                SpxVariant::Sha2128S,
+                vec![0; len],
+                SingleSigConvention::Standard,
+            )
+        };
+        assert!(single(SHA2_128S_PK_LEN).is_ok());
+        for len in [0, SHA2_128S_PK_LEN - 1, SHA2_128S_PK_LEN + 1] {
+            let err = single(len).unwrap_err();
+            assert!(err.contains(&format!("got {}", len)), "{err}");
+        }
+    }
+
     #[test]
     fn multisig_needs_at_least_two_signers() {
         let err = MultisigConfig::new_multisig(0, 1, vec![key(0, 1)]).unwrap_err();
@@ -744,7 +761,8 @@ mod tests {
                 SpxVariant::Sha2128S,
                 vec![1; SHA2_128S_PK_LEN],
                 convention,
-            );
+            )
+            .unwrap();
             let json = serde_json::to_value(&config).unwrap();
             let read: MultisigConfig = serde_json::from_value(json).unwrap();
             assert_eq!(read.lock_script_args(), config.lock_script_args());
@@ -823,12 +841,14 @@ mod tests {
             SpxVariant::Sha2128S,
             public_key.clone(),
             SingleSigConvention::Standard,
-        );
+        )
+        .unwrap();
         let v1 = MultisigConfig::new_singlesig(
             SpxVariant::Sha2128S,
             public_key,
             SingleSigConvention::V1,
-        );
+        )
+        .unwrap();
         let two_of_three =
             MultisigConfig::new_multisig(1, 2, vec![key(0, 1), key(1, 2), key(2, 3)]).unwrap();
         let lock_args =
@@ -879,7 +899,7 @@ mod tests {
                 let public_key = vec![7; variant.public_key_len()];
                 let signature = vec![9; variant.signature_len()];
                 let account =
-                    MultisigConfig::new_singlesig(variant, public_key.clone(), convention);
+                    MultisigConfig::new_singlesig(variant, public_key.clone(), convention).unwrap();
 
                 let lock = account
                     .assemble_multisig_witness(&[MsigSignature {

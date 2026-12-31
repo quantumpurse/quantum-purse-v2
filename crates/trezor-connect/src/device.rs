@@ -313,7 +313,8 @@ impl TrezorSession {
         show_display: bool,
     ) -> Result<SphincsPlusAccount, TrezorSignerError> {
         let addr = self.get_address(account_index, variant, is_mainnet, show_display)?;
-        let config = MultisigConfig::new_singlesig(variant, addr.pubkey, TREZOR_CONVENTION);
+        let config = MultisigConfig::new_singlesig(variant, addr.pubkey, TREZOR_CONVENTION)
+            .map_err(TrezorSignerError::Parity)?;
         // The session has already checked the device's lock args against this
         // public key, so the account built from it has the same lock args.
         Ok(SphincsPlusAccount::new(account_index, config))

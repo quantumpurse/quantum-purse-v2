@@ -309,7 +309,7 @@ impl KeyVault {
             self.variant,
             pub_key.as_ref().to_vec(),
             single_sig_convention,
-        );
+        )?;
         let account = SphincsPlusAccount::new(index, config);
 
         db::add_singlesig_account(self.wallet_id, account.clone()).map_err(|e| e.to_string())?;
@@ -695,7 +695,7 @@ impl KeyVault {
                 self.variant,
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
-            );
+            )?;
             let lock_script_args = config.lock_script_args();
             lock_args_array.push(lock_script_args.to_string());
         }
@@ -738,7 +738,7 @@ impl KeyVault {
                 self.variant,
                 pub_key.as_ref().to_vec(),
                 single_sig_convention,
-            );
+            )?;
             let account = SphincsPlusAccount::new(index, config);
             lock_args_array.push(account.lock_args().to_string());
 

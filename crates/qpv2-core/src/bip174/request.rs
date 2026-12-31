@@ -591,7 +591,8 @@ mod tests {
                 own_key.variant(),
                 own_key.pubkey().to_vec(),
                 Default::default(),
-            );
+            )
+            .unwrap();
             let cells = vec![
                 cell(100, lock_of(&config)),
                 cell(100_000, lock_of(&own_account)),
@@ -612,7 +613,8 @@ mod tests {
                 own_key.variant(),
                 own_key.pubkey().to_vec(),
                 Default::default(),
-            );
+            )
+            .unwrap();
             let err = spend(vec![cell(200, lock_of(&own_account))], &own_account).unwrap_err();
             assert!(
                 err.contains("The request's multisig is invalid: A multisig account needs 2..=255"),
@@ -675,11 +677,14 @@ mod tests {
         /// A friend's single-sig lock, for outputs that leave the multisig.
         fn friend() -> Script {
             let key = key(0, 3);
-            lock_of(&MultisigConfig::new_singlesig(
-                key.variant(),
-                key.pubkey().to_vec(),
-                SingleSigConvention::Standard,
-            ))
+            lock_of(
+                &MultisigConfig::new_singlesig(
+                    key.variant(),
+                    key.pubkey().to_vec(),
+                    SingleSigConvention::Standard,
+                )
+                .unwrap(),
+            )
         }
 
         fn address(lock: &Script) -> String {

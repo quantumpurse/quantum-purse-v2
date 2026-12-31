@@ -1215,7 +1215,8 @@ fn storage_should_refuse_an_account_that_is_not_next_in_number() {
         SpxVariant::Sha2128F,
         vec![1; 32],
         SingleSigConvention::Standard,
-    );
+    )
+    .unwrap();
     let multisig = MultisigConfig::new_multisig(
         0,
         2,

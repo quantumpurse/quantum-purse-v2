@@ -14,7 +14,7 @@ signatures its lock accepts.
 
 ```toml
 [dependencies]
-qr-lock-kit = "2"
+qr-lock-kit = "3"
 qp-keys = "2"
 # CKB's own types, which the API takes and returns. Any 1.x release works,
 # but every CKB crate in your project must come from the same one: Cargo
@@ -70,7 +70,8 @@ let account = MultisigConfig::new_singlesig(
     variant,
     public_key.to_vec(),
     SingleSigConvention::Standard,
-);
+)
+.unwrap();
 let lock_args = account.lock_script_args(); // the 32 bytes an address encodes
 let lock = account.lock_script(false); // `true` for mainnet
 ```
