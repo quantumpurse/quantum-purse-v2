@@ -621,7 +621,8 @@ impl App {
         self.transaction_submission_rx = Some(rx_send);
         std::thread::spawn(move || {
             let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
-            let _ = tx_send.send((flow, SubmissionResult::new(outcome, signed_tx)));
+            let network = qp_client.config().network;
+            let _ = tx_send.send((flow, SubmissionResult::new(outcome, signed_tx, network)));
         });
         Ok(())
     }
@@ -695,8 +696,8 @@ impl App {
     }
 
     /// Gives up on a transaction whose send got no usable answer, when the
-    /// user chooses to: sending is allowed again, and the hash is reported so
-    /// the user can look the transaction up first.
+    /// user chooses to or the network has changed: sending is allowed again,
+    /// and the hash is reported so the user can look the transaction up first.
     pub(crate) fn stop_checking_submission(&mut self) {
         let TransactionStatus::Uncertain { hash, .. } = &self.tx_status else {
             return;

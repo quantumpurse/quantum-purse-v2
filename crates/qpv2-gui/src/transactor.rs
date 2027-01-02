@@ -350,7 +350,8 @@ impl App {
 
         std::thread::spawn(move || {
             let outcome = ckb_node::tx_builder::resubmit(&qp_client, &signed_tx);
-            let _ = tx_send.send((flow, SubmissionResult::new(outcome, signed_tx)));
+            let network = qp_client.config().network;
+            let _ = tx_send.send((flow, SubmissionResult::new(outcome, signed_tx, network)));
         });
     }
 }

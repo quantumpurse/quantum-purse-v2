@@ -92,15 +92,19 @@ pub(crate) enum SubmissionResult {
         tx: Box<ckb_types::core::TransactionView>,
         /// The hash without the `0x`.
         hash: String,
+        /// The network it was sent to, the only one that can tell.
+        network: ckb_node::NetworkType,
         reason: String,
     },
 }
 
 impl SubmissionResult {
-    /// Turns what a send says about `tx` into the result the poller reads.
+    /// Turns what a send to `network` says about `tx` into the result the
+    /// poller reads.
     pub(crate) fn new(
         outcome: ckb_node::tx_builder::SendOutcome,
         tx: ckb_types::core::TransactionView,
+        network: ckb_node::NetworkType,
     ) -> Self {
         use ckb_node::tx_builder::SendOutcome;
         use ckb_types::prelude::Unpack;
@@ -112,6 +116,7 @@ impl SubmissionResult {
             SendOutcome::Uncertain(reason) => Self::Uncertain {
                 tx: Box::new(tx),
                 hash: format!("{:x}", hash),
+                network,
                 reason,
             },
         }

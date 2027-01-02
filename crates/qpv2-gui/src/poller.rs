@@ -82,7 +82,15 @@ impl App {
             }
             // Not a failure: the node may have the transaction. It stays
             // held, and is looked up again after a wait.
-            Ok((flow, SubmissionResult::Uncertain { tx, hash, reason })) => {
+            Ok((
+                flow,
+                SubmissionResult::Uncertain {
+                    tx,
+                    hash,
+                    network,
+                    reason,
+                },
+            )) => {
                 self.transaction_submission_rx = None;
                 tracing::warn!(
                     "Send result uncertain for transaction 0x{}: {}",
@@ -95,6 +103,12 @@ impl App {
                     hash,
                     retry_at: std::time::Instant::now() + ckb_node::tx_builder::SUBMIT_WAIT,
                 };
+                // The network changed during the send. The new one would
+                // refuse the transaction, and that would be reported as a
+                // failure although it may have gone through.
+                if self.qp_client.config().network != network {
+                    self.stop_checking_submission();
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
