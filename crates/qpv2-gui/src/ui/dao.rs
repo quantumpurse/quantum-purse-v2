@@ -233,12 +233,18 @@ impl App {
 
         // Semi-transparent backdrop that consumes clicks.
         let screen_rect = ctx.input(|i| i.viewport_rect());
-        let backdrop_clicked = egui::Area::new(egui::Id::new("dao_deposit_backdrop"))
+        let backdrop = egui::Area::new(egui::Id::new("dao_deposit_backdrop"))
             .fixed_pos(screen_rect.min)
-            .order(egui::Order::Middle)
+            .order(egui::Order::Middle);
+        // Keeps the keyboard in the dialog, as egui's `Modal` does: Tab would
+        // otherwise reach the controls behind it, and Enter press them unseen.
+        ctx.memory_mut(|mem| mem.set_modal_layer(backdrop.layer()));
+        let backdrop_clicked = backdrop
             .show(ctx, |ui| {
+                // `CLICK`, not `click()`: the backdrop takes mouse clicks but
+                // never keyboard focus, so Enter can't press it unseen.
                 let (rect, response) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::CLICK);
                 ui.painter().rect_filled(
                     rect,
                     0.0,

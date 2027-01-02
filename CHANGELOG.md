@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the GUI, changing the network while a transaction is being sent no longer reports it as failed when it may have gone through. The wallet stops checking it and says to look it up before sending again.
 - In the GUI, a crash while a transaction is being sent no longer reports it as failed when it may have gone through. The wallet keeps checking it until the result is known, as it does when the answer is lost.
 - In the GUI, a transaction is no longer built or sent before the wallet has confirmed which network the node is on. The wallet says so, where it used to go ahead and fail with an error that hid the cause.
+- In the GUI, the keyboard stays inside an open dialog. Tab used to reach the controls behind the transaction review, New Wallet, New Multisig and DAO deposit dialogs, where Enter pressed them unseen; switching wallets that way dropped the transaction in review.
 
 ### Security
 - A node can no longer redirect a DAO deposit when its withdrawal is requested. The request's owner used to be taken from the node's answer, so a malicious node could name its own; it is now always the account's own, and a request belonging to anyone else is refused before signing.

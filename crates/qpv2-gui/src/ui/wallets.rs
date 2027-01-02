@@ -103,10 +103,9 @@ impl App {
                         let create =
                             ghost_button(&self.colors, "NEW WALLET", egui::vec2(120.0, 24.0));
                         // Off during a device task, as the wallet switcher's is:
-                        // the dialog's backdrop stops the mouse but not the
-                        // keyboard, and opening the form again would empty it
-                        // under a create that is still waiting on the device.
-                        // See `device_task_in_flight`.
+                        // opening the form again would empty it under a create
+                        // that is still waiting on the device. See
+                        // `device_task_in_flight`.
                         if ui
                             .add_enabled(!self.device_task_in_flight(), create)
                             .on_hover_text(
