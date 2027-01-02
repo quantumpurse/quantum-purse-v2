@@ -620,7 +620,16 @@ impl App {
         let (tx_send, rx_send) = mpsc::channel();
         self.transaction_submission_rx = Some(rx_send);
         std::thread::spawn(move || {
-            let outcome = ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
+            // A crash in the send says nothing about whether the node got the
+            // transaction. It counts as no usable answer, never as a failure:
+            // reported as failed, the user could send it again and pay twice.
+            // `AssertUnwindSafe`: after a crash, only the transaction and the
+            // client's settings are read, and the send changes neither.
+            let send = || ckb_node::tx_builder::send_transaction(&qp_client, &signed_tx);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(send))
+                .unwrap_or_else(|_| {
+                    ckb_node::tx_builder::SendOutcome::Uncertain("The send crashed.".to_string())
+                });
             let network = qp_client.config().network;
             let _ = tx_send.send((flow, SubmissionResult::new(outcome, signed_tx, network)));
         });
