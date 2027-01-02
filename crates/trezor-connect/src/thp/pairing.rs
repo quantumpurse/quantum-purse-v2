@@ -11,6 +11,7 @@
 //! firmware only issues in a later session). This mirrors trezorlib's
 //! `thp/pairing.py` + `thp/credentials.py`.
 
+use std::cell::Cell;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -217,33 +218,7 @@ impl HostIdentity {
         self.save();
     }
 
-    /// Checks a device's claim, made at the end of the handshake, that it is
-    /// already paired with this host.
-    ///
-    /// The claim is the device's word alone. A real Trezor makes it only
-    /// after checking the credential this host presented, so the host must
-    /// hold one for that device. A device this host has no credential for is
-    /// refused: anything can answer on the wire, and skipping the pairing code
-    /// for it would let a stranger pass as the user's Trezor and hand over its
-    /// own addresses. The handshake has already proved the device holds the
-    /// key `device_pubkey` names, so a known key can't be borrowed.
-    pub(crate) fn check_paired_claim(&self, device_pubkey: &[u8]) -> Result<(), TrezorSignerError> {
-        if self
-            .entries
-            .iter()
-            .any(|(known, _)| known.as_slice() == device_pubkey)
-        {
-            return Ok(());
-        }
-        Err(TrezorSignerError::Client(
-            "the device says it is already paired with this wallet, but the wallet has no \
-             record of pairing with it. Refusing to connect: this may not be your Trezor."
-                .to_string(),
-        ))
-    }
-
-    /// Snapshot for the Noise handshake. The handshake consumes the store, so
-    /// it gets its own copy of the data.
+    /// The pairing records in the form the Noise handshake looks them up.
     pub(crate) fn credential_store(&self) -> QpCredentialStore {
         let entries = self
             .entries
@@ -262,6 +237,7 @@ impl HostIdentity {
         QpCredentialStore {
             host_privkey: self.host_privkey,
             entries,
+            recognized_device: Cell::new(false),
         }
     }
 }
@@ -301,9 +277,14 @@ pub(crate) struct QpCredentialStore {
     host_privkey: [u8; 32],
     /// `(trezor_pubkey, protobuf-wrapped credential payload)`.
     entries: Vec<([u8; 32], Vec<u8>)>,
+    /// Whether this device is one we paired with: only `lookup` can tell.
+    /// A `Cell` (not plain boolean) because Trezor's library gives `lookup` only `&self`.
+    pub(crate) recognized_device: Cell<bool>,
 }
 
-impl CredentialStore for QpCredentialStore {
+// For a reference, so that the caller can still read `recognized_device` after
+// the handshake, which consumes the store it is given.
+impl CredentialStore for &QpCredentialStore {
     fn lookup<'a>(
         &self,
         ephemeral_pubkey: &[u8],
@@ -313,18 +294,15 @@ impl CredentialStore for QpCredentialStore {
         // The device sends its static key masked with
         // X25519(SHA-256(static || ephemeral), static); match our records
         // against it (trezorlib `credentials.matches`).
-        let credential = self
-            .entries
-            .iter()
-            .find(|(trezor_pubkey, _)| {
-                let mut hasher = Sha256::new();
-                hasher.update(trezor_pubkey);
-                hasher.update(ephemeral_pubkey);
-                let mask: [u8; 32] = hasher.finalize().into();
-                x25519(mask, *trezor_pubkey).as_slice() == masked_static_pubkey
-            })
-            .map(|(_, wrapped)| wrapped.as_slice())
-            .unwrap_or(&[]);
+        let record = self.entries.iter().find(|(trezor_pubkey, _)| {
+            let mut hasher = Sha256::new();
+            hasher.update(trezor_pubkey);
+            hasher.update(ephemeral_pubkey);
+            let mask: [u8; 32] = hasher.finalize().into();
+            x25519(mask, *trezor_pubkey).as_slice() == masked_static_pubkey
+        });
+        self.recognized_device.set(record.is_some());
+        let credential = record.map_or(&[][..], |(_, wrapped)| wrapped.as_slice());
 
         let total = 32 + credential.len();
         if dest.len() < total {
@@ -534,20 +512,34 @@ mod tests {
         }
     }
 
+    /// The static key as a device sends it: masked with a key made for this
+    /// connection only, as the firmware does.
+    fn masked(device_pubkey: [u8; 32], ephemeral_pubkey: [u8; 32]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(device_pubkey);
+        hasher.update(ephemeral_pubkey);
+        x25519(hasher.finalize().into(), device_pubkey)
+    }
+
     /// A device that says "already paired" should be believed only when the
     /// wallet holds its own record of pairing with it.
     ///
     /// The claim is what lets a connection skip the pairing code. Taken on
     /// trust, any program answering on the wire could say it and pass as the
-    /// user's Trezor.
+    /// user's Trezor. A device sends its key masked, differently each time, and
+    /// one the user did pair must still be recognized.
     #[test]
-    fn paired_claim_should_be_refused_from_a_device_never_paired_with() {
-        let host = paired_host();
+    fn only_a_device_this_host_paired_with_should_be_recognized() {
+        let recognizes = |device_pubkey, ephemeral_pubkey| {
+            let store = paired_host().credential_store();
+            let sent = masked(device_pubkey, ephemeral_pubkey);
+            (&store).lookup(&ephemeral_pubkey, &sent, &mut [0; 64]);
+            store.recognized_device.get()
+        };
 
-        assert!(host.check_paired_claim(&[7; 32]).is_ok());
-        assert!(host.check_paired_claim(&[8; 32]).is_err());
-        // A key cut short is not the known key.
-        assert!(host.check_paired_claim(&[7; 31]).is_err());
+        assert!(recognizes([7; 32], [3; 32]));
+        assert!(recognizes([7; 32], [4; 32]));
+        assert!(!recognizes([8; 32], [3; 32]));
     }
 
     /// Pairing should go by code only.

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the GUI, opening a multisig transaction file shows it in the same review as every other transaction, where it is signed, merged and sent. Signing it now takes a hold, not a click, and adds the signature to that same file.
 - In the GUI, a multisig transaction with every signature is no longer saved as a second, finished file that the wallet couldn't open. It stays in its multisig transaction file, which can be opened and submitted.
 
+### Fixed
+- A Trezor already paired with the wallet connects again. 2.0.0-rc.8 refused it, saying the wallet had no record of pairing with it.
+
 ### Security
 - A node can no longer redirect a DAO deposit when its withdrawal is requested. The request's owner used to be taken from the node's answer, so a malicious node could name its own; it is now always the account's own, and a request belonging to anyone else is refused before signing.
 

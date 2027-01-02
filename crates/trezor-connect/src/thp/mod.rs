@@ -95,7 +95,8 @@ impl ThpSession {
                 "channel allocation failed".into(),
             ));
         }
-        let mut client = client.try_map(|c| c.complete(identity.credential_store()))?;
+        let credential_store = identity.credential_store();
+        let mut client = client.try_map(|c| c.complete(&credential_store))?;
 
         // 2. Noise handshake (device properties carry the protocol version).
         client.device_properties = client.channel.device_properties().into();
@@ -130,10 +131,19 @@ impl ThpSession {
         // 3. Pairing. When the stored credential was accepted the device sits
         // in its credential phase — confirm the connection and end it; a full
         // pairing (CodeEntry) runs only on unpaired channels. "Paired" is the
-        // device's own word, so it counts only for a device this host holds
-        // a credential for.
+        // device's own word, and anything can answer on the wire: believed from
+        // a device this host never paired with, it would let a stranger skip
+        // the code and pass as the user's Trezor. The handshake has already
+        // proved the device holds the key it was recognized by.
         if client.channel.handshake_pairing_state().is_paired() {
-            identity.check_paired_claim(client.channel.remote_static_pubkey())?;
+            if !credential_store.recognized_device.get() {
+                return Err(TrezorSignerError::Client(
+                    "the device says it is already paired with this wallet, but the wallet has \
+                     no record of pairing with it. Refusing to connect: this may not be your \
+                     Trezor."
+                        .to_string(),
+                ));
+            }
             pairing::finish_credential_phase(&mut client)?;
         } else {
             pairing::run_pairing(&mut client, &props, ux, &mut identity)?;
