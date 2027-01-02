@@ -20,10 +20,10 @@ const TREZOR_MULTISIG_UNSUPPORTED_MSG: &str =
     "Signing a multisig transaction on a Trezor is not supported yet.";
 
 impl App {
-    /// Refuses to go on while the node is on another chain than the wallet is
-    /// set to. Building a transaction there would look for the account's
-    /// cells on the wrong chain and fail with a balance error that hides the
-    /// real cause.
+    /// Refuses to go on unless the node was checked to be on the network the
+    /// wallet is set to. Building a transaction on another chain would look
+    /// for the account's cells there and fail with a balance error that hides
+    /// the real cause.
     pub(crate) fn check_node_network(&self) -> Result<(), String> {
         if let Some(detected) = &self.node_status.mismatched_network {
             return Err(format!(
@@ -31,6 +31,15 @@ impl App {
                 self.qp_client.config().network,
                 detected
             ));
+        }
+        // Not checked is not the same as matching: the node may be offline or
+        // still starting, or the check itself may be failing.
+        if !self.node_status.network_verified {
+            return Err(
+                "The node's network isn't confirmed yet: it may be offline or still starting. \
+                 Try again in a moment."
+                    .to_string(),
+            );
         }
         Ok(())
     }
