@@ -107,7 +107,7 @@ impl UnsavedFile {
     /// so any CKB node can broadcast it. The suggested name says what it is
     /// and starts with its hash.
     pub(crate) fn from_signed_tx(
-        kind: crate::types::TransactionKind,
+        flow: crate::types::TransactionFlow,
         tx: &ckb_types::core::TransactionView,
     ) -> Result<Self, String> {
         let json: ckb_jsonrpc_types::Transaction = tx.data().into();
@@ -117,7 +117,7 @@ impl UnsavedFile {
         Ok(UnsavedFile {
             name: format!(
                 "signed-{}-{}.json",
-                kind.label().to_lowercase().replace(' ', "-"),
+                flow.label().to_lowercase().replace(' ', "-"),
                 &hash[..8]
             ),
             bytes,
@@ -215,12 +215,12 @@ pub(crate) fn format_relative_time(timestamp_secs: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A new, empty folder under the system's temporary folder, so a test
     /// never writes near the user's files.
-    fn scratch_dir(test: &str) -> std::path::PathBuf {
+    pub(crate) fn scratch_dir(test: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -306,7 +306,7 @@ mod tests {
             .build();
 
         let file =
-            UnsavedFile::from_signed_tx(crate::types::TransactionKind::DaoPrepare, &tx).unwrap();
+            UnsavedFile::from_signed_tx(crate::types::TransactionFlow::DaoPrepare, &tx).unwrap();
 
         let json: ckb_jsonrpc_types::Transaction = serde_json::from_slice(&file.bytes).unwrap();
         let read_back: packed::Transaction = json.into();

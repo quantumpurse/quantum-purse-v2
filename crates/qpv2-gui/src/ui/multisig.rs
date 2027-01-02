@@ -1,4 +1,6 @@
-//! Multisig tab rendering — M-of-N multisig account registry.
+//! Multisig tab rendering — M-of-N multisig account registry, and the way in
+//! for a multisig transaction file, which opens in the review panel
+//! (`tx_review.rs`).
 
 use eframe::egui;
 
@@ -6,10 +8,10 @@ use super::accounts::{header_cell, table_rule};
 use super::new_multisig_modal::NEW_SIGNER_VARIANT;
 use super::utils::truncate_middle;
 use super::utils::{
-    accent_button, address_qr_thumb, badge, ckb_split, panel_frame, row_hover, section_header,
-    SectionCounter,
+    accent_button, address_qr_thumb, badge, ckb_split, ghost_button, panel_frame, row_hover,
+    section_header, SectionCounter,
 };
-use crate::types::{display_font, label_font, Status};
+use crate::types::{display_font, label_font, Status, TransactionFlow, TransactionStatus};
 use crate::App;
 
 const COL_IDX: f32 = 44.0;
@@ -166,13 +168,45 @@ impl App {
                     }
                 });
 
-                // The multisig transaction file the signers pass around:
-                // open, sign, merge, save, send.
-                self.show_multisig_tx_review(ui, &mut sec);
+                // A multisig transaction file, one you saved or one someone
+                // sent you: opens in the review panel.
+                self.show_open_multisig_file(ui, &mut sec);
 
                 ui.add_space(20.0);
             });
         });
+    }
+
+    /// The Open File section, and the progress of the transaction opened with
+    /// it once it has left the review panel.
+    fn show_open_multisig_file(&mut self, ui: &mut egui::Ui, sec: &mut SectionCounter) {
+        ui.add_space(16.0);
+        let code = sec.next_code();
+        let ready =
+            matches!(self.tx_status, TransactionStatus::Idle) && !self.fido2_operation_in_flight();
+        let mut open_clicked = false;
+
+        panel_frame(&self.colors).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_header(ui, &self.colors, &code, "Multisig Transaction");
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Open a multisig transaction file, one you saved or one someone sent you, to \
+                     read it, sign it, merge in others' signatures, or send it.",
+                )
+                .size(11.0)
+                .color(self.colors.text_muted),
+            );
+            ui.add_space(8.0);
+            let open = ghost_button(&self.colors, "Open File", egui::vec2(130.0, 26.0));
+            open_clicked = ui.add_enabled(ready, open).clicked();
+            self.draw_tx_status_log(ui, |flow| flow == TransactionFlow::Multisig);
+        });
+
+        if open_clicked {
+            self.handler_open_multisig_file();
+        }
     }
 
     fn multisig_table(&mut self, ui: &mut egui::Ui, rows: &[MultisigRow]) {

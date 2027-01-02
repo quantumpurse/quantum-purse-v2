@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use eframe::egui;
 
 use crate::types::{
-    display_font, label_font, AppColors, TransactionKind, TransactionStatus, TxKind,
+    display_font, label_font, AppColors, TransactionFlow, TransactionStatus, TxKind,
 };
 use crate::ui::utils::{
     accent_button, badge, ghost_button, panel_frame, row_hover, section_header,
@@ -70,7 +70,7 @@ impl App {
                 );
 
                 self.draw_order_ticket(ui, is_busy);
-                self.draw_tx_status_log(ui, |kind| kind == TransactionKind::Transfer);
+                self.draw_tx_status_log(ui, |flow| flow == TransactionFlow::Transfer);
 
                 self.draw_address_book(ui, is_busy);
 
@@ -333,9 +333,9 @@ impl App {
             // wallet has a single tx slot); say whose transaction is
             // actually occupying it.
             let btn = if is_busy {
-                let label = match self.active_tx_kind {
-                    Some(kind) if kind.is_dao() => "BUSY — DAO TRANSACTION IN FLIGHT",
-                    Some(TransactionKind::Multisig) => "BUSY — MULTISIG TRANSACTION IN FLIGHT",
+                let label = match self.active_tx_flow {
+                    Some(flow) if flow.is_dao() => "BUSY — DAO TRANSACTION IN FLIGHT",
+                    Some(TransactionFlow::Multisig) => "BUSY — MULTISIG TRANSACTION IN FLIGHT",
                     _ => "TRANSFER IN PROGRESS",
                 };
                 ghost_button(&self.colors, label, size)

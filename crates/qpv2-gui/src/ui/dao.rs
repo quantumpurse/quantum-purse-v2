@@ -9,7 +9,7 @@ use super::utils::{
     TREZOR_WAITING_TEXT,
 };
 use crate::types::{
-    display_font, label_font, AppColors, DaoView, Status, TransactionKind, TransactionStatus,
+    display_font, label_font, AppColors, DaoView, Status, TransactionFlow, TransactionStatus,
 };
 use crate::utils::{format_ckb, format_ckb_balance};
 use crate::App;
@@ -117,7 +117,7 @@ impl App {
                 // dialog is open it reports its own progress, so the log
                 // would only repeat it behind it.
                 if self.dao_view != DaoView::Deposit {
-                    self.draw_tx_status_log(ui, TransactionKind::is_dao);
+                    self.draw_tx_status_log(ui, TransactionFlow::is_dao);
                 }
 
                 ui.add_space(14.0);
@@ -216,10 +216,10 @@ impl App {
             return;
         }
 
-        // A signed deposit waits in the review dialog instead. This form
+        // A built deposit waits in the review panel instead. This form
         // stays open behind it, unseen, and shows again if the deposit is
-        // dropped, so it can be changed and signed again.
-        if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
+        // dropped, so it can be changed and tried again.
+        if matches!(self.tx_status, TransactionStatus::InReview { .. }) {
             return;
         }
 
@@ -499,7 +499,7 @@ impl App {
                         let btn_text = match &self.tx_status {
                             TransactionStatus::Building => "BUILDING TRANSACTION...",
                             TransactionStatus::AwaitingSignature => "AWAITING SIGNATURE...",
-                            TransactionStatus::Sending => "BROADCASTING...",
+                            TransactionStatus::Sending => "SUBMITTING...",
                             _ => "CONFIRM DEPOSIT",
                         };
 

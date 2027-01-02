@@ -33,6 +33,11 @@ rfd = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 qrcodegen = "1.8.0"
 
+[dev-dependencies]
+# The tests get the core's throwaway wallet store, and can't reach the real
+# one: with this feature on, a storage call without a store panics.
+qpv2-core = { path = "../qpv2-core", features = ["test-store"] }
+
 # Embeds the app icon (assets/icon/icon.ico) into the Windows .exe so it
 # shows in Explorer and the taskbar. Windows-only; not fetched elsewhere.
 [target.'cfg(windows)'.build-dependencies]

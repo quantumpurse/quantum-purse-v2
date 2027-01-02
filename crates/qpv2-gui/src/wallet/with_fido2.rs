@@ -385,13 +385,12 @@ impl App {
     }
 
     /// True while one of our requests waits on a security key: a wallet create
-    /// or import, a new account, or a signature, co-signature or seed export.
+    /// or import, a new account, or a signature or seed export.
     /// The security-key counterpart of `trezor_operation_in_flight`.
     pub(crate) fn fido2_operation_in_flight(&self) -> bool {
         self.fido2_connect_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
     }
 

@@ -3,7 +3,9 @@
 // Release builds on Windows run without a console; debug builds keep it for `cargo run` output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod btn_handlers;
 mod fetcher;
+mod gui_tx;
 mod multisig_tx;
 mod palette;
 mod poller;
@@ -42,10 +44,11 @@ pub(crate) const QR_ADOPTION_RETRY: Duration = Duration::from_secs(300);
 pub(crate) const QR_LOCK_DEP_WARMUP_RETRY: Duration = Duration::from_secs(5);
 
 use types::{
-    AppColors, BalanceChartCache, BalanceResult, DaoQueryResult, DaoView, Fido2AccountCreate,
-    Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate, QrLockDepWarmup, Screen,
-    Series, SignResult, Status, Tab, TransactionKind, TransactionSendResult, TransactionStatus,
-    TrezorAccountCreate, TrezorConnectUpdate, TxBuildResult, TxHistoryEvent, TxRecord,
+    AppColors, BalanceChartCache, BalanceResult, DaoQueryResult, DaoView, DeviceSignResult,
+    Fido2AccountCreate, Fido2WalletUpdate, NodeStatus, NodeStatusUpdate, QrAdoptionUpdate,
+    QrLockDepWarmup, Screen, Series, Status, Tab, TransactionFlow, TransactionSendResult,
+    TransactionStatus, TrezorAccountCreate, TrezorConnectUpdate, TxBuildResult, TxHistoryEvent,
+    TxRecord,
 };
 
 pub(crate) struct App {
@@ -112,10 +115,10 @@ pub(crate) struct App {
     // Transaction state shared by both transfer and DAO flows.
     pub(crate) tx_status: TransactionStatus,
     /// Which flow owns the in-flight `tx_status`. Most status variants
-    /// don't record their kind, so screens use this to avoid claiming
+    /// don't record their flow, so screens use this to avoid claiming
     /// the other flow's transaction as their own. Only meaningful while
     /// `tx_status` is non-Idle.
-    pub(crate) active_tx_kind: Option<TransactionKind>,
+    pub(crate) active_tx_flow: Option<TransactionFlow>,
     pub(crate) transaction_submission_rx: Option<mpsc::Receiver<TransactionSendResult>>,
     pub(crate) transaction_build_rx: Option<mpsc::Receiver<TxBuildResult>>,
 
@@ -222,16 +225,14 @@ pub(crate) struct App {
     pub(crate) trezor_new_account_rx: Option<mpsc::Receiver<TrezorAccountCreate>>,
     // In-flight Trezor signing of a transaction. Some(_) while the previous
     // transactions stream to the device and it waits for the user's confirm.
-    pub(crate) trezor_sign_rx: Option<mpsc::Receiver<SignResult>>,
+    pub(crate) trezor_sign_rx: Option<mpsc::Receiver<DeviceSignResult>>,
     // The security-key counterpart of `trezor_new_account_rx`: Some(_) while the
     // PIN dialog is open or the key waits for a touch or an on-device confirm.
     pub(crate) fido2_new_account_rx: Option<mpsc::Receiver<Fido2AccountCreate>>,
     // In-flight security-key jobs: each asks the key in the background, then
-    // signs, co-signs or decrypts the seed phrase. Some(_) while the PIN dialog
+    // signs or decrypts the seed phrase. Some(_) while the PIN dialog
     // is open or the key waits for a touch or an on-device confirm.
-    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<SignResult>>,
-    pub(crate) fido2_sign_open_multisig_rx:
-        Option<mpsc::Receiver<Result<qpv2_core::types::PartiallySignedTx, String>>>,
+    pub(crate) fido2_sign_rx: Option<mpsc::Receiver<DeviceSignResult>>,
     pub(crate) fido2_export_rx: Option<mpsc::Receiver<Result<qpv2_core::SecureString, String>>>,
     // How the seed-export thread tells the main UI thread it is done. Some while
     // that thread owns the pinentry dialog; the overlay locks the wallet meanwhile.
@@ -265,9 +266,6 @@ pub(crate) struct App {
     pub(crate) multisig_threshold: u8,
     pub(crate) multisig_required_first_n: u8,
     pub(crate) multisig_signers: Vec<(String, qpv2_core::types::SpxVariant)>,
-
-    // ── The multisig transaction open on the Multisig tab ──
-    pub(crate) open_multisig_tx: Option<types::OpenMultisigTx>,
 
     // Periodic polling timer for balances, tx history, and DAO cells.
     pub(crate) last_poll_time: std::time::Instant,
@@ -534,7 +532,7 @@ impl App {
             transfer_from_account: 0,
             transfer_all: false,
             tx_status: TransactionStatus::Idle,
-            active_tx_kind: None,
+            active_tx_flow: None,
             transaction_build_rx: None,
             transaction_submission_rx: None,
             dao_view: DaoView::Overview,
@@ -578,7 +576,6 @@ impl App {
             trezor_sign_rx: None,
             fido2_new_account_rx: None,
             fido2_sign_rx: None,
-            fido2_sign_open_multisig_rx: None,
             fido2_export_rx: None,
             seed_export_dialog_done_rx: None,
             device_status: trezor_connect::DeviceStatus::Working,
@@ -594,7 +591,6 @@ impl App {
             multisig_threshold: 1,
             multisig_required_first_n: 0,
             multisig_signers: vec![],
-            open_multisig_tx: None,
             last_poll_time: std::time::Instant::now(),
             status_seen: Status::None,
             status_set_at: None,
@@ -677,14 +673,13 @@ impl eframe::App for App {
         // move us off it (they can also start from the New Wallet dialog).
         self.poll_trezor_wallet_setup();
         self.poll_fido2_wallet_setup();
-        // Also not gated: a new account, signature, co-signature or seed
+        // Also not gated: a new account, signature or seed
         // export finishes as soon as the device answers. A security key's
         // answer is a secret, which must not wait in the channel.
         self.poll_trezor_new_account();
         self.poll_fido2_new_account();
         self.poll_trezor_sign();
         self.poll_fido2_sign();
-        self.poll_fido2_sign_open_multisig();
         self.poll_fido2_export();
 
         // Device link: probed on its own cadence, polled everywhere. Both are
@@ -799,7 +794,6 @@ impl eframe::App for App {
             || self.trezor_sign_rx.is_some()
             || self.fido2_new_account_rx.is_some()
             || self.fido2_sign_rx.is_some()
-            || self.fido2_sign_open_multisig_rx.is_some()
             || self.fido2_export_rx.is_some()
             || self.seed_export_dialog_done_rx.is_some()
         {

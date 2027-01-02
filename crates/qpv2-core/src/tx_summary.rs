@@ -12,7 +12,8 @@ use ckb_types::{
 };
 
 /// What a transaction does, decoded from the transaction itself, for the
-/// user to read before approving it. Built by [`summarize_transaction`].
+/// user to read before approving it. It comes with a signing request:
+/// `SigningRequest::summary`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxSummary {
     /// The account the coins leave, as a full address.
@@ -158,7 +159,11 @@ fn ckb_amount(shannons: u64) -> String {
 /// `headers` its header dependencies' headers. The wallet builds only plain
 /// and Nervos DAO cells, and a signing request is checked for that before
 /// this runs.
-pub fn summarize_transaction(
+///
+/// Private to this crate: only a signing request calls it, once its checks
+/// have passed, so a summary outside this crate always comes from a checked
+/// request (`SigningRequest::summary`).
+pub(crate) fn summarize_transaction(
     tx: &TransactionView,
     input_cells: &[MockInput],
     headers: &[HeaderView],

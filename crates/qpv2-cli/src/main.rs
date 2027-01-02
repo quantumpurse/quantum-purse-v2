@@ -1267,6 +1267,9 @@ fn write_signing_request(
 /// wallet's key or on its Trezor. The summary is decoded from the
 /// transaction itself. `purpose` ends the unlock prompt, such as "sign and
 /// send the transfer".
+///
+/// A single-sig account is a 1-of-1, so its transaction is checked and signed
+/// the way a multisig's is, and the way the app does it.
 fn confirm_and_sign(
     wallet_id: u32,
     account: &qpv2_core::types::SphincsPlusAccount,
@@ -1291,12 +1294,21 @@ fn confirm_and_sign(
 
     let is_mainnet = qp_client.is_mainnet();
     let sender_lock = account.config().lock_script(is_mainnet);
-    let summary = qpv2_core::types::summarize_transaction(
+    let request = qpv2_core::types::SigningRequest::new(
         &unsigned_tx,
         &input_cells,
-        &headers,
-        &sender_lock,
+        account.config(),
+        0,
         is_mainnet,
+        // Nothing reads this for a single-sig account: its request is signed
+        // here and never written to a file.
+        qpv2_core::types::SigningMetadata {
+            from_address: qpv2_core::utilities::address_of(&sender_lock, is_mainnet),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: String::new(),
+        },
+        &headers,
     )
     .map_err(|e| {
         format!(
@@ -1304,7 +1316,8 @@ fn confirm_and_sign(
             e
         )
     })?;
-    qpv2_core::types::pre_sign_check(&unsigned_tx, &input_cells, &sender_lock, &summary, fee_rate)?;
+    let summary = request.summary();
+    qpv2_core::types::pre_sign_check(&unsigned_tx, &input_cells, &sender_lock, summary, fee_rate)?;
     print_tx_summary(is_mainnet, &summary.lines_for("this account"));
     // Asked before the unlock, which may be a fingerprint prompt that opens
     // at once: a finger already on the sensor would approve the transaction
@@ -1313,25 +1326,18 @@ fn confirm_and_sign(
         return Err("Cancelled. Nothing was signed or sent.".to_string());
     }
 
+    let mut tx = qpv2_core::types::PartiallySignedTx::new(request);
     if KeyVault::is_hardware_wallet(wallet_id) {
-        return sign_with_trezor(account, qp_client, unsigned_tx);
+        let witness_lock = sign_with_trezor(account, qp_client, &unsigned_tx)?;
+        // Checked here, so a signature the device got wrong is never sent.
+        tx.add_signature_from_witness_lock(&witness_lock)
+            .map_err(|e| format!("The Trezor's signature was refused: {}", e))?;
+    } else {
+        let variant = KeyVault::get_spx_variant(wallet_id)?;
+        let vault = KeyVault::new(variant, wallet_id);
+        tx.sign(&vault, None, |_| resolve_auth_key(wallet_id, purpose))?;
     }
-
-    eprintln!("Computing signing message...");
-    let message = qpv2_core::utilities::compute_signing_message(&unsigned_tx, &input_cells, 0)
-        .map_err(|e| format!("Failed to compute tx message: {}", e))?;
-
-    let auth = resolve_auth_key(wallet_id, purpose)?;
-    let variant = KeyVault::get_spx_variant(wallet_id)?;
-    let vault = KeyVault::new(variant, wallet_id);
-    let signature_bytes = vault.ckb_sign(
-        auth,
-        None,
-        account.lock_args().to_string(),
-        message.as_bytes().to_vec(),
-    )?;
-    ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signature_bytes)
-        .map_err(|e| format!("Failed to fill witness: {}", e))
+    tx.finish()
 }
 
 /// Writes `tx` to `path` whole or not at all. It goes to a new file beside
@@ -1795,15 +1801,15 @@ fn handle_transfer(ctx: &SendCtx, to: &str, amount: &str) -> Result<(), String> 
 
 /// Sign a single-sig transaction (a transfer or any DAO step) with a Trezor
 /// device: stream it, with its previous transactions and the chain context
-/// the device checks a DAO step against, and fill the returned witness lock.
-/// The same steps as the app's `delegate_trezor_sign_and_send`.
+/// the device checks a DAO step against. Returns the witness lock the device
+/// made, unchecked. The same steps as the app's `sign_with_trezor`.
 fn sign_with_trezor(
     account: &qpv2_core::types::SphincsPlusAccount,
     qp_client: &ckb_node::QpClient,
-    unsigned_tx: ckb_types::core::TransactionView,
-) -> Result<ckb_types::core::TransactionView, String> {
+    unsigned_tx: &ckb_types::core::TransactionView,
+) -> Result<Vec<u8>, String> {
     eprintln!("Fetching previous transactions for the device...");
-    let context = ckb_node::tx_builder::fetch_hardware_signing_context(qp_client, &unsigned_tx)
+    let context = ckb_node::tx_builder::fetch_hardware_signing_context(qp_client, unsigned_tx)
         .map_err(|e| format!("Failed to fetch Trezor signing context: {}", e))?;
 
     let variant = account.config().signers()[0].variant();
@@ -1817,7 +1823,7 @@ fn sign_with_trezor(
             account.index(),
             variant,
             qp_client.is_mainnet(),
-            &unsigned_tx,
+            unsigned_tx,
             account.config().max_witness_lock_size(),
             &context.prev_txs,
             &context.prev_tx_block_hashes,
@@ -1825,9 +1831,7 @@ fn sign_with_trezor(
             &sign_group,
         )
         .map_err(|e| format!("Trezor signing failed: {}", e))?;
-
-    ckb_node::tx_builder::fill_witness(unsigned_tx, 0, signed.witness_lock)
-        .map_err(|e| format!("Failed to fill witness: {}", e))
+    Ok(signed.witness_lock)
 }
 
 /// Imports a Trezor wallet's next account from the device, which derives it

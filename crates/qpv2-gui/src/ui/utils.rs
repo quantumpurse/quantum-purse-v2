@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::types::{label_font, AppColors, ReviewTx, Status, TransactionKind, TransactionStatus};
+use crate::gui_tx::Needs;
+use crate::types::{label_font, AppColors, Status, TransactionFlow, TransactionStatus};
 use crate::App;
 
 /// Middle-truncate a long identifier so table rows stay one line, keeping
@@ -151,9 +152,9 @@ impl App {
     pub(crate) fn draw_tx_status_log(
         &mut self,
         ui: &mut egui::Ui,
-        owns: fn(TransactionKind) -> bool,
+        owns: fn(TransactionFlow) -> bool,
     ) {
-        let owns = self.active_tx_kind.is_some_and(owns);
+        let owns = self.active_tx_flow.is_some_and(owns);
         let finished = matches!(
             self.tx_status,
             TransactionStatus::Idle | TransactionStatus::Success(_) | TransactionStatus::Error(_)
@@ -210,19 +211,17 @@ impl App {
                     });
                 }
             }
-            TransactionStatus::Signed { tx, .. } => log_line(
+            TransactionStatus::InReview { tx: review_tx, .. } => log_line(
                 ui,
-                "[SIGN ]",
+                "[CHECK]",
                 c.accent,
-                match tx {
-                    ReviewTx::Ready(_) => "Signed, not sent. Broadcast or download it.",
-                    ReviewTx::NeedsSignatures(tx) if tx.signatures().is_empty() => {
-                        "Not signed: this wallet's keys aren't needed. Save the file for the \
-                         other signers."
+                match review_tx.needs() {
+                    Needs::OurSignature | Needs::OurSignatureAndOthers => {
+                        "Not signed yet. Check what it does, then sign it."
                     }
-                    ReviewTx::NeedsSignatures(_) => {
-                        "Signed, not sent: other signers still need to sign. Save the file for them."
-                    }
+                    Needs::Nothing => "It has all its signatures. Not sent yet.",
+                    Needs::OthersSignatures => "Other signers still have to sign it.",
+                    Needs::Saving => "It has signatures its file doesn't. Save it.",
                 },
                 c.text,
                 // Waiting on the user, for as long as they like: not work in
@@ -233,7 +232,7 @@ impl App {
                 ui,
                 "[SEND ]",
                 c.accent,
-                "Broadcasting transaction...",
+                "Submitting transaction...",
                 c.text,
                 true,
             ),
@@ -817,12 +816,21 @@ pub(crate) struct Hold {
     pub(crate) rect: egui::Rect,
 }
 
+/// A hold in progress on one hold button.
+#[derive(Clone, Copy)]
+struct HoldInProgress {
+    /// When the press began.
+    since: f64,
+    /// The last frame the button was drawn with the press still on it.
+    seen_frame: u64,
+}
+
 /// Ghost button in `color` that fires only after being held for
-/// `hold_secs`, by pointer or by Space or Enter while it has keyboard
-/// focus. It doesn't show the progress itself: the caller does, so the
-/// gesture is visible at all times, with `paint_hold_fill` or a drawing of
-/// its own over `Hold::rect`. `id` keys the press timer and must be unique
-/// per button.
+/// `hold_secs`, by a pointer press that begins on it, or by Space or Enter
+/// while it has keyboard focus. It doesn't show the progress itself: the
+/// caller does, so the gesture is visible at all times, with
+/// `paint_hold_fill` or a drawing of its own over `Hold::rect`. `id` keys
+/// the press timer and must be unique per button.
 pub(crate) fn hold_button(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -844,8 +852,23 @@ pub(crate) fn hold_button(
     ))
     .corner_radius(0.0)
     .min_size(size);
+    hold_styled_button(ui, id, btn, hold_secs, hover)
+}
 
-    let press_start: Option<f64> = ui.ctx().memory(|m| m.data.get_temp(id));
+/// `hold_button` for a button the caller styles.
+pub(crate) fn hold_styled_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    btn: egui::Button<'_>,
+    hold_secs: f64,
+    hover: Option<&str>,
+) -> Hold {
+    // A hold left behind by a button that vanished half-way through, as when
+    // its dialog is closed with Escape, must not finish a later press. So one
+    // counts only if the button was drawn with it on the frame before.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let stored: Option<HoldInProgress> = ui.ctx().memory(|m| m.data.get_temp(id));
+    let in_progress = stored.filter(|hold| hold.seen_frame + 1 >= frame);
     let resp = ui.add(btn);
     let resp = match hover {
         Some(text) => resp.on_hover_text(text),
@@ -858,13 +881,18 @@ pub(crate) fn hold_button(
     // wallet. Latched until release, and shared by every hold button since
     // there is one pointer.
     let consumed_id = egui::Id::new("hold-button-press-consumed");
-    let consumed: bool = ui
+    let mut consumed: bool = ui
         .ctx()
         .memory(|m| m.data.get_temp(consumed_id).unwrap_or(false));
     let pointer_down = ui.input(|i| i.pointer.primary_down());
     let key_down = ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter));
-    if consumed && !pointer_down && !key_down {
+    // A new press ends it too, and counts from this frame: a window the hold
+    // opened, such as a Save dialog, can take the release, which then never
+    // shows here.
+    let pressed_now = ui.input(|i| i.pointer.primary_pressed());
+    if consumed && (pressed_now || (!pointer_down && !key_down)) {
         ui.ctx().memory_mut(|m| m.data.remove::<bool>(consumed_id));
+        consumed = false;
     }
 
     // Read the pointer directly instead of is_pointer_button_down_on():
@@ -872,7 +900,7 @@ pub(crate) fn hold_button(
     // (~0.8s), which silently cancelled long holds. The press must start on
     // the button AND stay over it — dragging off cancels, like a regular
     // button. A key hold counts only while the button has keyboard focus.
-    let pointer_held = pointer_down
+    let pointer_on = pointer_down
         && ui.input(|i| {
             i.pointer
                 .press_origin()
@@ -881,6 +909,9 @@ pub(crate) fn hold_button(
                     .latest_pos()
                     .is_some_and(|p| resp.rect.contains(p))
         });
+    // The press must also begin while the button is drawn: one that was
+    // already down when the button appeared under it never counts.
+    let pointer_held = pointer_on && (pressed_now || in_progress.is_some());
     // Reading input directly bypasses egui's disabled state, so a disabled
     // button is ruled out here.
     let held = ui.is_enabled() && !consumed && (pointer_held || (key_down && resp.has_focus()));
@@ -892,22 +923,26 @@ pub(crate) fn hold_button(
     };
     if held {
         let now = ui.input(|i| i.time);
-        if press_start.is_none() {
-            ui.ctx().memory_mut(|m| m.data.insert_temp(id, now));
-        }
-        let start = press_start.unwrap_or(now);
-        hold.progress = ((now - start) / hold_secs).clamp(0.0, 1.0) as f32;
+        let since = in_progress.map_or(now, |hold| hold.since);
+        hold.progress = ((now - since) / hold_secs).clamp(0.0, 1.0) as f32;
         if hold.progress >= 1.0 {
             hold.fired = true;
             ui.ctx().memory_mut(|m| {
-                m.data.remove::<f64>(id);
+                m.data.remove::<HoldInProgress>(id);
                 m.data.insert_temp(consumed_id, true);
             });
+        } else {
+            let seen = HoldInProgress {
+                since,
+                seen_frame: frame,
+            };
+            ui.ctx().memory_mut(|m| m.data.insert_temp(id, seen));
         }
         ui.ctx().request_repaint();
-    } else if press_start.is_some() {
-        // Released early: disarm so the next press starts from zero.
-        ui.ctx().memory_mut(|m| m.data.remove::<f64>(id));
+    } else if stored.is_some() {
+        // Released early, or left behind: disarm so the next press starts
+        // from zero.
+        ui.ctx().memory_mut(|m| m.data.remove::<HoldInProgress>(id));
     }
     hold
 }
@@ -1653,4 +1688,147 @@ pub(crate) fn draw_qp_logo_chip(
     let s = rect.width().min(rect.height());
     painter.rect_filled(rect, s * 0.222, chip);
     draw_qp_logo(painter, rect, mark, chip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOLD_SECS: f64 = 1.0;
+
+    /// A window holding one hold button, driven a frame at a time with no
+    /// screen: each frame is given the time and what the pointer did.
+    struct Stage {
+        ctx: egui::Context,
+        /// Where the button is drawn.
+        button: egui::Rect,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let mut stage = Stage {
+                ctx: egui::Context::default(),
+                button: egui::Rect::NOTHING,
+            };
+            // One frame to learn where the button is.
+            stage.button = stage.frame(0.0, Vec::new(), true).unwrap().rect;
+            stage
+        }
+
+        /// One frame at `time`, after `events`. Draws the button when
+        /// `shown`, and gives back what it did.
+        fn frame(&self, time: f64, events: Vec<egui::Event>, shown: bool) -> Option<Hold> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut hold = None;
+            let _ = self.ctx.run_ui(input, |ui| {
+                if shown {
+                    hold = Some(hold_styled_button(
+                        ui,
+                        egui::Id::new("test-hold"),
+                        egui::Button::new("HOLD"),
+                        HOLD_SECS,
+                        None,
+                    ));
+                }
+            });
+            hold
+        }
+
+        /// Whether the button fires on a frame at `time` where it is drawn
+        /// and nothing new happens.
+        fn fires_at(&self, time: f64) -> bool {
+            self.frame(time, Vec::new(), true).unwrap().fired
+        }
+
+        /// The pointer going down, or coming up, on the button's spot.
+        fn pointer(&self, pressed: bool) -> Vec<egui::Event> {
+            let pos = self.button.center();
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        }
+    }
+
+    /// A hold fires once the press has lasted the full time, not before.
+    #[test]
+    fn hold_fires_only_once_the_press_has_lasted_the_full_time() {
+        let stage = Stage::new();
+
+        let pressed = stage.frame(10.0, stage.pointer(true), true).unwrap();
+
+        assert!(!pressed.fired);
+        assert!(!stage.fires_at(10.9));
+        assert!(stage.fires_at(11.05));
+    }
+
+    /// A press spent by a hold does nothing more while it stays down.
+    #[test]
+    fn press_that_fired_a_hold_does_not_fire_again_while_still_down() {
+        let stage = Stage::new();
+        stage.frame(10.0, stage.pointer(true), true);
+        assert!(stage.fires_at(11.05));
+
+        for time in [11.5, 12.5, 14.0] {
+            assert!(!stage.fires_at(time), "fired again at {time}");
+        }
+    }
+
+    /// A press that was already down when the button appeared under it is
+    /// not a hold on the button, however long it lasts.
+    #[test]
+    fn press_begun_before_the_button_was_shown_never_fires() {
+        let stage = Stage::new();
+        stage.frame(10.0, stage.pointer(true), false);
+
+        for time in [10.1, 11.5, 13.0] {
+            assert!(!stage.fires_at(time), "fired at {time}");
+        }
+    }
+
+    /// A hold cut short because its button vanished, as when a dialog is
+    /// closed half-way through, must not finish a later press: that press
+    /// has to last the full time itself.
+    #[test]
+    fn hold_cut_short_when_the_button_vanished_does_not_finish_a_later_press() {
+        let stage = Stage::new();
+        stage.frame(10.0, stage.pointer(true), true);
+        assert!(!stage.fires_at(10.5));
+        // The button is gone before the hold completes.
+        stage.frame(10.6, stage.pointer(false), false);
+
+        // Much later it is back, on the very frame a new press begins.
+        let pressed = stage.frame(30.0, stage.pointer(true), true).unwrap();
+
+        assert!(!pressed.fired);
+        assert!(stage.fires_at(31.05));
+    }
+
+    /// A hold can open a window that takes the pointer's release, such as a
+    /// Save dialog, so the app never sees it. The next press must still
+    /// count as a hold of its own.
+    #[test]
+    fn new_press_counts_when_the_last_ones_release_was_never_seen() {
+        let stage = Stage::new();
+        stage.frame(10.0, stage.pointer(true), true);
+        assert!(stage.fires_at(11.05));
+
+        let pressed = stage.frame(20.0, stage.pointer(true), true).unwrap();
+
+        assert!(!pressed.fired);
+        assert!(stage.fires_at(21.05));
+    }
 }

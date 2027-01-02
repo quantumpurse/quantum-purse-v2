@@ -1,40 +1,29 @@
-//! The multisig transaction file open on the Multisig tab: the file its
-//! signers pass around (`PartiallySignedTx`), in the standard pattern of
-//! BIP 174. Any signer opens it, signs it, merges in copies others signed,
-//! saves it, and once it has enough signatures, finishes it into the review
-//! dialog to send. Files are the same as the CLI's (`qp multisig`), so
-//! signers can use either. The screen that drives this is in
-//! `ui/multisig_tx_review.rs`.
+//! Multisig transaction files: the file a multisig's signers pass around
+//! (`PartiallySignedTx`), in the standard pattern of BIP 174. These pick one,
+//! read one, take in the signatures another holds, and write one, for the
+//! review panel (`review.rs`, `btn_handlers.rs`). Files are the same as the
+//! CLI's (`qp multisig`), so signers can use either.
 
 use std::path::{Path, PathBuf};
 
-use qpv2_core::types::{AuthMethod, PartiallySignedTx};
-use qpv2_core::KeyVault;
+use qpv2_core::types::PartiallySignedTx;
 
-use crate::types::{OpenMultisigTx, ReviewTx, Status, TransactionKind, TransactionStatus};
-use crate::utils::{save_with_dialog, write_file, UnsavedFile};
-use crate::wallet::{get_fido2_dek, spawn_fido2_job};
-use crate::App;
+use crate::utils::{write_file, UnsavedFile};
 
 /// The name the Save dialog suggests for a new multisig transaction: the
 /// CLI's default, so a file reads the same in both.
 pub(crate) const DEFAULT_FILE_NAME: &str = "multisig_tx.json";
 
-/// The signers `tx` holds signatures from, by index (S1 is 0), in order.
-fn signed_signers(tx: &PartiallySignedTx) -> Vec<usize> {
-    tx.request()
+/// The signers `after` holds signatures from and `before` doesn't, as S
+/// labels: "S1, S3".
+pub(crate) fn new_signers(before: &PartiallySignedTx, after: &PartiallySignedTx) -> String {
+    after
+        .request()
         .multisig_config()
         .signers()
         .iter()
         .map(|signer| usize::from(signer.index()))
-        .filter(|&i| tx.has_signed(i))
-        .collect()
-}
-
-/// `indices` as S labels: `[0, 2]` reads "S1, S3".
-fn labels(indices: &[usize]) -> String {
-    indices
-        .iter()
+        .filter(|&i| after.has_signed(i) && !before.has_signed(i))
         .map(|i| format!("S{}", i + 1))
         .collect::<Vec<_>>()
         .join(", ")
@@ -42,304 +31,205 @@ fn labels(indices: &[usize]) -> String {
 
 /// Opens the system's Open window to choose a file; `None` if cancelled.
 /// Call only on a click, as it holds the window until closed.
-fn pick_multisig_file() -> Option<PathBuf> {
+pub(crate) fn pick_multisig_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Multisig transaction", &["json"])
         .pick_file()
 }
 
-impl App {
-    /// Whether the open multisig transaction holds signatures its file
-    /// doesn't, because the last write back failed. Replacing it would lose
-    /// them.
-    pub(crate) fn has_unsaved_multisig_tx(&self) -> bool {
-        self.open_multisig_tx
-            .as_ref()
-            .is_some_and(|open| open.unsaved)
+pub(crate) fn network_name(is_mainnet: bool) -> &'static str {
+    if is_mainnet {
+        "mainnet"
+    } else {
+        "testnet"
     }
+}
 
-    /// Refuses `tx` unless it's for the network the app is on now. The file
-    /// is checked when it's opened, but the app's network can change while
-    /// it's open, by hand or on its own when a node of the other network
-    /// takes the port; a signature or a send moves the coins of the network
-    /// the file names.
-    fn check_multisig_network(&self, tx: &PartiallySignedTx) -> Result<(), String> {
-        let network = |is_mainnet: bool| if is_mainnet { "mainnet" } else { "testnet" };
-        if tx.request().is_mainnet() != self.qp_client.is_mainnet() {
-            return Err(format!(
-                "This transaction is for {}, but the app is on {}.",
-                network(tx.request().is_mainnet()),
-                network(self.qp_client.is_mainnet())
-            ));
-        }
-        Ok(())
-    }
-
-    /// Reads the multisig transaction in the file at `path`, with every check
-    /// reading one makes, and refuses one for the other network: a signature
-    /// or a send moves the coins of the network the file names.
-    fn inspect_multisig_file(&self, path: &Path) -> Result<PartiallySignedTx, String> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read {}: {}.", path.display(), e))?;
-        let tx: PartiallySignedTx = serde_json::from_str(&json)
-            .map_err(|e| format!("{} refused: {}", path.display(), e))?;
-        let network = |is_mainnet: bool| if is_mainnet { "mainnet" } else { "testnet" };
-        if tx.request().is_mainnet() != self.qp_client.is_mainnet() {
-            return Err(format!(
-                "{} is for {}, but the app is on {}.",
-                path.display(),
-                network(tx.request().is_mainnet()),
-                network(self.qp_client.is_mainnet())
-            ));
-        }
-        Ok(tx)
-    }
-
-    /// Opens a multisig transaction file, picked with the Open dialog. Refused
-    /// while the one open isn't saved.
-    pub(crate) fn handler_open_multisig_file(&mut self) {
-        if self.has_unsaved_multisig_tx() {
-            self.status = Status::Error(
-                "Save the open multisig transaction first, or discard it.".to_string(),
+/// Reads the multisig transaction in the file at `path`, with every check
+/// reading one makes.
+pub(crate) fn read_multisig_file(path: &Path) -> Result<PartiallySignedTx, String> {
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {}.", path.display(), e))?;
+    serde_json::from_str(&json).map_err(|e| {
+        // The other file the app saves, which is easily taken for this one.
+        if serde_json::from_str::<ckb_jsonrpc_types::Transaction>(&json).is_ok() {
+            return format!(
+                "{} is a finished transaction, not a multisig transaction file. It can only be \
+                 sent with a CKB node.",
+                path.display()
             );
-            return;
         }
-        let Some(path) = pick_multisig_file() else {
-            return;
-        };
-        match self.inspect_multisig_file(&path) {
-            Ok(tx) => {
-                let can_sign = tx.can_sign(self.wallet_id);
-                self.status = Status::Info(format!("Opened {}.", path.display()));
-                self.open_multisig_tx = Some(OpenMultisigTx {
-                    tx,
-                    path,
-                    unsaved: false,
-                    can_sign,
-                });
+        format!("{} refused: {}", path.display(), e)
+    })
+}
+
+/// Writes `tx` to its file at `path`, whole or not at all.
+///
+/// The file may have changed since it was opened: in a shared folder, another
+/// signer can sign it meanwhile. So its signatures are merged into `tx`
+/// first, and writing never drops one. A file that now holds another
+/// transaction, or can't be read, is refused, so it is never overwritten.
+pub(crate) fn write_multisig_file(tx: &mut PartiallySignedTx, path: &Path) -> Result<(), String> {
+    if path.exists() {
+        let on_disk = read_multisig_file(path)?;
+        tx.merge(&on_disk)
+            .map_err(|e| format!("{} changed since it was opened: {}", path.display(), e))?;
+    }
+    let file = UnsavedFile::from_multisig_tx(tx, DEFAULT_FILE_NAME)?;
+    write_file(path, &file.bytes)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ckb_mock_tx_types::MockInput;
+    use ckb_types::{
+        bytes::Bytes,
+        core::TransactionBuilder,
+        packed::{CellInput, CellOutput, OutPoint, WitnessArgs},
+        prelude::*,
+    };
+    pub(crate) use qpv2_core::db::test::TestStore;
+    use qpv2_core::types::{
+        AuthKey, AuthMethod, MultisigConfig, Signer, SigningMetadata, SigningRequest,
+        SphincsPlusAccount, SpxVariant,
+    };
+    use qpv2_core::{KeyVault, SecureVec};
+
+    const CKB: u64 = 100_000_000;
+
+    /// A wallet in the test's store with one account, made the way the app's
+    /// Touch ID flow makes one. Tests sign with it as the app does, through
+    /// the wallet, so nothing here handles a private key.
+    pub(crate) struct TestWallet {
+        vault: KeyVault,
+        key: SecureVec,
+        account: SphincsPlusAccount,
+    }
+
+    impl TestWallet {
+        pub(crate) fn new(name: &str) -> Self {
+            let key = qpv2_core::utilities::get_random_bytes(32).unwrap();
+            let id = qpv2_core::db::wallets::next_wallet_id().unwrap();
+            let vault = KeyVault::new(SpxVariant::Sha2128F, id);
+            vault
+                .generate_master_seed(self::unlock(&key), AuthMethod::Keychain, name, false)
+                .unwrap();
+            let account = vault.gen_singlesig_account(unlock(&key), None).unwrap();
+            TestWallet {
+                vault,
+                key,
+                account,
             }
-            Err(e) => self.status = Status::Error(e),
+        }
+
+        pub(crate) fn id(&self) -> u32 {
+            self.vault.wallet_id
+        }
+
+        /// `tx` with this wallet's signatures added.
+        pub(crate) fn sign(&self, tx: &PartiallySignedTx) -> PartiallySignedTx {
+            let mut signed = tx.clone();
+            signed
+                .sign(&self.vault, None, |_| Ok(unlock(&self.key)))
+                .unwrap();
+            signed
         }
     }
 
-    /// Makes `tx` the open transaction, and writes it back into its file, as
-    /// signing and merging do in the CLI. A transaction whose write fails is
-    /// marked unsaved, for the user to save with Save As.
-    ///
-    /// The file may have changed since it was opened: in a shared folder,
-    /// another signer can sign it meanwhile. So it's read again first, and
-    /// its signatures merged in, so writing never drops one. A file that now
-    /// holds another transaction, or can't be read, isn't overwritten.
-    fn update_open_multisig_tx(&mut self, mut tx: PartiallySignedTx) -> Result<(), String> {
-        let path = match &self.open_multisig_tx {
-            Some(open) => open.path.clone(),
-            None => return Err("No multisig transaction is open.".to_string()),
-        };
-        let merged = if path.exists() {
-            self.inspect_multisig_file(&path).and_then(|on_disk| {
-                tx.merge(&on_disk)
-                    .map_err(|e| format!("{} changed since it was opened: {}", path.display(), e))
+    /// `key` as the unlock a key-based wallet takes.
+    fn unlock(key: &SecureVec) -> AuthKey {
+        AuthKey::CryptoKey(key.clone())
+    }
+
+    /// Three wallets, each holding one key: S1, S2 and S3 of `multisig_tx`.
+    pub(crate) fn three_wallets() -> Vec<TestWallet> {
+        ["S1", "S2", "S3"].map(TestWallet::new).into()
+    }
+
+    /// An unsigned testnet transaction sending `send_ckb` from the multisig
+    /// of the wallets' keys, in their order, where `threshold` must sign.
+    pub(crate) fn multisig_tx(
+        wallets: &[TestWallet],
+        threshold: u8,
+        send_ckb: u64,
+    ) -> PartiallySignedTx {
+        let signers = wallets
+            .iter()
+            .zip(0u8..)
+            .map(|(wallet, index)| {
+                let own = &wallet.account.config().signers()[0];
+                Signer::new(index, own.variant(), own.pubkey().to_vec()).unwrap()
             })
-        } else {
-            Ok(0)
-        };
-        let can_sign = tx.can_sign(self.wallet_id);
-        let Some(open) = self.open_multisig_tx.as_mut() else {
-            return Err("No multisig transaction is open.".to_string());
-        };
-        open.tx = tx;
-        open.can_sign = can_sign;
-        let saved = merged
-            .and_then(|_| UnsavedFile::from_multisig_tx(&open.tx, DEFAULT_FILE_NAME))
-            .and_then(|file| write_file(&path, &file.bytes));
-        open.unsaved = saved.is_err();
-        saved
-    }
-
-    /// Sign: signs the open transaction with the keys of this wallet it still
-    /// needs, then writes it back into its file. On a security key the
-    /// signing runs in the background, and `poll_fido2_sign_open_multisig` finishes it.
-    pub(crate) fn handler_sign_open_multisig_tx(&mut self) {
-        let Some(open) = &self.open_multisig_tx else {
-            return;
-        };
-        if let Err(e) = self.check_multisig_network(&open.tx) {
-            self.status = Status::Error(e);
-            return;
-        }
-        let mut tx = open.tx.clone();
-        let vault = match KeyVault::get_spx_variant(self.wallet_id) {
-            Ok(variant) => KeyVault::new(variant, self.wallet_id),
-            Err(e) => {
-                self.status = Status::Error(format!("Failed to read variant: {}", e));
-                return;
-            }
-        };
-
-        match &self.auth_method {
-            // The firmware only signs a transaction locked by its own
-            // single-sig lock.
-            Some(AuthMethod::Trezor { .. }) => {
-                self.status = Status::Error(
-                    "Signing a multisig transaction on a Trezor is not supported yet.".to_string(),
-                );
-            }
-            Some(AuthMethod::Fido2 { .. }) => {
-                let credential_id = match self.get_fido2_credential() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.status = Status::Error(e);
-                        return;
-                    }
-                };
-                let job = move || {
-                    tx.sign(&vault, None, |purpose| {
-                        get_fido2_dek(&credential_id, purpose)
-                            .map_err(|e| format!("Auth failed: {}", e))
-                    })
-                    .map(|_| tx)
-                };
-                match spawn_fido2_job(job) {
-                    Ok(rx) => self.fido2_sign_open_multisig_rx = Some(rx),
-                    Err(e) => self.status = Status::Error(e),
-                }
-            }
-            _ => {
-                let signed = tx.sign(&vault, None, |purpose| {
-                    self.resolve_auth_key(purpose)
-                        .map_err(|e| format!("Auth failed: {}", e))
-                });
-                match signed {
-                    Ok(_) => self.finish_signing_open_multisig_tx(tx),
-                    Err(e) => self.status = Status::Error(e),
-                }
-            }
-        }
-    }
-
-    /// Takes the open transaction back with this wallet's signatures added,
-    /// writes it into its file, and says what changed.
-    pub(crate) fn finish_signing_open_multisig_tx(&mut self, tx: PartiallySignedTx) {
-        let before = match &self.open_multisig_tx {
-            Some(open) => signed_signers(&open.tx),
-            // Closed while the security key was signing: nothing to add to.
-            None => return,
-        };
-        let added: Vec<usize> = signed_signers(&tx)
-            .into_iter()
-            .filter(|i| !before.contains(i))
             .collect();
-        let signed = format!("Signed as {}.", labels(&added));
-        self.status = match self.update_open_multisig_tx(tx) {
-            Ok(()) => Status::Info(format!("{} Saved to its file; send it on.", signed)),
-            Err(e) => Status::Error(format!("{} But it isn't saved: {}", signed, e)),
-        };
+        let config = MultisigConfig::new_multisig(0, threshold, signers).unwrap();
+        tx_sending_from(&config, send_ckb)
     }
 
-    /// Merge: adds the signatures of a copy someone else signed, picked with
-    /// the Open dialog, then writes the open transaction back into its file.
-    /// A copy of another transaction, or for the other network, is refused.
-    pub(crate) fn handler_merge_multisig_file(&mut self) {
-        let Some(open) = &self.open_multisig_tx else {
-            return;
-        };
-        if let Err(e) = self.check_multisig_network(&open.tx) {
-            self.status = Status::Error(e);
-            return;
-        }
-        let mut tx = open.tx.clone();
-        let Some(path) = pick_multisig_file() else {
-            return;
-        };
-        let added = self
-            .inspect_multisig_file(&path)
-            .and_then(|copy| tx.merge(&copy));
-        let added = match added {
-            Ok(added) => added,
-            Err(e) => {
-                self.status = Status::Error(format!("{} not merged: {}", path.display(), e));
-                return;
-            }
-        };
-        let taken = format!("Took {} signature(s) from {}.", added, path.display());
-        self.status = match self.update_open_multisig_tx(tx) {
-            Ok(()) => Status::Info(format!("{} Saved to its file.", taken)),
-            Err(e) => Status::Error(format!("{} But it isn't saved: {}", taken, e)),
-        };
+    /// An unsigned testnet transaction sending 100 CKB from `wallet`'s own
+    /// single-sig account.
+    pub(crate) fn single_sig_tx(wallet: &TestWallet) -> PartiallySignedTx {
+        tx_sending_from(wallet.account.config(), 100)
     }
 
-    /// Save As: writes the open transaction to a file the user picks with the
-    /// Save dialog, which signing and merging then write back into.
-    pub(crate) fn handler_save_multisig_file_as(&mut self) {
-        let Some(open) = self.open_multisig_tx.as_mut() else {
-            return;
+    /// An unsigned testnet transaction sending `send_ckb` out of a 200 CKB
+    /// cell the account of `config` holds.
+    fn tx_sending_from(config: &MultisigConfig, send_ckb: u64) -> PartiallySignedTx {
+        let placeholder = WitnessArgs::new_builder()
+            .lock(Some(Bytes::from(vec![0u8; 16])).pack())
+            .build();
+        let tx = TransactionBuilder::default()
+            .input(CellInput::new(OutPoint::new([1u8; 32].pack(), 0), 0))
+            .output(CellOutput::new_builder().capacity(send_ckb * CKB).build())
+            .output_data(Bytes::new().pack())
+            .witness(placeholder.as_bytes().pack())
+            .build();
+        let spent = MockInput {
+            input: tx.inputs().get(0).unwrap(),
+            output: CellOutput::new_builder()
+                .capacity(200 * CKB)
+                .lock(config.lock_script(false))
+                .build(),
+            data: Bytes::new(),
+            header: None,
         };
-        let name = open
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| DEFAULT_FILE_NAME.to_string());
-        let saved =
-            UnsavedFile::from_multisig_tx(&open.tx, &name).and_then(|file| save_with_dialog(&file));
-        match saved {
-            Ok(Some(path)) => {
-                self.status = Status::Info(format!(
-                    "Saved to {}. Send this file to the signers still needed.",
-                    path.display()
-                ));
-                open.path = path;
-                open.unsaved = false;
-            }
-            Ok(None) => {}
-            Err(e) => self.status = Status::Error(e),
-        }
+        let metadata = SigningMetadata {
+            from_address: String::new(),
+            to_address: None,
+            amount_ckb: None,
+            tx_type: "TRANSFER".to_string(),
+        };
+        let request = SigningRequest::new(&tx, &[spent], config, 0, false, metadata, &[]).unwrap();
+        PartiallySignedTx::new(request)
     }
 
-    /// Closes the open transaction. Its file, if saved, is kept as it is.
-    pub(crate) fn handler_close_multisig_tx(&mut self) {
-        self.open_multisig_tx = None;
+    /// A finished transaction, which the app saves for a single-sig account,
+    /// is refused by saying what it is, not by naming a field in it.
+    #[test]
+    fn finished_transaction_is_refused_by_name() {
+        let _store = TestStore::new();
+        let dir = crate::utils::tests::scratch_dir("finished");
+        let path = dir.join("signed.json");
+        let wallet = TestWallet::new("Mine");
+        let finished = wallet.sign(&single_sig_tx(&wallet)).finish().unwrap();
+        let file = UnsavedFile::from_signed_tx(crate::types::TransactionFlow::Transfer, &finished)
+            .unwrap();
+        std::fs::write(&path, &file.bytes).unwrap();
+
+        let err = read_multisig_file(&path).unwrap_err();
+
+        assert!(err.contains("is a finished transaction"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Finish and send: builds the signed transaction from the open one and
-    /// holds it in the review dialog, to broadcast or download, like every
-    /// other transaction. One without enough signatures is refused.
-    pub(crate) fn handler_send_open_multisig_tx(&mut self) {
-        let Some(open) = &self.open_multisig_tx else {
-            return;
-        };
-        if !matches!(self.tx_status, TransactionStatus::Idle) {
-            self.status = Status::Error(
-                "Another transaction is in progress. Try again once it's done.".into(),
-            );
-            return;
-        }
-        // The file's network against the app's, then the app's against the
-        // node's, as every send checks.
-        let mismatch = self
-            .check_multisig_network(&open.tx)
-            .err()
-            .or_else(|| self.node_network_mismatch());
-        if let Some(e) = mismatch {
-            self.status = Status::Error(e);
-            return;
-        }
-        let signed_tx = match open.tx.finish() {
-            Ok(tx) => tx,
-            Err(e) => {
-                self.status = Status::Error(format!("Can't send yet: {}", e));
-                return;
-            }
-        };
-        let summary = open.tx.request().summary().lines_for("this multisig");
+    /// The message after signing names only who signed just now.
+    #[test]
+    fn new_signers_are_those_who_signed_since() {
+        let _store = TestStore::new();
+        let wallets = three_wallets();
+        let before = wallets[0].sign(&multisig_tx(&wallets, 3, 100));
+        let after = wallets[2].sign(&wallets[1].sign(&before));
 
-        tracing::info!("Multisig transaction finished, waiting for the user to send or save it.");
-        let kind = TransactionKind::Multisig;
-        self.active_tx_kind = Some(kind);
-        self.tx_status = TransactionStatus::Signed {
-            kind,
-            tx: ReviewTx::Ready(Box::new(signed_tx)),
-            summary,
-            since: std::time::Instant::now(),
-        };
+        assert_eq!(new_signers(&before, &after), "S2, S3");
     }
 }

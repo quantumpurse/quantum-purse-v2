@@ -1,11 +1,10 @@
 //! Async polling for background operations (balances, transactions).
 
 use crate::types::{
-    BalanceResult, DaoQueryEvent, Fido2WalletFlow, QrLockDepWarmup, Status, SubmissionResult,
-    TransactionStatus, TxHistoryEvent, TxKind,
+    BalanceResult, DaoQueryEvent, DeviceSignResult, Fido2WalletFlow, QrLockDepWarmup, Status,
+    SubmissionResult, TransactionStatus, TxHistoryEvent, TxKind,
 };
 use crate::App;
-use qpv2_core::types::AuthMethod;
 use std::sync::mpsc;
 use trezor_connect::DeviceStatus;
 
@@ -15,7 +14,8 @@ use trezor_connect::DeviceStatus;
 const DEVICE_LINK_STRIKES: u8 = 3;
 
 impl App {
-    /// Poll the transaction from channel and trigger signing on success.
+    /// Poll the built transaction from its channel, check it, and open it in
+    /// the review panel. Nothing is signed until the user chooses to there.
     pub(crate) fn poll_transaction_build(&mut self) {
         let rx = match &self.transaction_build_rx {
             Some(rx) => rx,
@@ -23,69 +23,26 @@ impl App {
         };
 
         match rx.try_recv() {
-            Ok(Ok((kind, unsigned_tx, input_cells, headers, lock_args, fee_rate))) => {
+            Ok(Ok((flow, unsigned_tx, input_cells, headers, lock_args, fee_rate))) => {
                 self.transaction_build_rx = None;
-                // Before any way of signing runs: a node that lied about the
-                // coins while it was built can make it pay a huge fee or
-                // spend a token as plain CKB (see `pre_sign_check`).
-                let checked = (|| -> Result<(), String> {
-                    let account = self
-                        .accounts
-                        .iter()
-                        .find(|a| a.lock_args() == lock_args)
-                        .ok_or_else(|| "Account not found.".to_string())?;
-                    let is_mainnet = self.qp_client.is_mainnet();
-                    let sender_lock = account.config().lock_script(is_mainnet);
-                    let summary = qpv2_core::types::summarize_transaction(
-                        &unsigned_tx,
-                        &input_cells,
-                        &headers,
-                        &sender_lock,
-                        is_mainnet,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "What the transaction does can't be shown, so it was not signed: {}",
-                            e
-                        )
-                    })?;
-                    qpv2_core::types::pre_sign_check(
-                        &unsigned_tx,
-                        &input_cells,
-                        &sender_lock,
-                        &summary,
-                        fee_rate,
-                    )
-                })();
-                if let Err(e) = checked {
-                    tracing::error!("{}", e);
-                    self.tx_status = TransactionStatus::Error(e);
-                    return;
-                }
-                self.tx_status = TransactionStatus::AwaitingSignature;
-
-                match &self.auth_method {
-                    Some(AuthMethod::Password) | Some(AuthMethod::Keychain) => {
-                        self.sign_with_password_or_keychain(
-                            kind,
-                            unsigned_tx,
-                            input_cells,
-                            headers,
-                            lock_args,
-                        );
+                let prepared = self.prepare_tx_for_review(
+                    flow,
+                    &unsigned_tx,
+                    &input_cells,
+                    &headers,
+                    &lock_args,
+                    fee_rate,
+                );
+                self.tx_status = match prepared {
+                    Ok(review_tx) => TransactionStatus::InReview {
+                        flow,
+                        tx: Box::new(review_tx),
+                    },
+                    Err(e) => {
+                        tracing::error!("{}", e);
+                        TransactionStatus::Error(e)
                     }
-                    Some(AuthMethod::Fido2 { .. }) => {
-                        self.sign_with_fido2(kind, unsigned_tx, input_cells, headers, lock_args);
-                    }
-                    Some(AuthMethod::Trezor { .. }) => {
-                        self.sign_with_trezor(kind, unsigned_tx, input_cells, headers, lock_args);
-                    }
-                    None => {
-                        tracing::error!("No authentication method set.");
-                        self.tx_status =
-                            TransactionStatus::Error("No authentication method set.".to_string());
-                    }
-                }
+                };
             }
             Ok(Err(e)) => {
                 self.transaction_build_rx = None;
@@ -105,7 +62,7 @@ impl App {
         }
     }
 
-    /// Poll the shared transaction send channel and dispatch follow-up work by kind.
+    /// Poll the shared transaction send channel and dispatch follow-up work by flow.
     pub(crate) fn poll_transaction_submission(&mut self) {
         let rx = match &self.transaction_submission_rx {
             Some(rx) => rx,
@@ -113,10 +70,10 @@ impl App {
         };
 
         match rx.try_recv() {
-            Ok((kind, SubmissionResult::Sent(hash))) => {
+            Ok((flow, SubmissionResult::Sent(hash))) => {
                 self.transaction_submission_rx = None;
                 self.tx_status = TransactionStatus::Success(hash);
-                self.clear_form(kind);
+                self.clear_form(flow);
             }
             Ok((_, SubmissionResult::Failed(e))) => {
                 self.transaction_submission_rx = None;
@@ -125,7 +82,7 @@ impl App {
             }
             // Not a failure: the node may have the transaction. It stays
             // held, and is looked up again after a wait.
-            Ok((kind, SubmissionResult::Uncertain { tx, hash, reason })) => {
+            Ok((flow, SubmissionResult::Uncertain { tx, hash, reason })) => {
                 self.transaction_submission_rx = None;
                 tracing::warn!(
                     "Send result uncertain for transaction 0x{}: {}",
@@ -133,7 +90,7 @@ impl App {
                     reason
                 );
                 self.tx_status = TransactionStatus::Uncertain {
-                    kind,
+                    flow,
                     tx,
                     hash,
                     retry_at: std::time::Instant::now() + ckb_node::tx_builder::SUBMIT_WAIT,
@@ -776,84 +733,53 @@ impl App {
         }
     }
 
-    /// Pick up the transaction signed by `sign_with_trezor` and act on it.
+    /// Pick up the job `sign_with_trezor` gave the device, with its result.
     pub(crate) fn poll_trezor_sign(&mut self) {
         let rx = match &self.trezor_sign_rx {
             Some(rx) => rx,
             None => return,
         };
-
-        match rx.try_recv() {
-            Ok((kind, Ok(signed))) => {
-                self.trezor_sign_rx = None;
-                self.forward_signed_tx(kind, signed);
-            }
-            Ok((_, Err(e))) => {
-                self.trezor_sign_rx = None;
-                tracing::error!("{}", e);
-                self.tx_status = TransactionStatus::Error(e);
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.trezor_sign_rx = None;
-                let msg = "Trezor signing thread terminated unexpectedly.".to_string();
-                tracing::error!("{}", msg);
-                self.tx_status = TransactionStatus::Error(msg);
-            }
-        }
+        let answer = match rx.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.trezor_sign_rx = None;
+        self.finish_device_signing(answer, "Trezor");
     }
 
-    /// Pick up the transaction signed by `sign_with_fido2` and act on it.
+    /// Pick up the job `sign_with_fido2` gave the security key, with its
+    /// result.
     pub(crate) fn poll_fido2_sign(&mut self) {
         let rx = match &self.fido2_sign_rx {
             Some(rx) => rx,
             None => return,
         };
-
-        match rx.try_recv() {
-            Ok((kind, Ok(signed))) => {
-                self.fido2_sign_rx = None;
-                self.forward_signed_tx(kind, signed);
-            }
-            Ok((_, Err(e))) => {
-                self.fido2_sign_rx = None;
-                tracing::error!("{}", e);
-                self.tx_status = TransactionStatus::Error(e);
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.fido2_sign_rx = None;
-                let msg = "FIDO2 signing thread terminated unexpectedly.".to_string();
-                tracing::error!("{}", msg);
-                self.tx_status = TransactionStatus::Error(msg);
-            }
-        }
+        let answer = match rx.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.fido2_sign_rx = None;
+        self.finish_device_signing(answer, "FIDO2");
     }
 
-    /// Pick up the open multisig transaction signed by `handler_sign_open_multisig_tx`
-    /// on the security key, and keep it.
-    pub(crate) fn poll_fido2_sign_open_multisig(&mut self) {
-        let rx = match &self.fido2_sign_open_multisig_rx {
-            Some(rx) => rx,
-            None => return,
-        };
-
-        match rx.try_recv() {
-            Ok(Ok(tx)) => {
-                self.fido2_sign_open_multisig_rx = None;
-                self.finish_signing_open_multisig_tx(tx);
-            }
-            Ok(Err(e)) => {
-                self.fido2_sign_open_multisig_rx = None;
-                tracing::error!("{}", e);
-                self.status = Status::Error(e);
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.fido2_sign_open_multisig_rx = None;
-                let msg = "FIDO2 co-signing thread terminated unexpectedly.".to_string();
+    /// Passes a device's answer on to `finish_signing`. `answer` is `None`
+    /// when the signing thread died without one.
+    fn finish_device_signing(&mut self, answer: Option<DeviceSignResult>, device: &str) {
+        // The transaction may have been dropped while the device waited, as
+        // by a change of network. Its answer then counts for nothing.
+        if !matches!(self.tx_status, TransactionStatus::AwaitingSignature) {
+            tracing::warn!("A signing result arrived for a transaction already dropped.");
+            return;
+        }
+        match answer {
+            Some((job, signed)) => self.finish_signing(job, signed),
+            // The thread held the transaction, so it is gone with it.
+            None => {
+                let msg = format!("{} signing thread terminated unexpectedly.", device);
                 tracing::error!("{}", msg);
-                self.status = Status::Error(msg);
+                self.tx_status = TransactionStatus::Error(msg);
             }
         }
     }

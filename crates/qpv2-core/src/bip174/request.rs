@@ -1,7 +1,7 @@
-//! The unsigned half of a multisig transaction file: the signing request
-//! with its checks. The file the signers pass around, with their
-//! signatures, is `PartiallySignedTx` (in `mod.rs`), which wraps the
-//! request. What the transaction does, as signers read it, is in
+//! The unsigned half of a transaction on its way to being signed: the signing
+//! request with its checks. With the signatures it is `PartiallySignedTx` (in
+//! `mod.rs`), which wraps the request, and which a multisig's signers pass
+//! around as a file. What the transaction does, as signers read it, is in
 //! `tx_summary.rs`.
 
 use crate::types::{summarize_transaction, MultisigConfig, Signer, TxSummary};
@@ -37,15 +37,19 @@ pub struct SigningMetadata {
     pub tx_type: String,
 }
 
-/// A request sent to co-signers asking them to sign a transaction.
+/// A request to sign a transaction, for this wallet or for co-signers.
 ///
 /// Contains the unsigned transaction, pre-computed signing message,
-/// and enough context for the co-signer to independently verify and sign.
+/// and enough context for a signer to independently verify and sign.
 ///
 /// The fields are private so that a request can only come from
 /// [`Self::new`] or from its JSON, and is never changed afterwards. Both
-/// ways run the same checks (the `TryFrom` below), so every request in
+/// ways run the same checks (`Self::check`), so every request in
 /// memory has passed them.
+///
+/// A request this wallet builds may be for a single-sig account, which is a
+/// 1-of-1. One read from JSON never is: a 1-of-1 sent by someone else would
+/// ask its reader to sign away their own account's coins.
 ///
 /// It holds native CKB types; its JSON form is [`ReprSigningRequest`], the
 /// way `MockInput` pairs with `ReprMockInput`.
@@ -103,9 +107,8 @@ impl fmt::Debug for SigningRequest {
 }
 
 /// The JSON form of a [`SigningRequest`]. Reading turns it into a request
-/// through the checks in the `TryFrom` below, which `new()` also goes
-/// through; writing turns a request back with the `From`. Never use it as a
-/// request anywhere else.
+/// through the checks in the `TryFrom` below; writing turns a request back
+/// with the `From`. Never use it as a request anywhere else.
 ///
 /// Reading refuses a field this wallet doesn't know, here and in the
 /// wallet's own types below it, so two wallets never read one file
@@ -130,13 +133,9 @@ struct ReprSigningRequest {
 impl TryFrom<ReprSigningRequest> for SigningRequest {
     type Error = String;
 
-    /// Checks that the request's multisig is a valid one, that every input
-    /// is locked by it, that every cell is plain or a Nervos DAO cell, and
-    /// that the transaction hashes to the message it asks to sign.
-    ///
-    /// The input cells come from the requester too, and that is safe: a
-    /// request that lies about a cell hashes differently from what the chain
-    /// computes, so a signature made for it cannot unlock anything.
+    /// Reads a request from its JSON, which anyone may have written. Besides
+    /// `SigningRequest::check`, its multisig must be a valid one with at least
+    /// two signers, and the message it asks to sign its transaction's own.
     fn try_from(repr: ReprSigningRequest) -> Result<Self, String> {
         // Rebuilted and referified config from the request.
         let given = &repr.multisig_config;
@@ -149,113 +148,34 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
                 MultisigConfig::new_multisig(given.required_first_n(), given.threshold(), signers)
             })
             .map_err(|e| format!("The request's multisig is invalid: {}", e))?;
-
-        // Every input is locked by the multisig (checked below), so its
-        // script group starts at input 0, and the lock reads its signatures
-        // from witness 0. Signatures put anywhere else would leave the lock
-        // unsigned, and the chain would refuse the transaction.
-        if repr.script_group_index != 0 {
-            return Err(format!(
-                "The request puts its signatures in witness {}, but this multisig reads them \
-                 from witness 0.",
-                repr.script_group_index
-            ));
-        }
-
         let unsigned_tx = ckb_types::packed::Transaction::from(repr.unsigned_tx).into_view();
         let input_cells: Vec<MockInput> =
             repr.input_cells.into_iter().map(MockInput::from).collect();
-
-        // The summary walks outputs and their data in pairs, so an output
-        // without data would be left off it and out of the fee. The chain
-        // refuses such a transaction too (CKB's `OutputsDataVerifier`).
-        let outputs = unsigned_tx.outputs().len();
-        let outputs_data = unsigned_tx.outputs_data().len();
-        if outputs != outputs_data {
-            return Err(format!(
-                "The request's transaction has {} outputs but {} output data entries.",
-                outputs, outputs_data
-            ));
-        }
-
-        // Each header must hash to the header dependency at its position, so
-        // the requester can't change what a header says. Reading a header
-        // works out its hash from its contents, never from the JSON's `hash`
-        // field. Whether the block is really on the chain, the chain checks.
         let headers: Vec<HeaderView> = repr.headers.into_iter().map(HeaderView::from).collect();
-        if !headers.is_empty() {
-            let deps: Vec<Byte32> = unsigned_tx.header_deps().into_iter().collect();
-            if headers.len() != deps.len() {
-                return Err(format!(
-                    "The request carries {} headers for {} header dependencies.",
-                    headers.len(),
-                    deps.len()
-                ));
-            }
-            if let Some(i) = headers
-                .iter()
-                .zip(&deps)
-                .position(|(header, dep)| header.hash() != *dep)
-            {
-                return Err(format!(
-                    "Header {} does not match the transaction's header dependency {}.",
-                    i, i
-                ));
-            }
-        }
 
-        // Every input must be locked by this multisig, on the request's
-        // network. The signed hash doesn't name the lock, so this signature
-        // could also unlock another input under a lock holding the same key,
-        // such as one of the co-signer's own single-sig cells.
-        let msig_lock = multisig_config.lock_script(repr.is_mainnet);
-        if let Some(i) = input_cells
-            .iter()
-            .position(|mock_input| mock_input.output.lock() != msig_lock)
-        {
-            return Err(format!(
-                "Input cell {} is not locked by the request's multisig.",
-                i
-            ));
-        }
+        Self::check(
+            &unsigned_tx,
+            &input_cells,
+            &headers,
+            &multisig_config,
+            repr.script_group_index,
+            repr.is_mainnet,
+        )?;
 
-        // Every cell is plain or a Nervos DAO cell, the only kinds this
-        // wallet builds. Any other may carry an asset the co-signer can't
-        // see, such as a token spent along with its CKB, or a type script
-        // that never lets the cell be spent again.
-        if let Some(i) = input_cells
-            .iter()
-            .position(|mock_input| !is_plain_or_dao(&mock_input.output, &mock_input.data))
-        {
-            return Err(format!(
-                "Input cell {} is neither plain nor a Nervos DAO cell.",
-                i
-            ));
-        }
-        for (i, (output, data)) in unsigned_tx.outputs_with_data_iter().enumerate() {
-            if !is_plain_or_dao(&output, &data) {
-                return Err(format!(
-                    "Output {} is neither plain nor a Nervos DAO cell.",
-                    i
-                ));
-            }
-        }
-
-        let message = compute_signing_message(&unsigned_tx, &input_cells, repr.script_group_index)?;
-
+        let signing_message =
+            compute_signing_message(&unsigned_tx, &input_cells, repr.script_group_index)?;
         let stated = hex::decode(&repr.signing_message)
             .map_err(|e| format!("The request's signing message is not hex: {}.", e))?;
-        if stated.as_slice() != message.as_bytes() {
+        if stated.as_slice() != signing_message.as_bytes() {
             return Err(
                 "The request's signing message does not match its transaction.".to_string(),
             );
         }
-
         let summary = summarize_transaction(
             &unsigned_tx,
             &input_cells,
             &headers,
-            &msig_lock,
+            &multisig_config.lock_script(repr.is_mainnet),
             repr.is_mainnet,
         )?;
 
@@ -263,7 +183,7 @@ impl TryFrom<ReprSigningRequest> for SigningRequest {
             version: repr.version,
             unsigned_tx,
             input_cells,
-            signing_message: message,
+            signing_message,
             multisig_config,
             script_group_index: repr.script_group_index,
             is_mainnet: repr.is_mainnet,
@@ -298,9 +218,11 @@ impl SigningRequest {
     /// Builds a `SigningRequest` from an unsigned transaction and its context.
     ///
     /// Computes the CKB_TX_MESSAGE_ALL signing message and packages everything
-    /// a co-signer needs to verify and sign the transaction. The result goes
-    /// through the same checks as a request read from JSON, so what this
-    /// wallet builds is always what a co-signer can read.
+    /// a signer needs to verify and sign the transaction. It runs the same
+    /// `check` as a request read from JSON, so what this wallet builds for a
+    /// multisig is always what a co-signer can read. `config` may also be a
+    /// single-sig account's: such a request is signed here and never read back
+    /// from a file.
     ///
     /// `headers` are the full headers of the transaction's header
     /// dependencies, in order, or none. Completing a DAO withdrawal needs
@@ -314,27 +236,139 @@ impl SigningRequest {
         metadata: SigningMetadata,
         headers: &[HeaderView],
     ) -> Result<Self, String> {
+        Self::check(
+            tx,
+            input_cells,
+            headers,
+            config,
+            script_group_index,
+            is_mainnet,
+        )?;
+
         let signing_message = compute_signing_message(tx, input_cells, script_group_index)?;
+        let summary = summarize_transaction(
+            tx,
+            input_cells,
+            headers,
+            &config.lock_script(is_mainnet),
+            is_mainnet,
+        )?;
 
-        let unsigned_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
-
-        let spent: Vec<ReprMockInput> = input_cells
-            .iter()
-            .cloned()
-            .map(ReprMockInput::from)
-            .collect();
-
-        Self::try_from(ReprSigningRequest {
+        Ok(SigningRequest {
             version: REQUEST_VERSION,
-            unsigned_tx,
-            input_cells: spent,
-            signing_message: signing_message.to_string(),
+            unsigned_tx: tx.clone(),
+            input_cells: input_cells.to_vec(),
+            signing_message,
             multisig_config: config.clone(),
             script_group_index,
             is_mainnet,
             metadata,
-            headers: headers.iter().cloned().map(Into::into).collect(),
+            headers: headers.to_vec(),
+            summary,
         })
+    }
+
+    /// Refuses a transaction this wallet wouldn't sign: every input must be
+    /// locked by `multisig_config`, every cell plain or a Nervos DAO cell, and
+    /// the headers the transaction's own. Both constructors run it.
+    ///
+    /// The input cells come from the requester too, and that is safe: a
+    /// request that lies about a cell hashes differently from what the chain
+    /// computes, so a signature made for it cannot unlock anything.
+    fn check(
+        unsigned_tx: &TransactionView,
+        input_cells: &[MockInput],
+        headers: &[HeaderView],
+        multisig_config: &MultisigConfig,
+        script_group_index: usize,
+        is_mainnet: bool,
+    ) -> Result<(), String> {
+        // Every input is locked by the multisig (checked below), so its
+        // script group starts at input 0, and the lock reads its signatures
+        // from witness 0. Signatures put anywhere else would leave the lock
+        // unsigned, and the chain would refuse the transaction.
+        if script_group_index != 0 {
+            return Err(format!(
+                "The request puts its signatures in witness {}, but this multisig reads them \
+                 from witness 0.",
+                script_group_index
+            ));
+        }
+
+        // The summary walks outputs and their data in pairs, so an output
+        // without data would be left off it and out of the fee. The chain
+        // refuses such a transaction too (CKB's `OutputsDataVerifier`).
+        let outputs = unsigned_tx.outputs().len();
+        let outputs_data = unsigned_tx.outputs_data().len();
+        if outputs != outputs_data {
+            return Err(format!(
+                "The request's transaction has {} outputs but {} output data entries.",
+                outputs, outputs_data
+            ));
+        }
+
+        // Each header must hash to the header dependency at its position, so
+        // the requester can't change what a header says. The hash is worked
+        // out from the header's contents, never taken from what came with it.
+        // Whether the block is really on the chain, the chain checks.
+        if !headers.is_empty() {
+            let deps: Vec<Byte32> = unsigned_tx.header_deps().into_iter().collect();
+            if headers.len() != deps.len() {
+                return Err(format!(
+                    "The request carries {} headers for {} header dependencies.",
+                    headers.len(),
+                    deps.len()
+                ));
+            }
+            if let Some(i) = headers
+                .iter()
+                .zip(&deps)
+                .position(|(header, dep)| header.data().calc_header_hash() != *dep)
+            {
+                return Err(format!(
+                    "Header {} does not match the transaction's header dependency {}.",
+                    i, i
+                ));
+            }
+        }
+
+        // Every input must be locked by this multisig, on the request's
+        // network. The signed hash doesn't name the lock, so this signature
+        // could also unlock another input under a lock holding the same key,
+        // such as one of the co-signer's own single-sig cells.
+        let msig_lock = multisig_config.lock_script(is_mainnet);
+        if let Some(i) = input_cells
+            .iter()
+            .position(|mock_input| mock_input.output.lock() != msig_lock)
+        {
+            return Err(format!(
+                "Input cell {} is not locked by the request's multisig.",
+                i
+            ));
+        }
+
+        // Every cell is plain or a Nervos DAO cell, the only kinds this
+        // wallet builds. Any other may carry an asset the co-signer can't
+        // see, such as a token spent along with its CKB, or a type script
+        // that never lets the cell be spent again.
+        if let Some(i) = input_cells
+            .iter()
+            .position(|mock_input| !is_plain_or_dao(&mock_input.output, &mock_input.data))
+        {
+            return Err(format!(
+                "Input cell {} is neither plain nor a Nervos DAO cell.",
+                i
+            ));
+        }
+        for (i, (output, data)) in unsigned_tx.outputs_with_data_iter().enumerate() {
+            if !is_plain_or_dao(&output, &data) {
+                return Err(format!(
+                    "Output {} is neither plain nor a Nervos DAO cell.",
+                    i
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Format version of the request.
@@ -605,9 +639,11 @@ mod tests {
         }
 
         /// A 1-of-1 "multisig" is the co-signer's own single-sig lock, so its
-        /// coins would pass the lock check.
+        /// coins would pass the lock check. This wallet may build one, to
+        /// sign for its own account; the very same request in a file, which
+        /// anyone could have sent, is refused.
         #[test]
-        fn request_whose_multisig_is_a_single_sig_is_refused() {
+        fn file_whose_multisig_is_a_single_sig_is_refused() {
             let own_key = multisig().signers()[0].clone();
             let own_account = MultisigConfig::new_singlesig(
                 own_key.variant(),
@@ -615,7 +651,8 @@ mod tests {
                 Default::default(),
             )
             .unwrap();
-            let err = spend(vec![cell(200, lock_of(&own_account))], &own_account).unwrap_err();
+            let built = spend(vec![cell(200, lock_of(&own_account))], &own_account).unwrap();
+            let err = read(serde_json::to_value(built).unwrap()).unwrap_err();
             assert!(
                 err.contains("The request's multisig is invalid: A multisig account needs 2..=255"),
                 "{err}"

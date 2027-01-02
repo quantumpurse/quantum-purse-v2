@@ -26,11 +26,12 @@ pub(crate) type QrAdoptionUpdate = Result<Series, String>;
 /// wasted work, so the result is cached under the key tuple.
 pub(crate) type BalanceChartCache = ((usize, u64, u64), Series);
 
-/// Identifies which transaction flow owns a shared background operation,
-/// down to the specific DAO operation so mid-flight UI can say what is
-/// being signed.
+/// Which part of the app started a transaction, down to the specific DAO
+/// operation. It decides which screen shows the progress and which form is
+/// cleared afterwards. It doesn't say who signs: a transfer from a multisig
+/// account is a `Transfer` too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransactionKind {
+pub(crate) enum TransactionFlow {
     Transfer,
     DaoDeposit,
     DaoPrepare,
@@ -41,25 +42,25 @@ pub(crate) enum TransactionKind {
     Multisig,
 }
 
-impl TransactionKind {
+impl TransactionFlow {
     /// True for any Nervos DAO operation.
     pub(crate) fn is_dao(self) -> bool {
         matches!(
             self,
-            TransactionKind::DaoDeposit
-                | TransactionKind::DaoPrepare
-                | TransactionKind::DaoWithdraw
+            TransactionFlow::DaoDeposit
+                | TransactionFlow::DaoPrepare
+                | TransactionFlow::DaoWithdraw
         )
     }
 
     /// Human-readable operation name for signing requests and logs.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            TransactionKind::Transfer => "TRANSFER",
-            TransactionKind::DaoDeposit => "DAO DEPOSIT",
-            TransactionKind::DaoPrepare => "DAO WITHDRAWAL REQUEST",
-            TransactionKind::DaoWithdraw => "DAO WITHDRAW",
-            TransactionKind::Multisig => "MULTISIG TRANSACTION",
+            TransactionFlow::Transfer => "TRANSFER",
+            TransactionFlow::DaoDeposit => "DAO DEPOSIT",
+            TransactionFlow::DaoPrepare => "DAO WITHDRAWAL REQUEST",
+            TransactionFlow::DaoWithdraw => "DAO WITHDRAW",
+            TransactionFlow::Multisig => "MULTISIG TRANSACTION",
         }
     }
 }
@@ -69,7 +70,7 @@ impl TransactionKind {
 /// built with, which the transaction is checked against before signing).
 pub(crate) type TxBuildResult = Result<
     (
-        TransactionKind,
+        TransactionFlow,
         ckb_types::core::TransactionView,
         Vec<ckb_mock_tx_types::MockInput>,
         Vec<ckb_types::core::HeaderView>,
@@ -118,7 +119,7 @@ impl SubmissionResult {
 }
 
 /// Result type for sending a signed transaction.
-pub(crate) type TransactionSendResult = (TransactionKind, SubmissionResult);
+pub(crate) type TransactionSendResult = (TransactionFlow, SubmissionResult);
 
 /// Result type for DAO cell queries across all accounts.
 pub(crate) type DaoQueryResult = Result<DaoQueryEvent, String>;
@@ -388,46 +389,24 @@ pub(crate) type TrezorAccountCreate = Result<qpv2_core::types::SphincsPlusAccoun
 /// store the account with.
 pub(crate) type Fido2AccountCreate = Result<qpv2_core::types::AuthKey, String>;
 
-/// A transaction signed with the wallet key, for `forward_signed_tx`.
-pub(crate) enum SignedTx {
-    /// A single-sig transaction, ready to broadcast once the user says so.
-    SingleSig {
-        tx: ckb_types::core::TransactionView,
-        /// What it does, decoded from the transaction itself, for the user
-        /// to read before it goes anywhere.
-        summary: Vec<qpv2_core::types::SummaryLine>,
-    },
-    /// A multisig transaction carrying this wallet's signatures, as the file
-    /// the other signers sign next.
-    Multisig(Box<qpv2_core::types::PartiallySignedTx>),
+/// A reviewed transaction on its way through signing. The signing code takes
+/// it in and hands it back with the result, so nothing about it has to be
+/// kept anywhere else meanwhile.
+#[derive(Clone)]
+pub(crate) struct SigningJob {
+    pub(crate) flow: TransactionFlow,
+    pub(crate) review_tx: Box<crate::gui_tx::ReviewTx>,
+    /// The button the user held, to go on with once it is signed.
+    pub(crate) button: crate::gui_tx::HoldButton,
 }
 
-/// What the review dialog holds for the user to decide on. Both boxed, so a
-/// `TransactionStatus` stays small whichever it holds.
-#[derive(Debug, Clone)]
-pub(crate) enum ReviewTx {
-    /// Fully signed: broadcast it, or download it to send later.
-    Ready(Box<ckb_types::core::TransactionView>),
-    /// A multisig transaction other signers still have to sign: saved as the
-    /// file they pass around.
-    NeedsSignatures(Box<qpv2_core::types::PartiallySignedTx>),
-}
-
-/// An extention of PartiallySignedTx with more states
-pub(crate) struct OpenMultisigTx {
-    pub(crate) tx: qpv2_core::types::PartiallySignedTx,
-    /// Storeing the path when user opens, just so later gui can overwrite
-    /// the same file in updating the signature.
-    pub(crate) path: std::path::PathBuf,
-    /// When the data in memory differs from the file on disk.
-    pub(crate) unsaved: bool,
-    /// Caching of pub fn can_sign(&self, wallet_id: u32) -> Result<bool, String>
-    pub(crate) can_sign: Result<bool, String>,
-}
-
-/// Result of signing a transaction in the background, on a security key or a
-/// Trezor: the transaction's kind, and the signed transaction or why it isn't.
-pub(crate) type SignResult = (TransactionKind, Result<SignedTx, String>);
+/// What a Trezor or a security key hands back after signing in the
+/// background: the job it was given, and the transaction with this wallet's
+/// signatures, or why it has none.
+pub(crate) type DeviceSignResult = (
+    SigningJob,
+    Result<qpv2_core::types::PartiallySignedTx, String>,
+);
 
 /// Application state machine.
 #[derive(Debug, Clone, PartialEq)]
@@ -457,22 +436,17 @@ pub(crate) enum TransactionStatus {
     Idle,
     /// Building the unsigned transaction.
     Building,
-    /// Waiting for Touch ID to sign.
-    AwaitingSignature,
-    /// Signed by this wallet and not sent. Every transaction stops here, in
-    /// the review dialog, so the user reads what it does and then broadcasts
-    /// it, downloads it or drops it, or, for a multisig one still missing
-    /// signatures, saves it for the other signers: a slip of the hand can't
-    /// send coins on its own.
-    Signed {
-        kind: TransactionKind,
-        tx: ReviewTx,
-        /// What it does, decoded from the transaction itself.
-        summary: Vec<qpv2_core::types::SummaryLine>,
-        /// When it was signed. BROADCAST waits a moment after this, so the
-        /// second click of a double-click can't send it.
-        since: std::time::Instant,
+    /// In the review panel, where the user reads what it does and chooses what
+    /// to do with it. Every transaction stops here before it is signed, and
+    /// before it is sent.
+    InReview {
+        flow: TransactionFlow,
+        tx: Box<crate::gui_tx::ReviewTx>,
     },
+    /// A Trezor or a security key is signing in the background. The device's
+    /// job holds the transaction meanwhile, and hands it back with its answer
+    /// (`DeviceSignResult`).
+    AwaitingSignature,
     /// Sending the signed transaction.
     Sending,
     /// The send got no usable answer, so the node may or may not have the
@@ -480,7 +454,7 @@ pub(crate) enum TransactionStatus {
     /// doesn't have it, until the outcome is known. Meanwhile no other
     /// transaction can start, so a lost answer can't lead to paying twice.
     Uncertain {
-        kind: TransactionKind,
+        flow: TransactionFlow,
         tx: Box<ckb_types::core::TransactionView>,
         /// The hash without the `0x`, shown so the user can look it up.
         hash: String,

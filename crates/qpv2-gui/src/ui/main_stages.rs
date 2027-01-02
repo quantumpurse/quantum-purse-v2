@@ -114,12 +114,12 @@ impl App {
 
     /// Number keys 1–7 switch modules when no text field is focused, no
     /// device task is waiting on the user (see `device_task_in_flight`), and
-    /// no signed transaction waits in the review dialog, which stays on the
+    /// no transaction waits in the review panel, which stays on the
     /// screen it was made on.
     fn handle_module_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.memory(|m| m.focused().is_some())
             || self.device_task_in_flight()
-            || matches!(self.tx_status, TransactionStatus::Signed { .. })
+            || matches!(self.tx_status, TransactionStatus::InReview { .. })
         {
             return;
         }

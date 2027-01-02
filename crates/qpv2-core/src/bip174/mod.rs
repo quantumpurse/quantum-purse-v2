@@ -1,6 +1,8 @@
-//! A multisig transaction on its way to being fully signed: the signing
-//! request every signer reads, plus the signatures collected so far, in one
-//! file that travels between the signers.
+//! A transaction on its way to being fully signed: the signing request every
+//! signer reads, plus the signatures collected so far. For a multisig it is
+//! one file that travels between the signers. A single-sig account is a
+//! 1-of-1: its transaction is signed the same way, but never leaves the
+//! wallet as such a file, and one in a file is refused.
 //!
 //! It follows the pattern BIP 174 (PSBT) describes for Bitcoin. Every signer
 //! signs the same message and no signature depends on another, so the
@@ -25,7 +27,8 @@ use crate::KeyVault;
 use ckb_types::{bytes::Bytes, core::TransactionView, packed::WitnessArgs, prelude::*};
 use serde::{Deserialize, Serialize};
 
-/// A multisig transaction with the signatures collected so far.
+/// A transaction with the signatures collected so far, a multisig's or, as a
+/// 1-of-1, a single-sig account's.
 ///
 /// The fields are private, so every value comes from [`Self::new`] or from
 /// its JSON, and every signature gets in through [`Self::add_signature`].
@@ -169,8 +172,11 @@ impl PartiallySignedTx {
         Ok(true)
     }
 
-    /// Which of this wallet's keys should sign now: not signed yet, and the finished transaction will use their signature.
-    fn completing_signers(&self, local_signers: Vec<LocalSigner>) -> Vec<LocalSigner> {
+    /// Which of this wallet's keys should sign now: not signed yet, and the
+    /// finished transaction will use their signature. `local_signers` is not
+    /// trusted to hold only the multisig's signers: a key that isn't the
+    /// signer at the place it claims is left out.
+    fn keys_to_sign_with(&self, local_signers: Vec<LocalSigner>) -> Vec<LocalSigner> {
         let config = self.request.multisig_config();
         let required = usize::from(config.required_first_n());
         let others_held = self
@@ -183,6 +189,10 @@ impl PartiallySignedTx {
             .saturating_sub(others_held);
         local_signers
             .into_iter()
+            .filter(|key| {
+                let index = usize::from(key.signer.index());
+                config.signers().get(index) == Some(&key.signer)
+            })
             .filter(|key| {
                 let index = usize::from(key.signer.index());
                 if self.has_signed(index) {
@@ -207,11 +217,35 @@ impl PartiallySignedTx {
     /// Only a failure to read the wallet's accounts is an error.
     pub fn can_sign(&self, wallet_id: u32) -> Result<bool, String> {
         let local_signers = KeyVault::local_signers(wallet_id, self.request.multisig_config())?;
-        Ok(!self.completing_signers(local_signers).is_empty())
+        Ok(!self.keys_to_sign_with(local_signers).is_empty())
+    }
+
+    /// Whether `sign` with the wallet `wallet_id` would leave the transaction
+    /// complete, so it can be sent without waiting for another signer. For a
+    /// screen to offer sending right after signing only when that would work.
+    /// Only a failure to read the wallet's accounts is an error.
+    pub fn can_complete(&self, wallet_id: u32) -> Result<bool, String> {
+        let local_signers = KeyVault::local_signers(wallet_id, self.request.multisig_config())?;
+        Ok(self.can_complete_with(local_signers))
+    }
+
+    /// given a set of signer, check if they can complete.
+    fn can_complete_with(&self, local_signers: Vec<LocalSigner>) -> bool {
+        // Mock the signatures and call can_submit.
+        let mut signatures = self.signatures.clone();
+        signatures.extend(
+            self.keys_to_sign_with(local_signers)
+                .into_iter()
+                .map(|key| MsigSignature {
+                    signer_index: usize::from(key.signer.index()),
+                    signature: Vec::new(),
+                }),
+        );
+        self.request.multisig_config().can_submit(&signatures)
     }
 
     /// Sign: signs with the keys of `vault`'s wallet that the transaction
-    /// still needs (see `completing_signers`), unlocking the wallet with
+    /// still needs (see `keys_to_sign_with`), unlocking the wallet with
     /// `unlock` once per key. All or nothing: if any unlock or signature
     /// fails, none of this call's signatures are added. Returns how many it
     /// added. Refuses when the transaction is complete already, or when the
@@ -236,8 +270,8 @@ impl PartiallySignedTx {
             .map(|index| format!("S{}", index + 1))
             .collect();
         let all_signed = !local_signers.is_empty() && already_signed.len() == local_signers.len();
-        let completing_signers = self.completing_signers(local_signers);
-        if completing_signers.is_empty() {
+        let keys_to_sign_with = self.keys_to_sign_with(local_signers);
+        if keys_to_sign_with.is_empty() {
             if all_signed {
                 return Err(format!(
                     "This wallet has already signed as {}.",
@@ -255,11 +289,13 @@ impl PartiallySignedTx {
         // it was, so an error never comes with a changed file.
         let mut signed = self.clone();
         let message = self.request.signing_message().as_bytes().to_vec();
-        let total = completing_signers.len();
-        for (i, key) in completing_signers.into_iter().enumerate() {
+        let total = keys_to_sign_with.len();
+        for (i, key) in keys_to_sign_with.into_iter().enumerate() {
             // The unlock dialog names the key, so a second one isn't a
             // surprise.
-            let purpose = if total == 1 {
+            let purpose = if self.request.multisig_config().is_single_sig() {
+                "sign the TX".to_string()
+            } else if total == 1 {
                 "sign a multisig transaction".to_string()
             } else {
                 format!("sign a multisig transaction (key {} of {})", i + 1, total)
@@ -276,6 +312,37 @@ impl PartiallySignedTx {
         let added = signed.signatures.len() - self.signatures.len();
         *self = signed;
         Ok(added)
+    }
+
+    /// Adds the signature inside a finished witness lock, which is what a
+    /// Trezor gives back for its single-sig account. The signature is checked
+    /// like any other, and the lock must be exactly the one this account's
+    /// config makes from it, so nothing the device got wrong is sent.
+    pub fn add_signature_from_witness_lock(&mut self, witness_lock: &[u8]) -> Result<(), String> {
+        let config = self.request.multisig_config();
+        if !config.is_single_sig() {
+            return Err("A finished witness lock is only for a single-sig account.".to_string());
+        }
+        // A single-sig account's lock always has this exact length.
+        let expected_len = config.max_witness_lock_size();
+        if witness_lock.len() != expected_len {
+            return Err(format!(
+                "The witness lock has {} bytes, but this account's has {}.",
+                witness_lock.len(),
+                expected_len
+            ));
+        }
+        // The signature is the last part of the lock.
+        let signature_start = expected_len - config.signers()[0].variant().signature_len();
+        let signature = MsigSignature {
+            signer_index: 0,
+            signature: witness_lock[signature_start..].to_vec(),
+        };
+        if config.assemble_multisig_witness(std::slice::from_ref(&signature))? != witness_lock {
+            return Err("The witness lock isn't this account's.".to_string());
+        }
+        self.add_signature(signature)?;
+        Ok(())
     }
 
     /// Merge: takes the signatures of `other`, another copy of the same
@@ -344,7 +411,7 @@ impl PartiallySignedTx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{MultisigConfig, Signer, SigningMetadata, SpxVariant};
+    use crate::types::{MultisigConfig, Signer, SigningMetadata, SingleSigConvention, SpxVariant};
     use ckb_mock_tx_types::MockInput;
     use ckb_types::{
         core::TransactionBuilder,
@@ -520,14 +587,172 @@ mod tests {
 
         let mut tx = PartiallySignedTx::new(request.clone());
         // Holding every key: S1, plus one other for M.
-        assert_eq!(indices(tx.completing_signers(held(&[0, 1, 2]))), [0, 1]);
+        assert_eq!(indices(tx.keys_to_sign_with(held(&[0, 1, 2]))), [0, 1]);
         // S1 is someone else's: one other is still all M needs.
-        assert_eq!(indices(tx.completing_signers(held(&[1, 2]))), [1]);
+        assert_eq!(indices(tx.keys_to_sign_with(held(&[1, 2]))), [1]);
 
         // With S2 in, nothing but S1 is needed.
         tx.add_signature(sign_as(&request, &signers, 1)).unwrap();
-        assert_eq!(indices(tx.completing_signers(held(&[0, 2]))), [0]);
-        assert!(tx.completing_signers(held(&[2])).is_empty());
+        assert_eq!(indices(tx.keys_to_sign_with(held(&[0, 2]))), [0]);
+        assert!(tx.keys_to_sign_with(held(&[2])).is_empty());
+    }
+
+    /// A wallet is told its keys complete a transaction exactly when signing
+    /// with them does: every required signer is in, and M in all.
+    #[test]
+    fn a_wallets_keys_complete_a_transaction_exactly_when_signing_with_them_does() {
+        let signers = signers();
+        // 2-of-3, and S1 must always sign.
+        let config = multisig(&signers, 1, 2);
+        let request = send_request(&config, 100);
+        let held = |indices: &[usize]| -> Vec<LocalSigner> {
+            indices
+                .iter()
+                .map(|&i| LocalSigner {
+                    signer: signers[i].0.clone(),
+                    lock_args: format!("account-{}", i),
+                })
+                .collect()
+        };
+        // The transaction after a wallet holding `keys` has signed it.
+        let signed_by = |tx: &PartiallySignedTx, keys: &[usize]| -> PartiallySignedTx {
+            let mut signed = tx.clone();
+            for key in tx.keys_to_sign_with(held(keys)) {
+                let index = usize::from(key.signer.index());
+                signed
+                    .add_signature(sign_as(&request, &signers, index))
+                    .unwrap();
+            }
+            signed
+        };
+
+        let mut tx = PartiallySignedTx::new(request.clone());
+        // S1 and one other are enough; S1 alone lacks one; two others lack S1.
+        for (keys, completes) in [(&[0, 1][..], true), (&[0][..], false), (&[1, 2][..], false)] {
+            assert_eq!(tx.can_complete_with(held(keys)), completes, "{keys:?}");
+            assert_eq!(signed_by(&tx, keys).is_complete(), completes, "{keys:?}");
+        }
+
+        // With S2 in, S1 alone is enough, and S3 still isn't.
+        tx.add_signature(sign_as(&request, &signers, 1)).unwrap();
+        for (keys, completes) in [(&[0][..], true), (&[2][..], false)] {
+            assert_eq!(tx.can_complete_with(held(keys)), completes, "{keys:?}");
+            assert_eq!(signed_by(&tx, keys).is_complete(), completes, "{keys:?}");
+        }
+    }
+
+    /// A key that isn't one of the multisig's signers is never signed with,
+    /// and never counts towards completing the transaction, whatever signer's
+    /// place it claims.
+    #[test]
+    fn key_that_is_not_one_of_the_multisigs_signers_is_never_signed_with() {
+        let signers = signers();
+        // 2-of-3, nobody required, nobody signed yet.
+        let config = multisig(&signers, 0, 2);
+        let tx = PartiallySignedTx::new(send_request(&config, 100));
+        let own = || LocalSigner {
+            signer: signers[0].0.clone(),
+            lock_args: "own".to_string(),
+        };
+        // Another key, claiming S2's place.
+        let (public_key, _) =
+            slh_dsa_sha2_128f::KG::keygen_from_seed(&[9; 16], &[19; 16], &[29; 16]);
+        let outsider = || LocalSigner {
+            signer: Signer::new(
+                1,
+                SpxVariant::Sha2128F,
+                public_key.clone().into_bytes().to_vec(),
+            )
+            .unwrap(),
+            lock_args: "outsider".to_string(),
+        };
+
+        let keys = tx.keys_to_sign_with(vec![own(), outsider()]);
+
+        let accounts: Vec<&str> = keys.iter().map(|k| k.lock_args.as_str()).collect();
+        assert_eq!(accounts, ["own"]);
+        assert!(!tx.can_complete_with(vec![own(), outsider()]));
+    }
+
+    /// A single-sig account of the signer at `index`.
+    fn single_sig(
+        signers: &[(Signer, slh_dsa_sha2_128f::PrivateKey)],
+        index: usize,
+        convention: SingleSigConvention,
+    ) -> MultisigConfig {
+        let signer = &signers[index].0;
+        MultisigConfig::new_singlesig(signer.variant(), signer.pubkey().to_vec(), convention)
+            .unwrap()
+    }
+
+    /// A single-sig transaction goes the same way as a multisig's: its one
+    /// key is asked for, and its one signature completes it. Both kinds of
+    /// single-sig address, since only one of them lists its key as required.
+    #[test]
+    fn single_sig_transaction_is_complete_with_its_one_signature() {
+        let signers = signers();
+        for convention in [SingleSigConvention::Standard, SingleSigConvention::V1] {
+            let config = single_sig(&signers, 0, convention);
+            let request = send_request(&config, 100);
+            let own = || {
+                vec![LocalSigner {
+                    signer: config.signers()[0].clone(),
+                    lock_args: "own".to_string(),
+                }]
+            };
+            let mut tx = PartiallySignedTx::new(request.clone());
+            assert_eq!(tx.keys_to_sign_with(own()).len(), 1, "{convention}");
+            assert!(!tx.is_complete(), "{convention}");
+
+            tx.add_signature(sign_as(&request, &signers, 0)).unwrap();
+
+            assert!(tx.keys_to_sign_with(own()).is_empty(), "{convention}");
+            assert!(tx.is_complete(), "{convention}");
+            assert!(tx.finish().is_ok(), "{convention}");
+        }
+    }
+
+    /// The finished lock a Trezor gives back completes its account's
+    /// transaction; another account's lock, a lock for another transaction,
+    /// one with the wrong header and one of the wrong length are all refused,
+    /// and add nothing.
+    #[test]
+    fn witness_lock_from_a_device_is_taken_only_if_it_is_the_accounts_own() {
+        let signers = signers();
+        let config = single_sig(&signers, 0, SingleSigConvention::Standard);
+        let request = send_request(&config, 100);
+        let lock = |config: &MultisigConfig, request: &SigningRequest, index: usize| {
+            let signature = MsigSignature {
+                signer_index: 0,
+                ..sign_as(request, &signers, index)
+            };
+            config.assemble_multisig_witness(&[signature]).unwrap()
+        };
+        let good = lock(&config, &request, 0);
+
+        let other_account = single_sig(&signers, 1, SingleSigConvention::Standard);
+        let mut wrong_header = good.clone();
+        wrong_header[1] = 0;
+        let refused = [
+            ("another account's", lock(&other_account, &request, 1)),
+            (
+                "another transaction's",
+                lock(&config, &send_request(&config, 99), 0),
+            ),
+            ("wrong header", wrong_header),
+            ("cut short", good[..good.len() - 1].to_vec()),
+            ("one byte too long", [&good[..], &[0]].concat()),
+            ("empty", Vec::new()),
+        ];
+        for (what, bad) in refused {
+            let mut tx = PartiallySignedTx::new(request.clone());
+            assert!(tx.add_signature_from_witness_lock(&bad).is_err(), "{what}");
+            assert!(tx.signatures().is_empty(), "{what}");
+        }
+
+        let mut tx = PartiallySignedTx::new(request.clone());
+        tx.add_signature_from_witness_lock(&good).unwrap();
+        assert!(tx.is_complete());
     }
 
     /// A transaction can't finish until every required signer has signed,

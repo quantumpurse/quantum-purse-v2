@@ -307,10 +307,9 @@ impl App {
         // And a pending new account: it belongs to the wallet being left.
         self.trezor_new_account_rx = None;
         self.fido2_new_account_rx = None;
-        // And a pending signature, co-signature or seed export.
+        // And a pending signature or seed export.
         self.trezor_sign_rx = None;
         self.fido2_sign_rx = None;
-        self.fido2_sign_open_multisig_rx = None;
         self.fido2_export_rx = None;
         // Link status belongs to the wallet being left; a late probe result
         // would otherwise describe the old wallet's device.
@@ -334,9 +333,6 @@ impl App {
         self.dao_deposit_all = false;
         self.dao_deposit_from_account = 0;
         self.tx_status = TransactionStatus::Idle;
-        // An open multisig transaction belongs to the wallet it's open in.
-        // Its file, if saved, is kept as it is.
-        self.open_multisig_tx = None;
 
         self.dao_deposited_cells.clear();
         self.dao_prepared_cells.clear();
@@ -516,12 +512,25 @@ impl App {
         // that may have gone through, so the check ends here instead.
         if self.qp_client.config().network != network {
             self.stop_checking_submission();
-            // So does a signed transaction waiting for review: broadcast to
-            // the new network, it could only fail.
-            if matches!(self.tx_status, TransactionStatus::Signed { .. }) {
-                self.tx_status = TransactionStatus::Idle;
-                self.status = Status::Info(
-                    "The network changed, so the signed transaction was dropped. Nothing was sent."
+            // So does a transaction being built, reviewed or signed: sent to
+            // the new network, it could only fail. A device asked to sign it
+            // still waits for the user, so its receiver is kept, which keeps
+            // the device marked busy; `finish_device_signing` ignores the answer. The
+            // message goes through `tx_status`, because `status` is
+            // overwritten below.
+            let drop = match &self.tx_status {
+                // Signatures its file doesn't have would be lost with it. It
+                // can only be saved there.
+                TransactionStatus::InReview { tx: review_tx, .. } => {
+                    review_tx.needs() != crate::gui_tx::Needs::Saving
+                }
+                TransactionStatus::Building | TransactionStatus::AwaitingSignature => true,
+                _ => false,
+            };
+            if drop {
+                self.transaction_build_rx = None;
+                self.tx_status = TransactionStatus::Error(
+                    "The network changed, so the transaction was dropped. Nothing was sent."
                         .to_string(),
                 );
             }
@@ -602,7 +611,7 @@ impl App {
     /// wallet is never set to one network while reading from a node on the
     /// other. No node of its own is started: the foreign one holds the port.
     /// A node on a chain the wallet doesn't know is left alone, and sending
-    /// stays blocked for it (`node_network_mismatch`).
+    /// stays blocked for it (`check_node_network`).
     pub(crate) fn follow_foreign_node_network(&mut self) {
         let Some((_, detected)) = self.foreign_node() else {
             return;
@@ -825,10 +834,11 @@ impl App {
     /// and switching or deleting the open wallet would drop the task while
     /// its worker still holds the device.
     ///
-    /// A device wallet's transaction goes to the device the moment its build
-    /// ends (`poll_transaction_build`), so the build counts too. A move made
-    /// during the build would otherwise be locked in when the device starts
-    /// waiting, away from the screen that started the transaction.
+    /// A device wallet's transaction goes to the device from the review panel,
+    /// which opens the moment its build ends (`poll_transaction_build`), so the
+    /// build counts too. A move made during the build would otherwise be locked
+    /// in when the device starts waiting, away from the screen that started the
+    /// transaction.
     pub(crate) fn device_task_in_flight(&self) -> bool {
         let non_blocking_signer = matches!(
             self.auth_method,
