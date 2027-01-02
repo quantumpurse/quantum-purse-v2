@@ -52,6 +52,9 @@ const PING_ATTEMPTS: u32 = 2;
 /// which prompts the user and therefore cannot be polled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStatus {
+    /// Not known yet: no probe has reported. For a caller to start from;
+    /// [`probe_link`] never returns it.
+    Checking,
     /// A Trezor is on the USB bus and its interface is free to claim.
     Linked,
     /// No USB device, but the emulator answered on its UDP port.

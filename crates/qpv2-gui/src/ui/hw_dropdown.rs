@@ -66,6 +66,11 @@ impl App {
         };
 
         let (headline, detail, tint) = match status {
+            DeviceStatus::Checking => (
+                "CHECKING",
+                "Looking for your Trezor.",
+                self.colors.text_muted,
+            ),
             DeviceStatus::Linked => (
                 "LINKED",
                 "Connected over USB and ready to sign.",

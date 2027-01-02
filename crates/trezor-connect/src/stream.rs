@@ -32,7 +32,7 @@ const MSG_CKB_TX_REQUEST: u16 = protos::MessageType::MessageType_CKBTxRequest as
 /// The result of a device signing round-trip.
 #[derive(Debug, Clone)]
 pub struct SignedWitness {
-    /// The complete witness lock (`[0x80,0x00,0x01,0x01,flag] || pubkey || signature`),
+    /// The complete witness lock (`[0x80,0x01,0x01,0x01,flag] || pubkey || signature`),
     /// ready to place into the signing witness via `ckb_node::tx_builder::fill_witness`.
     pub witness_lock: Vec<u8>,
     /// The transaction hash the device computed.

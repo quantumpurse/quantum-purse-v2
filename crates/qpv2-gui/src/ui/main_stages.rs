@@ -461,6 +461,7 @@ impl App {
         };
 
         let (value, dot_color, urgent) = match link {
+            DeviceStatus::Checking => ("CHECKING", self.colors.text_muted, false),
             DeviceStatus::Linked => ("LINKED", self.colors.accent2, false),
             DeviceStatus::Emulator => ("EMULATOR", self.colors.accent2, false),
             DeviceStatus::Busy => ("IN USE", self.colors.warn, true),

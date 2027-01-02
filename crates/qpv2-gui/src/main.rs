@@ -578,7 +578,7 @@ impl App {
             fido2_sign_rx: None,
             fido2_export_rx: None,
             seed_export_dialog_done_rx: None,
-            device_status: trezor_connect::DeviceStatus::Working,
+            device_status: trezor_connect::DeviceStatus::Checking,
             device_status_rx: None,
             device_status_probed_at: None,
             device_status_strikes: 0,

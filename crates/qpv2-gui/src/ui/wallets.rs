@@ -11,7 +11,7 @@ use super::utils::{
     auth_badge_label, badge, breathing_dot, fido2_waiting_line, ghost_button, hold_button,
     paint_hold_fill, panel_frame, row_hover, section_header,
 };
-use crate::types::{display_font, label_font, Status};
+use crate::types::{display_font, label_font, Status, TransactionStatus};
 use crate::App;
 
 const COL_NAME: f32 = 210.0;
@@ -562,11 +562,14 @@ impl App {
         delete_target: &mut Option<u32>,
     ) {
         let del_id = ui.id().with(("wallet-del-hold", wallet_id));
-        // Off while the backup question is open: `hold_button` reads the
-        // pointer and keys directly, past the dialog's backdrop, so a hold
-        // there could otherwise swap the wallet the dialog asks about.
+        // Off while the backup question or the review panel is open:
+        // `hold_button` reads the pointer and keys directly, past their
+        // backdrop, so a hold there could otherwise swap the wallet the
+        // question asks about, or open the question over the review.
+        let enabled = self.pending_wallet_delete.is_none()
+            && !matches!(self.tx_status, TransactionStatus::InReview { .. });
         let hold = ui
-            .add_enabled_ui(self.pending_wallet_delete.is_none(), |ui| {
+            .add_enabled_ui(enabled, |ui| {
                 hold_button(
                     ui,
                     del_id,

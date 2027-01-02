@@ -164,12 +164,14 @@ impl ReviewTx {
         self.problem = Some(problem);
     }
 
-    /// Takes the transaction back with this wallet's signatures in it, and
-    /// brings its file up to date, if it has one. On an error the signatures
-    /// are kept here, and it has to be saved first: `Needs::Saving`.
+    /// Takes this wallet's signatures from `signed`, the same transaction once
+    /// signed, and brings its file up to date, if it has one. A different
+    /// transaction is refused and changes nothing. If only the writing fails,
+    /// the signatures are kept here, and it has to be saved first:
+    /// `Needs::Saving`.
     pub(crate) fn add_our_signatures(&mut self, signed: PartiallySignedTx) -> Result<(), String> {
         let signed_as = new_signers(&self.tx, &signed);
-        self.tx = signed;
+        self.tx.merge(&signed)?;
         self.signed_as = Some(signed_as.clone());
         let updated = match &self.file {
             Some(file) => write_multisig_file(&mut self.tx, file),
@@ -396,6 +398,23 @@ mod tests {
             assert_eq!(review_tx.needs(), expected);
             assert_eq!(review_tx.tx().finish().is_ok(), *completes);
         }
+    }
+
+    /// A signing answer for another transaction than the one on screen is
+    /// refused, and changes nothing.
+    #[test]
+    fn answer_for_another_transaction_is_refused() {
+        let _store = TestStore::new();
+        let wallets = three_wallets();
+        let s1 = &wallets[0];
+        let mut review_tx = in_panel(&multisig_tx(&wallets, 2, 100), None, s1);
+        let other = s1.sign(&multisig_tx(&wallets, 2, 200));
+
+        assert!(review_tx.add_our_signatures(other).is_err());
+
+        assert!(!review_tx.tx().has_signed(0));
+        assert_eq!(review_tx.signed_as(), None);
+        assert_eq!(review_tx.needs(), Needs::OurSignatureAndOthers);
     }
 
     /// Signatures merged from a file someone else signed count for what this

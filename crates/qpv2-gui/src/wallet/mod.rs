@@ -317,7 +317,7 @@ impl App {
         self.device_status_probed_at = None;
         self.device_status_strikes = 0;
         self.device_status_pending = None;
-        self.device_status = trezor_connect::DeviceStatus::Working;
+        self.device_status = trezor_connect::DeviceStatus::Checking;
         self.trezor_reconnect_rx = None;
         self.device_popup_open = false;
 
