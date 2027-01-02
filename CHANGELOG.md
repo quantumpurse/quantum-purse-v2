@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `qp util sign` and `qp util verify` take a `--context` that names what the signature is for. Without it the context is `quantum-purse-v2/signed-message/v1`, as before; an empty one is refused.
+- In the GUI, clicking a button of the transaction review without holding it now says "Hold the button to confirm." in the status bar.
 
 ### Changed
 - A multisig transaction file now keeps its request under a `request` key, next to `signatures`. A file made by 2.0.0-rc.8 doesn't open in this version, and a file made by this version doesn't open in 2.0.0-rc.8. Before upgrading, finish or abandon every multisig transaction in progress, and have every signer upgrade.

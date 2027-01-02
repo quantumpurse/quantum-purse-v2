@@ -160,6 +160,7 @@ impl App {
         let save_first = review_tx.needs() == Needs::Saving;
         let safe_in_its_file = review_tx.is_safe_in_its_file();
         let mut choice = None;
+        let mut released_early = false;
 
         // A click outside the panel, or Escape, closes it: nothing is sent.
         // Not while it has signatures its file doesn't, which closing loses.
@@ -272,6 +273,7 @@ impl App {
                                         if hold.fired {
                                             choice = Some(Choice::Hold(*button));
                                         }
+                                        released_early |= hold.released_early;
                                     }
                                 },
                             );
@@ -295,6 +297,11 @@ impl App {
                 self.status = Status::Info(msg.to_string());
             }
             None => {}
+        }
+        // Nothing else says these buttons have to be held, so someone who
+        // only clicked one is told.
+        if released_early {
+            self.status = Status::Info("Hold the button to confirm.".to_string());
         }
     }
 

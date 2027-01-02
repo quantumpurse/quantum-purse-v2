@@ -812,6 +812,9 @@ pub(crate) struct Hold {
     pub(crate) progress: f32,
     /// True on the frame the hold completes.
     pub(crate) fired: bool,
+    /// True on the frame a press ends before the hold completes: the user
+    /// clicked, and may not know the button has to be held.
+    pub(crate) released_early: bool,
     /// The button, for a caller that paints its own label over it.
     pub(crate) rect: egui::Rect,
 }
@@ -868,7 +871,7 @@ pub(crate) fn hold_styled_button(
     // counts only if the button was drawn with it on the frame before.
     let frame = ui.ctx().cumulative_frame_nr();
     let stored: Option<HoldInProgress> = ui.ctx().memory(|m| m.data.get_temp(id));
-    let in_progress = stored.filter(|hold| hold.seen_frame + 1 >= frame);
+    let held_last_frame = stored.filter(|hold| hold.seen_frame + 1 >= frame);
     let resp = ui.add(btn);
     let resp = match hover {
         Some(text) => resp.on_hover_text(text),
@@ -911,7 +914,7 @@ pub(crate) fn hold_styled_button(
         });
     // The press must also begin while the button is drawn: one that was
     // already down when the button appeared under it never counts.
-    let pointer_held = pointer_on && (pressed_now || in_progress.is_some());
+    let pointer_held = pointer_on && (pressed_now || held_last_frame.is_some());
     // Reading input directly bypasses egui's disabled state, so a disabled
     // button is ruled out here.
     let held = ui.is_enabled() && !consumed && (pointer_held || (key_down && resp.has_focus()));
@@ -919,11 +922,12 @@ pub(crate) fn hold_styled_button(
     let mut hold = Hold {
         progress: 0.0,
         fired: false,
+        released_early: false,
         rect: resp.rect,
     };
     if held {
         let now = ui.input(|i| i.time);
-        let since = in_progress.map_or(now, |hold| hold.since);
+        let since = held_last_frame.map_or(now, |hold| hold.since);
         hold.progress = ((now - since) / hold_secs).clamp(0.0, 1.0) as f32;
         if hold.progress >= 1.0 {
             hold.fired = true;
@@ -941,7 +945,9 @@ pub(crate) fn hold_styled_button(
         ui.ctx().request_repaint();
     } else if stored.is_some() {
         // Released early, or left behind: disarm so the next press starts
-        // from zero.
+        // from zero. Only a press that was on the button the frame before
+        // was let go; one left behind ended while the button was gone.
+        hold.released_early = held_last_frame.is_some();
         ui.ctx().memory_mut(|m| m.data.remove::<HoldInProgress>(id));
     }
     hold
@@ -1830,5 +1836,25 @@ mod tests {
 
         assert!(!pressed.fired);
         assert!(stage.fires_at(21.05));
+    }
+
+    /// A press let go before the hold completes should be reported, once, so
+    /// the caller can tell the user that the button has to be held.
+    ///
+    /// A press still down isn't one, and neither is letting go after the
+    /// hold completed.
+    #[test]
+    fn press_let_go_before_the_hold_completes_should_be_reported_once() {
+        let stage = Stage::new();
+        let released_early = |time, events| stage.frame(time, events, true).unwrap().released_early;
+
+        assert!(!released_early(10.0, stage.pointer(true)));
+        assert!(!released_early(10.2, Vec::new()));
+        assert!(released_early(10.3, stage.pointer(false)));
+        assert!(!released_early(10.4, Vec::new()));
+
+        stage.frame(20.0, stage.pointer(true), true);
+        assert!(stage.fires_at(21.05));
+        assert!(!released_early(21.1, stage.pointer(false)));
     }
 }
